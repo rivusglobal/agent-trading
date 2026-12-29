@@ -162,6 +162,9 @@ class Bar:
     # Native volume-weighted average price reported by the bar source (e.g. Polygon/Massive/Alpaca
     # ``vw``). ``None`` = not carried, never 0 or a price proxy; persists as NaN.
     vwap: Optional[float] = None
+    # Price-adjustment multiplier applied to OHLC while ``volume`` remains in raw shares
+    # (``price_adj = price_raw * price_scale_factor``). ``None`` = prices and volume share a basis.
+    price_scale_factor: Optional[float] = None
 
     def __repr__(self) -> str:
         return (

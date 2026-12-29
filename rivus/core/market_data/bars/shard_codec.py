@@ -1096,8 +1096,9 @@ def decode_local_shard_tables(
             quote_volume=float(q),
             base_volume=float(bv),
             split_factor=float(sf),
+            price_scale_factor=float(psf),
         )
-        for ts, o, h, lo, c, v, tc, q, bv, vw, sf in zip(
+        for ts, o, h, lo, c, v, tc, q, bv, vw, sf, psf in zip(
             columns.timestamps,
             adjusted.open,
             adjusted.high,
@@ -1109,6 +1110,7 @@ def decode_local_shard_tables(
             base_volumes,
             vwaps,
             columns.split_factor,
+            columns.price_scale_factor,
             strict=True,
         )
     ]

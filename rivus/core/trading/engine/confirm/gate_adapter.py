@@ -73,6 +73,7 @@ from rivus.core.trading.engine.execution.adapter import (
     FillResult,
     OrderTelemetryContext,
     apply_split_to_adapter,
+    bind_price_scale_factor_resolver_for,
     confirm_fills_saved_for,
     execution_venue_for,
     max_participation_rate_for,
@@ -82,6 +83,7 @@ from rivus.core.trading.engine.execution.adapter import (
 )
 from rivus.core.trading.engine.execution.live_adapter import LiveAdapter
 from rivus.core.trading.engine.fee.rate_source import BoundedLogOnce
+from rivus.core.trading.engine.fill.allowance import PriceScaleFactorResolver
 from rivus.core.trading.engine.orders.errors import OrderCancelHeldError
 from rivus.core.trading.engine.orders.limit_request import LimitFillRequest, LimitRequest
 from rivus.core.trading.engine.orders.stop_types import StopFillRequest
@@ -972,6 +974,11 @@ class ConfirmGateAdapter:
 
     def max_participation_rate_for(self, instrument_id: str) -> Decimal:
         return max_participation_rate_for(self.inner, instrument_id)
+
+    def bind_price_scale_factor_resolver(
+        self, resolver: Optional[PriceScaleFactorResolver]
+    ) -> None:
+        bind_price_scale_factor_resolver_for(self.inner, resolver)
 
     def update_account_comparison(self, comparison: InstrumentComparison) -> None:
         self.inner.update_account_comparison(comparison)

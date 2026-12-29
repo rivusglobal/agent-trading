@@ -26,6 +26,10 @@ from typing import Final, Optional
 from rivus.core.contracts.portfolio import Trade, TradeFillType
 from rivus.core.infra.wire_adapter import JsonMapping, JsonObject, is_mapping
 from rivus.core.market_data.bars.bar_builder import Bar
+from rivus.core.trading.engine.fill.allowance import (
+    PriceScaleFactorResolver,
+    resolve_volume_price_scale,
+)
 
 FILL_INTEGRITY_AUDIT_SUMMARY_KEY: Final[str] = "fill_integrity_audit"
 _WINDOW_END_REASON: Final[str] = "end_of_backtest_settlement"
@@ -133,7 +137,11 @@ def _is_settlement_fill(trade: Trade) -> bool:
 class FillIntegrityAuditor:
     """Streaming O(instruments_in_step) auditor updated as simulated fills are booked."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        price_scale_factor_resolver: Optional[PriceScaleFactorResolver] = None,
+    ) -> None:
         self._fills_checked: int = 0
         self._fills_beating_bar_range: int = 0
         self._max_beat_bar_bps: Decimal = _ZERO
@@ -143,6 +151,7 @@ class FillIntegrityAuditor:
         self._first_violation: Optional[FillIntegrityViolation] = None
         # Per-instrument latest bar volume state: (bar.timestamp, cumulative_qty, exceeded).
         self._last_bar_volume: dict[str, tuple[datetime, Decimal, bool]] = {}
+        self._price_scale_factor_resolver = price_scale_factor_resolver
 
     def _note_first(
         self,
@@ -196,18 +205,25 @@ class FillIntegrityAuditor:
         bar: Bar,
         max_participation_rate: Decimal,
     ) -> None:
+        override_scale = (
+            None
+            if self._price_scale_factor_resolver is None
+            else self._price_scale_factor_resolver(trade.instrument_id, bar)
+        )
+        scale = resolve_volume_price_scale(bar, override_scale)
         vol_f = float(bar.volume)
         if not math.isfinite(vol_f):
             return
-        bar_vol = Decimal(str(vol_f))
-        if bar_vol <= _ZERO:
+        raw_bar_vol = Decimal(str(vol_f))
+        if raw_bar_vol <= _ZERO:
             self._zero_volume_fills += 1
             self._note_first(
                 FillIntegrityViolationKind.ZERO_VOLUME_BAR,
                 trade,
-                f"filled {abs(trade.quantity)} on bar with volume {bar_vol}",
+                f"filled {abs(trade.quantity)} on bar with volume {raw_bar_vol}",
             )
             return
+        bar_vol = raw_bar_vol if scale == _ONE else raw_bar_vol / scale
         prev = self._last_bar_volume.get(trade.instrument_id)
         if prev is not None and prev[0] == bar.timestamp:
             used = prev[1] + abs(trade.quantity)
@@ -220,11 +236,19 @@ class FillIntegrityAuditor:
         if used > cap and not already_exceeded:
             exceeded = True
             self._bars_exceeding_volume += 1
+            vol_detail = (
+                f"bar.volume={bar_vol}"
+                if scale == _ONE
+                else (
+                    f"bar.volume={raw_bar_vol}, price_scale_factor={scale}, "
+                    f"aligned_volume={bar_vol}"
+                )
+            )
             self._note_first(
                 FillIntegrityViolationKind.EXCEEDED_BAR_VOLUME,
                 trade,
                 f"aggregate bar fill {used} exceeded volume allowance "
-                f"{bar_vol * max_participation_rate} (bar.volume={bar_vol})",
+                f"{bar_vol * max_participation_rate} ({vol_detail})",
             )
         self._last_bar_volume[trade.instrument_id] = (bar.timestamp, used, exceeded)
 

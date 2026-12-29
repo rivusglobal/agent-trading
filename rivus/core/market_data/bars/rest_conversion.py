@@ -37,6 +37,7 @@ def convert_rest_bar_to_engine_bar(
         buy_volume=float_or_nan(rest_bar.buy_volume),
         sell_volume=float_or_nan(rest_bar.sell_volume),
         split_factor=float_or_nan(rest_bar.split_factor),
+        price_scale_factor=float_or_nan(rest_bar.price_scale_factor),
     )
 
 
@@ -80,6 +81,7 @@ def convert_rest_bars_to_engine_bars(
                 buy_raw = b.buy_volume
                 sell_raw = b.sell_volume
                 sf_raw = b.split_factor
+                psf_raw = b.price_scale_factor
                 append(
                     engine_bar(
                         b.instrument_id,
@@ -98,6 +100,7 @@ def convert_rest_bars_to_engine_bars(
                         nan if buy_raw is None else float(buy_raw),
                         nan if sell_raw is None else float(sell_raw),
                         nan if sf_raw is None else float(sf_raw),
+                        nan if psf_raw is None else float(psf_raw),
                     )
                 )
             inst_map[freq_str] = converted

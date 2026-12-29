@@ -253,10 +253,18 @@ class BarDataProducer:
             or "trade_count" in payload
             or "vwap" in payload
             or "split_factor" in payload
+            or "price_scale_factor" in payload
         ):
             optional_fields: Dict[str, Any] = {
                 name: payload[name]
-                for name in ("buy_volume", "sell_volume", "trade_count", "vwap", "split_factor")
+                for name in (
+                    "buy_volume",
+                    "sell_volume",
+                    "trade_count",
+                    "vwap",
+                    "split_factor",
+                    "price_scale_factor",
+                )
                 if name in payload
             }
             return Bar(

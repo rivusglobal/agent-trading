@@ -303,10 +303,16 @@ def test_multiplicative_qfq_exact_returns_on_600519_ex_and_non_ex_dates_and_late
     expected_ex_tr = (180.0 * 1.1) / (200.0 - 4.0) - 1.0
     adj_ex_tr = by_day[dt.date(2015, 7, 17)].close / by_day[dt.date(2015, 7, 16)].close - 1.0
     assert_allclose(adj_ex_tr, expected_ex_tr, rtol=1e-9, atol=1e-11)
-    # 3. Every price strictly positive and OHLC ordering preserved.
+    # 3. Every price strictly positive and OHLC ordering preserved; scaled historical bars record
+    #    their multiplicative price_scale_factor while keeping volume in raw shares.
     for bar in got:
         assert bar.open > 0 and bar.high > 0 and bar.low > 0 and bar.close > 0
         assert bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+    assert by_day[dt.date(2015, 5, 4)].price_scale_factor == pytest.approx(6.0 / 8.0)
+    assert by_day[dt.date(2015, 5, 4)].volume == pytest.approx(5_000_000.0)
+    assert by_day[dt.date(2015, 7, 17)].price_scale_factor == pytest.approx(
+        (6.0 * 1.1 * 200.0 / 196.0) / 8.0
+    )
 
     # 4. Latest bar after newest ex-date equals raw price identically (multiplier == 1.0).
     latest_source = AShareBarFetchSource(
@@ -324,6 +330,7 @@ def test_multiplicative_qfq_exact_returns_on_600519_ex_and_non_ex_dates_and_late
         990.0,
         1010.0,
     )
+    assert latest_bar.price_scale_factor is None
 
 
 def test_multiplicative_qfq_fixes_000408_negative_prices_and_zero_drift() -> None:

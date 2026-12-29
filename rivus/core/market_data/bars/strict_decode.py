@@ -43,6 +43,7 @@ class BarColumns:
     sell_volume: np.ndarray
     split_factor: np.ndarray
     vwap: np.ndarray
+    price_scale_factor: np.ndarray
 
 
 def _optional_column(df: pd.DataFrame, name: str) -> np.ndarray:
@@ -92,4 +93,5 @@ def decode_bar_columns(df: pd.DataFrame) -> BarColumns:
         sell_volume=_optional_column(df, "sell_volume"),
         split_factor=_optional_column(df, "split_factor"),
         vwap=_optional_column(df, "vwap"),
+        price_scale_factor=_optional_column(df, "price_scale_factor"),
     )

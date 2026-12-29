@@ -1469,6 +1469,8 @@ def _bar_shard_row(
         "vwap": float_or_nan(bar.vwap),
         # Not null-preserving: the factor and the prices it divided must come from one response.
         "split_factor": float_or_nan(bar.split_factor),
+        # Not null-preserving: the scale factor and the prices it scaled must come from one fetch.
+        "price_scale_factor": float_or_nan(bar.price_scale_factor),
         "instrument_id": instrument_id,
     }
     if source is not None:

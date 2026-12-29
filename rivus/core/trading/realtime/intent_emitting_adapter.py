@@ -53,6 +53,7 @@ from rivus.core.trading.engine.execution.adapter import (
     FillResult,
     apply_split_to_adapter,
     bar_volume_scope_for,
+    bind_price_scale_factor_resolver_for,
     execution_venue_for,
     fills_market_orders_at_open,
     read_broker_positions_for,
@@ -60,6 +61,7 @@ from rivus.core.trading.engine.execution.adapter import (
     resolve_split_ratio_for,
     supports_broker_position_reads_for,
 )
+from rivus.core.trading.engine.fill.allowance import PriceScaleFactorResolver
 from rivus.core.trading.engine.orders.limit_request import LimitFillRequest
 from rivus.core.trading.engine.orders.stop_types import StopFillRequest
 from rivus.core.trading.engine.orders.types import MarketFillRequest, SettledOrder
@@ -619,6 +621,11 @@ class IntentEmittingAdapter:
 
     def release_bar_volume(self, bar: Bar, unused_quantity: Decimal) -> None:
         release_bar_volume_for(self._wrapped, bar, unused_quantity)
+
+    def bind_price_scale_factor_resolver(
+        self, resolver: Optional[PriceScaleFactorResolver]
+    ) -> None:
+        bind_price_scale_factor_resolver_for(self._wrapped, resolver)
 
     def resolve_split_ratio(
         self,

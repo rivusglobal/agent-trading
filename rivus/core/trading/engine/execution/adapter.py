@@ -37,6 +37,7 @@ from rivus.core.trading.engine.fee.rate_source import BoundedLogOnce, FeeRateSou
 from rivus.core.trading.engine.fill.allowance import (
     BarVolumeBudget,
     FillAllowance,
+    PriceScaleFactorResolver,
     compute_fill_allowance,
     validate_participation_rate,
 )
@@ -433,6 +434,24 @@ def max_participation_rate_for(adapter: ExecutionAdapter, instrument_id: str) ->
 
 
 @runtime_checkable
+class PriceScaleFactorBindable(Protocol):
+    """Optional capability of a simulated adapter to resolve per-bar price-scale factors."""
+
+    def bind_price_scale_factor_resolver(
+        self, resolver: Optional[PriceScaleFactorResolver]
+    ) -> None: ...
+
+
+def bind_price_scale_factor_resolver_for(
+    adapter: ExecutionAdapter,
+    resolver: Optional[PriceScaleFactorResolver],
+) -> None:
+    """Bind ``resolver`` onto ``adapter`` when it supports per-bar price-scale resolution."""
+    if issubclass(type(adapter), PriceScaleFactorBindable):
+        cast(PriceScaleFactorBindable, adapter).bind_price_scale_factor_resolver(resolver)
+
+
+@runtime_checkable
 class DecisionStepRoutingAdapter(Protocol):
     """Capability of a live adapter that routes newly queued MARKET/LIMIT orders on the decision
     step rather than waiting for the next sealed bar."""
@@ -527,6 +546,7 @@ class SimulatedAdapter:
         self.stop_fill_model = settings.stop_fill_model
         self._bar_volume_budget: Optional[BarVolumeBudget] = None
         self._bar_volume_scope_depth: int = 0
+        self._price_scale_factor_resolver: Optional[PriceScaleFactorResolver] = None
         self._venue_constraints = venue_constraints
         self.fees_maker_bps = settings.fees_maker_bps
         self.fees_taker_bps = settings.fees_taker_bps
@@ -686,6 +706,17 @@ class SimulatedAdapter:
         if self._bar_volume_budget is not None:
             self._bar_volume_budget.consume(bar, filled_quantity, self.fill_volume_basis)
 
+    def bind_price_scale_factor_resolver(
+        self, resolver: Optional[PriceScaleFactorResolver]
+    ) -> None:
+        """Bind a per-bar price-scale resolver used to align raw-share bar volumes."""
+        self._price_scale_factor_resolver = resolver
+
+    def _price_scale_factor_for(self, instrument_id: str, bar: Bar) -> Optional[Decimal]:
+        if self._price_scale_factor_resolver is None:
+            return None
+        return self._price_scale_factor_resolver(instrument_id, bar)
+
     def _fill_allowance(self, instrument_id: str, bar: Bar, quantity: Decimal) -> FillAllowance:
         """The one gate every fill path asks: how much of this bar may the order take.
 
@@ -704,7 +735,14 @@ class SimulatedAdapter:
                 capped=True,
             )
         rate = self._max_participation_rate_for(instrument_id)
-        allowance = compute_fill_allowance(bar, quantity, rate, self.fill_volume_basis)
+        price_scale = self._price_scale_factor_for(instrument_id, bar)
+        allowance = compute_fill_allowance(
+            bar,
+            quantity,
+            rate,
+            self.fill_volume_basis,
+            price_scale_factor=price_scale,
+        )
         if self._bar_volume_budget is not None:
             allowance = self._bar_volume_budget.cap_allowance(
                 bar, quantity, rate, self.fill_volume_basis, allowance

@@ -62,6 +62,7 @@ def columns_to_bars(cols: BarColumns, instrument_id: str) -> List[Bar]:
             sell_volume,
             split_factor,
             vwap,
+            price_scale_factor,
         )
         for (
             timestamp,
@@ -76,6 +77,7 @@ def columns_to_bars(cols: BarColumns, instrument_id: str) -> List[Bar]:
             sell_volume,
             split_factor,
             vwap,
+            price_scale_factor,
         ) in zip(
             cols.timestamps,
             _required(cols.open),
@@ -89,6 +91,7 @@ def columns_to_bars(cols: BarColumns, instrument_id: str) -> List[Bar]:
             _optional(cols.sell_volume),
             _optional(cols.split_factor),
             _optional(cols.vwap),
+            _optional(cols.price_scale_factor),
             strict=True,
         )
     ]
