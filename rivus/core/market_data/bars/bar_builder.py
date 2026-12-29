@@ -197,6 +197,9 @@ class Bar:
     sell_volume: Numeric = field(default=float("nan"), compare=False)
     # What the vendor divided this daily bar's prices by for later splits; NaN when not carried.
     split_factor: Numeric = field(default=float("nan"), compare=False)
+    # Price-adjustment multiplier applied to OHLC while ``volume`` remains in raw shares
+    # (``price_adj = price_raw * price_scale_factor``); NaN when prices and volume share a basis.
+    price_scale_factor: Numeric = field(default=float("nan"), compare=False)
 
     @cached_property
     def end_ts(self) -> datetime:

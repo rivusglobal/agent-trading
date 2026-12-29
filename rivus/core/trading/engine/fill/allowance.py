@@ -20,13 +20,64 @@ Order quantities are signed (negative is sell); bar volume is unsigned.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Final, Optional
 
 from rivus.core.contracts.execution_mode import ExecutionMode
 from rivus.core.infra.storage.block_field import finite_decimal
 from rivus.core.market_data.bars.bar_builder import Bar
 from rivus.core.trading.engine.fill.types import FillVolumeBasis
+
+_ZERO: Final[Decimal] = Decimal("0")
+_ONE: Final[Decimal] = Decimal("1")
+
+PriceScaleFactorResolver = Callable[[str, Bar], Optional[Decimal]]
+
+
+def resolve_volume_price_scale(
+    bar: Bar,
+    price_scale_factor: Decimal | None = None,
+) -> Decimal:
+    """Resolve the positive price-adjustment scale factor aligning raw-share volume to bar prices.
+
+    When bar OHLC prices are scaled by ``s`` while ``bar.volume`` stays in raw shares
+    (``price_adj = price_raw * s``), engine order quantities are expressed in adjusted share units
+    (``qty_adj = raw_shares / s``). Dividing raw bar volume by ``s`` aligns volume to the same
+    units so ``qty_adj * price_adj == qty_raw * price_raw``. Returns ``Decimal("1")`` when neither
+    an explicit ``price_scale_factor`` nor ``bar.price_scale_factor`` is set.
+
+    Raises:
+        ValueError: If an explicit or bar-carried scale factor is non-finite or ``<= 0``.
+    """
+    bar_scale_f = float(bar.price_scale_factor)
+    if not math.isnan(bar_scale_f) and (not math.isfinite(bar_scale_f) or bar_scale_f <= 0.0):
+        raise ValueError(
+            f"Bar for {bar.instrument_id!r} at {bar.timestamp.isoformat()} carries invalid "
+            f"price_scale_factor ({bar_scale_f!r}); price scale factor must be finite and > 0."
+        )
+    if price_scale_factor is not None:
+        if not price_scale_factor.is_finite() or price_scale_factor <= _ZERO:
+            raise ValueError(
+                f"price_scale_factor must be finite and strictly positive, "
+                f"got {price_scale_factor!r}"
+            )
+        return price_scale_factor
+    if math.isnan(bar_scale_f):
+        return _ONE
+    return Decimal(str(bar.price_scale_factor))
+
+
+def aligned_bar_volume(
+    bar: Bar,
+    raw_volume: Decimal,
+    *,
+    price_scale_factor: Decimal | None = None,
+) -> Decimal:
+    """Express ``raw_volume`` in the bar's price-adjusted share units."""
+    scale = resolve_volume_price_scale(bar, price_scale_factor)
+    return raw_volume if scale == _ONE else raw_volume / scale
 
 
 def validate_participation_rate(rate: Decimal) -> None:
@@ -91,6 +142,7 @@ class FillAllowance:
     requested_quantity: Decimal
     bar_volume: Decimal
     capped: bool
+    price_scale_factor: Decimal | None = None
 
 
 def compute_fill_allowance(
@@ -98,6 +150,8 @@ def compute_fill_allowance(
     requested_quantity: Decimal,
     max_participation_rate: Decimal,
     volume_basis: FillVolumeBasis = FillVolumeBasis.TOTAL,
+    *,
+    price_scale_factor: Decimal | None = None,
 ) -> FillAllowance:
     """Cap ``requested_quantity`` against the traded volume of ``bar``.
 
@@ -108,18 +162,26 @@ def compute_fill_allowance(
         max_participation_rate: Share of the bar's volume a single fill may
             consume, in ``(0, 1]``.
         volume_basis: Which volume the share applies to (see module docstring).
+        price_scale_factor: Optional positive multiplier ``price_adj / price_raw``
+            for feeds whose OHLC prices are scaled while ``bar.volume`` remains in
+            raw shares. Overrides ``bar.price_scale_factor`` when supplied.
 
     Raises:
-        ValueError: If ``max_participation_rate`` is outside ``(0, 1]``, or if
-            the bar reports negative volume. Negative volume is not a
-            "no liquidity" case but an impossible value, so it fails loud
+        ValueError: If ``max_participation_rate`` is outside ``(0, 1]``, if an
+            explicit or bar-carried ``price_scale_factor`` is non-finite or
+            ``<= 0``, or if the bar reports negative volume. Negative volume is
+            not a "no liquidity" case but an impossible value, so it fails loud
             instead of being silently folded into either answer. Under
             a side basis: if the bar carries no buy/sell split, or the split
             volume is negative or exceeds the bar's total volume.
     """
-    # Validate first, so a bad rate raises even on a zero-volume bar rather
+    # Validate first, so a bad rate or scale raises even on a zero-volume bar rather
     # than being masked by the early return below.
     validate_participation_rate(max_participation_rate)
+    scale = resolve_volume_price_scale(bar, price_scale_factor)
+    applied_scale = (
+        price_scale_factor if price_scale_factor is not None else (scale if scale != _ONE else None)
+    )
 
     # Interrogate volume in float space BEFORE converting to Decimal. A
     # NaN volume must remain "no liquidity" (float('nan') is neither < 0 nor
@@ -127,7 +189,7 @@ def compute_fill_allowance(
     # first would silently turn a no-fill bar into a crash. Writing the
     # positivity guard as `not (x > 0)` rather than `x == 0` keeps it NaN-safe.
     capped_volume = bar.volume
-    if volume_basis is not FillVolumeBasis.TOTAL and requested_quantity != Decimal("0"):
+    if volume_basis is not FillVolumeBasis.TOTAL and requested_quantity != _ZERO:
         capped_volume = _taker_side_volume(bar, requested_quantity, volume_basis)
     volume_f = float(capped_volume)
     if volume_f < 0.0:
@@ -138,13 +200,15 @@ def compute_fill_allowance(
         )
     if not (volume_f > 0.0):
         return FillAllowance(
-            fillable_quantity=Decimal("0"),
+            fillable_quantity=_ZERO,
             requested_quantity=requested_quantity,
-            bar_volume=Decimal("0"),
-            capped=requested_quantity != Decimal("0"),
+            bar_volume=_ZERO,
+            capped=requested_quantity != _ZERO,
+            price_scale_factor=applied_scale,
         )
 
-    bar_volume = Decimal(str(capped_volume))
+    raw_bar_volume = Decimal(str(capped_volume))
+    bar_volume = raw_bar_volume if scale == _ONE else raw_bar_volume / scale
     # The outer min() is redundant given validate_participation_rate above, and
     # is here on purpose: it keeps the hard `<= bar_volume` invariant true even
     # if the rate validation is ever loosened or bypassed. Do not "simplify" it.
@@ -159,6 +223,7 @@ def compute_fill_allowance(
         requested_quantity=requested_quantity,
         bar_volume=bar_volume,
         capped=fillable_magnitude < magnitude,
+        price_scale_factor=applied_scale,
     )
 
 
@@ -231,7 +296,9 @@ class BarVolumeBudget:
         entry = self._consumed.get(self._key(bar))
         if entry is None:
             return raw
-        total_bar_vol = Decimal(str(bar.volume))
+        total_bar_vol = aligned_bar_volume(
+            bar, Decimal(str(bar.volume)), price_scale_factor=raw.price_scale_factor
+        )
         total_cap = min(total_bar_vol, total_bar_vol * max_participation_rate)
         remaining = max(total_cap - entry.total, Decimal("0"))
         if volume_basis is not FillVolumeBasis.TOTAL:
@@ -249,6 +316,7 @@ class BarVolumeBudget:
             requested_quantity=raw.requested_quantity,
             bar_volume=raw.bar_volume,
             capped=fillable_mag < abs(quantity),
+            price_scale_factor=raw.price_scale_factor,
         )
 
     def has_fills(self, bar: Bar) -> bool:

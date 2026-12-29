@@ -100,6 +100,7 @@ from rivus.core.trading.engine.execution.adapter import (
     TelemetryContextBindable,
     apply_split_to_adapter,
     bar_volume_scope_for,
+    bind_price_scale_factor_resolver_for,
     is_approval_gated,
     is_live_equity_adapter,
     max_participation_rate_for,
@@ -377,6 +378,7 @@ class TradingEngine(
         if self._a_share_policy is not None:
             self._exchange.set_market_fill_gate(self._a_share_market_fill_gate)
             self._exchange.set_stop_size(self._a_share_stop_size)
+            bind_price_scale_factor_resolver_for(self._adapter, self._a_share_price_scale_factor)
 
         self._init_universe_state(attachments.perp_funding)
         self._init_run_state(attachments.run_spec)
@@ -595,7 +597,29 @@ class TradingEngine(
         # and live, where nothing is evicted mid-run.
         self._evicted_history_before = {}
         self._exchange.set_cut_buy_size(self._cut_buy_size)
-        self._fill_integrity_auditor = FillIntegrityAuditor()
+        self._fill_integrity_auditor = FillIntegrityAuditor(
+            price_scale_factor_resolver=(
+                self._a_share_price_scale_factor if self._a_share_policy is not None else None
+            )
+        )
+
+    def _a_share_price_scale_factor(self, instrument_id: str, bar: Bar) -> Optional[Decimal]:
+        """Resolve per-bar price-adjustment scale factor from A-share session context."""
+        if self._a_share_policy is None:
+            return None
+        ctx = self._a_share_policy.resolve_session_context(instrument_id, bar.timestamp)
+        if ctx is None:
+            return None
+        if (
+            ctx.require_price_scale_factor
+            and ctx.price_scale_factor is None
+            and math.isnan(float(bar.price_scale_factor))
+        ):
+            raise ValueError(
+                f"A-share session context for {instrument_id!r} at {bar.timestamp.isoformat()} "
+                "requires a positive price_scale_factor, got None"
+            )
+        return ctx.price_scale_factor
 
     def _init_run_state(self, run_spec: RunSpec) -> None:
         """Run flags and counters, trade and evaluation accumulators, the run recorder, and the

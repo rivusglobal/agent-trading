@@ -31,7 +31,9 @@ from rivus.core.prediction_markets.discovery.prediction_contract_serialization i
 
 # Bar fields added after checkpoint schema 2, per dataclass.
 # Decoding an older checkpoint fills them with NaN; any other field-set mismatch still raises.
-_FIELDS_ADDED_WITH_NAN_DEFAULT = {"Bar": frozenset({"buy_volume", "sell_volume"})}
+_FIELDS_ADDED_WITH_NAN_DEFAULT = {
+    "Bar": frozenset({"buy_volume", "sell_volume", "price_scale_factor"})
+}
 # Fields added after checkpoint schema 2 with plain JSON defaults (kept readable across rollouts).
 _FIELDS_ADDED_WITH_DEFAULT: Final[dict[str, dict[str, object]]] = {
     "BarSnapshot": {"protective_stops": []},

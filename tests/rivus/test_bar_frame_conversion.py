@@ -29,6 +29,7 @@ def _frame() -> pd.DataFrame:
             "buy_volume": ["7.5", "bad"],
             "split_factor": [2.0, None],
             "vwap": [2.25, None],
+            "price_scale_factor": [0.5, None],
         }
     )
 
@@ -37,8 +38,8 @@ def test_columns_become_bars_row_for_row() -> None:
     bars = df_to_bars(_frame(), _INSTRUMENT)
 
     assert [astuple(bar) for bar in bars] == [
-        (_INSTRUMENT, _DAYS[0], 1.0, 3.0, 0.5, 2.0, 10.0, 100.0, 4.0, 7.5, None, 2.0, 2.25),
-        (_INSTRUMENT, _DAYS[1], 2.0, 4.0, 0.25, 3.5, 20.0, None, 5.0, None, None, None, None),
+        (_INSTRUMENT, _DAYS[0], 1.0, 3.0, 0.5, 2.0, 10.0, 100.0, 4.0, 7.5, None, 2.0, 2.25, 0.5),
+        (_INSTRUMENT, _DAYS[1], 2.0, 4.0, 0.25, 3.5, 20.0, None, 5.0, None, None, None, None, None),
     ]
     assert {
         type(bars[0].volume),

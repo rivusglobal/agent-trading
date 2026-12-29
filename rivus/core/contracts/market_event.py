@@ -60,6 +60,7 @@ class BarValues:
     trade_count: Optional[int] = None
     vwap: Optional["Numeric"] = None
     split_factor: Optional["Numeric"] = None
+    price_scale_factor: Optional["Numeric"] = None
 
 
 @dataclass(frozen=True)
@@ -237,6 +238,10 @@ class MarketEvent:
             payload["vwap"] = values.vwap
         if values.split_factor is not None and math.isfinite(float(values.split_factor)):
             payload["split_factor"] = values.split_factor
+        if values.price_scale_factor is not None and math.isfinite(
+            float(values.price_scale_factor)
+        ):
+            payload["price_scale_factor"] = values.price_scale_factor
         return cls._from_payload(header, EventType.BAR, payload)
 
     @property

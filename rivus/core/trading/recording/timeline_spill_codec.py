@@ -60,6 +60,7 @@ BAR_STRUCT = pa.struct(
         # reading a spilled bar back lost the split.
         pa.field("buy_volume", pa.float64()),
         pa.field("sell_volume", pa.float64()),
+        pa.field("price_scale_factor", pa.float64()),
     ]
 )
 
@@ -189,6 +190,7 @@ def _encode_bar(bar: Bar) -> dict[str, object]:
         "base_volume": float_or_nan(bar.base_volume),
         "buy_volume": float_or_nan(bar.buy_volume),
         "sell_volume": float_or_nan(bar.sell_volume),
+        "price_scale_factor": float_or_nan(bar.price_scale_factor),
     }
 
 
@@ -352,7 +354,7 @@ def _decode_bars(array: pa.StructArray) -> list[Bar]:
     # A spill written before the taker split has no such column, and a source that
     # never carried the split reads back as None: both mean "not carried" and decode
     # to NaN (upgrade-on-read, the same treatment as Signal.valid_for).
-    for name in ("buy_volume", "sell_volume"):
+    for name in ("buy_volume", "sell_volume", "price_scale_factor"):
         columns[name] = [float_or_nan(v) for v in columns.get(name, [None] * len(array))]
     return _build(Bar, columns)
 
