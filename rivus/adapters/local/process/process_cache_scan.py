@@ -53,8 +53,8 @@ def _module_name(path: Path, repo_root: Path) -> str:
     return ".".join(parts)
 
 
-# Locks, string keys/prefixes, and compiled regexes share cache-shaped infixes
-# (`_admin_check_cache_lock`, `_ALPHA_POOL_ALL_CACHE_KEY`) but are not
+# Locks, string keys/prefixes, schemas, and compiled regexes share cache-shaped
+# infixes (`_admin_check_cache_lock`, `_ALPHA_POOL_ALL_CACHE_KEY`) but are not
 # the mutable maps this guard exists to reset.
 _NOT_A_CACHE_SUFFIXES = (
     "_LOCK",
@@ -63,6 +63,7 @@ _NOT_A_CACHE_SUFFIXES = (
     "_KEYS",
     "_PREFIX",
     "_RE",
+    "_SCHEMA",
     "_TTL",
     "_MAX_SIZE",
     "_SECONDS",
@@ -81,13 +82,124 @@ def _is_cache_name(name: str) -> bool:
     )
 
 
+_MUTABLE_CONTAINERS = (
+    ast.Dict,
+    ast.List,
+    ast.Set,
+    ast.DictComp,
+    ast.ListComp,
+    ast.SetComp,
+)
+_MUTABLE_FACTORY_NAMES = frozenset(
+    {"dict", "list", "set", "bytearray", "defaultdict", "deque", "Counter", "OrderedDict"}
+)
+_IMMUTABLE_SEQUENCE_FACTORIES = frozenset({"frozenset", "tuple"})
+
+
+def _is_mapping_proxy_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id == "MappingProxyType"
+    return (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "types"
+        and func.attr == "MappingProxyType"
+    )
+
+
+def _unwrapped_sequence_elements(arg: ast.expr) -> list[ast.expr]:
+    if isinstance(arg, (ast.List, ast.Set, ast.Tuple)):
+        return list(arg.elts)
+    if isinstance(arg, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        return [arg.elt]
+    return [arg]
+
+
+def _contains_mutable_container(node: ast.expr) -> bool:
+    if isinstance(node, _MUTABLE_CONTAINERS):
+        return True
+    if isinstance(node, ast.Tuple):
+        return any(_contains_mutable_container(elt) for elt in node.elts)
+    if isinstance(node, ast.IfExp):
+        return _contains_mutable_container(node.body) or _contains_mutable_container(node.orelse)
+    if isinstance(node, ast.Starred):
+        return _contains_mutable_container(node.value)
+    if isinstance(node, ast.Call):
+        if _is_mapping_proxy_call(node):
+            return not _is_immutable_mapping_proxy(node)
+        func = node.func
+        callee_name = (
+            func.id
+            if isinstance(func, ast.Name)
+            else func.attr
+            if isinstance(func, ast.Attribute)
+            else ""
+        )
+        if callee_name in _MUTABLE_FACTORY_NAMES:
+            return True
+        if callee_name in _IMMUTABLE_SEQUENCE_FACTORIES:
+            return any(
+                _contains_mutable_container(elt)
+                for arg in node.args
+                for elt in _unwrapped_sequence_elements(arg)
+            )
+    return False
+
+
+def _is_pair_with_mutable_value(node: ast.expr) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) == 2:
+        return _contains_mutable_container(node.elts[1])
+    return _contains_mutable_container(node)
+
+
+def _is_immutable_dict_arg(arg: ast.expr) -> bool:
+    if isinstance(arg, ast.Dict):
+        return not any(_contains_mutable_container(val) for val in arg.values)
+    if isinstance(arg, ast.DictComp):
+        return not _contains_mutable_container(arg.value)
+    if isinstance(arg, (ast.List, ast.Tuple)):
+        return not any(_is_pair_with_mutable_value(elt) for elt in arg.elts)
+    if isinstance(arg, (ast.GeneratorExp, ast.ListComp)):
+        return not _is_pair_with_mutable_value(arg.elt)
+    return not _contains_mutable_container(arg)
+
+
+def _is_immutable_dict_call(node: ast.Call) -> bool:
+    if not (isinstance(node.func, ast.Name) and node.func.id == "dict"):
+        return False
+    if len(node.args) > 1:
+        return False
+    if any(_contains_mutable_container(kw.value) for kw in node.keywords):
+        return False
+    return not node.args or _is_immutable_dict_arg(node.args[0])
+
+
+def _is_immutable_mapping_proxy(node: ast.Call) -> bool:
+    if not _is_mapping_proxy_call(node) or len(node.args) != 1 or node.keywords:
+        return False
+    backing = node.args[0]
+    if isinstance(backing, ast.Dict):
+        return not any(_contains_mutable_container(val) for val in backing.values)
+    if isinstance(backing, ast.DictComp):
+        return not _contains_mutable_container(backing.value)
+    if isinstance(backing, ast.Call):
+        if _is_immutable_dict_call(backing):
+            return True
+        if _is_mapping_proxy_call(backing):
+            return _is_immutable_mapping_proxy(backing)
+    return False
+
+
 def _is_mutable_literal_or_factory(node: ast.expr | None) -> bool:
     if node is None:
         return False
-    if isinstance(node, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)):
+    if isinstance(node, _MUTABLE_CONTAINERS):
         return True
     if isinstance(node, ast.Call):
-        # Any constructor assigned to a cache-shaped name is process state
+        if _is_immutable_mapping_proxy(node):
+            return False
+        # Any other constructor assigned to a cache-shaped name is process state
         # (dict/list/set factories, BoundedLruCache, _PersistingDict, ...).
         return True
     # Alias of another module's cache (``_user_stores = _ctx.user_stores``).
