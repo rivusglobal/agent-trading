@@ -574,3 +574,11 @@ def test_sec_sic_source_provenance_ids_and_non_blocking_cutover() -> None:
         fetch_id = SEC_SIC_FETCH_FIELD_ID[field_name]
         assert fetch_id.startswith("hdr.sgml:ASSIGNED-SIC")
         assert "submissions.sic" not in fetch_id
+
+
+def test_sec_sic_field_descriptions_omit_raw_header_extension() -> None:
+    defs = sec_sic_field_definitions()
+    assert {defn.name for defn in defs} == set(SEC_SIC_FIELD_NAMES)
+    for defn in defs:
+        assert "hdr.sgml" not in defn.description.lower()
+        assert "from SEC EDGAR periodic filing headers" in defn.description
