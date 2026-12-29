@@ -25,6 +25,14 @@ from rivus.core.market_data.catalog.field_store import FieldCatalogStore
 from rivus.core.market_data.catalog.schema import AvailabilityStatus
 from rivus.core.market_data.coverage_ledger import field_check_key, field_series_key
 from rivus.core.market_data.coverage_ledger_hook import require_coverage_ledger
+from rivus.core.market_data.data_coverage_sync import (
+    FieldCoverageWrite,
+    _dual_write_caught_errors,
+    active_batch_cadence_cache,
+    batch_data_coverage_writes,
+    data_coverage_pg_write_enabled,
+    dual_write_field_availability,
+)
 from rivus.core.market_data.fields.constant import OPEN_INTEREST_USD
 from rivus.core.market_data.fields.field.row_coverage import (
     read_row_coverage,
@@ -115,6 +123,28 @@ class AvailabilityWrite:
     pit_exclusion: FieldPitExclusion | None = None
 
 
+def _resolve_field_cadence_guarded(catalog: FieldCatalogStore, field_name: str) -> str:
+    cache = active_batch_cadence_cache()
+    if cache is not None and field_name in cache:
+        return cache[field_name]
+    try:
+        definition = catalog.get_definition(field_name)
+    except _dual_write_caught_errors() as exc:
+        logger.debug(
+            "field_coverage_dual_write_definition_unavailable",
+            extra={
+                "field_name": field_name,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        return ""
+    cadence = definition.cadence.value if definition is not None else ""
+    if cache is not None:
+        cache[field_name] = cadence
+    return cadence
+
+
 def write_availability(catalog: FieldCatalogStore, write: AvailabilityWrite) -> None:
     """Write one availability row and record the days its series holds in the coverage ledger.
 
@@ -142,14 +172,53 @@ def write_availability(catalog: FieldCatalogStore, write: AvailabilityWrite) -> 
             pit_exclusion=write.pit_exclusion,
         )
     )
+    source_family: str | None = None
     if write.latest_obs is not None and catalog.records_series_days:
         if write.earliest_obs is None:
             raise ValueError(f"{write.field_name} has a latest observation and no earliest one")
+        source_family = get_source(write.client).family.value
         record_field_days(
             field_series_key(write.field_name, instrument_id),
-            get_source(write.client).family.value,
+            source_family,
             write.earliest_obs,
             write.latest_obs,
+        )
+    if catalog.records_series_days and data_coverage_pg_write_enabled():
+        if source_family is None:
+            try:
+                source_family = get_source(write.client).family.value
+            except (KeyError, RuntimeError):
+                logger.debug(
+                    "field_coverage_dual_write_source_unregistered",
+                    extra={"client": write.client, "field_name": write.field_name},
+                )
+                source_family = write.client
+        freq = _resolve_field_cadence_guarded(catalog, write.field_name)
+        pit_exc = write.pit_exclusion
+        has_obs = write.earliest_obs is not None and write.latest_obs is not None
+        dual_write_field_availability(
+            FieldCoverageWrite(
+                venue=source_family,
+                instrument_id=instrument_id,
+                freq=freq,
+                field_name=write.field_name,
+                earliest_obs=write.earliest_obs,
+                latest_obs=write.latest_obs,
+                live_capable=(
+                    write.status is AvailabilityStatus.CACHED and has_obs and pit_exc is None
+                ),
+                pit_safe=(pit_exc is None),
+                quarantine_reason=(None if pit_exc is None else pit_exc.latest_filing_reason.value),
+                quarantine_detail=(
+                    None
+                    if pit_exc is None
+                    else {
+                        "client": write.client,
+                        "latest_filing_date": pit_exc.latest_filing_date.isoformat(),
+                        "latest_filing_checked_at": pit_exc.latest_filing_checked_at.isoformat(),
+                    }
+                ),
+            )
         )
     logger.info(
         "field_ingestion_availability_written",
@@ -245,28 +314,29 @@ def write_and_stamp_field_series(
     """
     written = 0
     has_any_series = False
-    for field_name in field_names:
-        observations = list(observations_by_field[field_name])
-        if not observations and policy.skip_empty:
-            continue
-        earliest_ts, latest_ts = write_field_series(
-            scope.store,
-            instrument_id,
-            field_name,
-            observations,
-            mode=scope.write_mode,
-        )
-        if observations:
-            written += len(observations)
-        if earliest_ts is not None and latest_ts is not None:
-            has_any_series = True
-        stamp_field_availability(
-            scope.catalog,
-            field_name=field_name,
-            instrument_id=instrument_id,
-            bounds=(earliest_ts, latest_ts),
-            policy=policy,
-        )
+    with batch_data_coverage_writes(source="catalog_writer.write_and_stamp_field_series"):
+        for field_name in field_names:
+            observations = list(observations_by_field[field_name])
+            if not observations and policy.skip_empty:
+                continue
+            earliest_ts, latest_ts = write_field_series(
+                scope.store,
+                instrument_id,
+                field_name,
+                observations,
+                mode=scope.write_mode,
+            )
+            if observations:
+                written += len(observations)
+            if earliest_ts is not None and latest_ts is not None:
+                has_any_series = True
+            stamp_field_availability(
+                scope.catalog,
+                field_name=field_name,
+                instrument_id=instrument_id,
+                bounds=(earliest_ts, latest_ts),
+                policy=policy,
+            )
     return FieldSeriesStampResult(
         observations_written=written,
         has_any_series=has_any_series,
