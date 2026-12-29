@@ -164,6 +164,7 @@ SP500_REUSED_TICKERS: Final[dict[str, date]] = {
     "MON": date(2018, 6, 7),
     "PX": date(2018, 10, 31),
     "CA": date(2018, 11, 6),
+    "NFX": date(2019, 2, 15),
     "APC": date(2019, 8, 9),
     "STI": date(2019, 12, 9),
     "INFO": date(2022, 3, 2),

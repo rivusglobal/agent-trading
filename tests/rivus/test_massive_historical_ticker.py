@@ -2,29 +2,43 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock
+
+import pytest
 
 from rivus.adapters.massive.bars import MassiveEquityBarFetchSource
 
 
-def _at(year: int, month: int, day: int) -> datetime:
-    return datetime(year, month, day, tzinfo=timezone.utc)
+def _at(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
 
 
-def test_a_departed_companys_request_stops_before_the_tickers_next_holder() -> None:
+@pytest.mark.parametrize(
+    ("series", "ticker", "start_day", "last_day"),
+    [
+        ("ANSS-DELISTED", "ANSS", date(2025, 1, 2), date(2025, 7, 16)),
+        ("NFX-DELISTED", "NFX", date(2018, 1, 2), date(2019, 2, 14)),
+    ],
+)
+def test_a_departed_companys_request_stops_before_the_tickers_next_holder(
+    series: str, ticker: str, start_day: date, last_day: date
+) -> None:
     session = MagicMock()
     session.get.return_value.status_code = 200
     session.get.return_value.json.return_value = {"status": "OK", "results": []}
     source = MassiveEquityBarFetchSource("k" * 20, session=session)
+    end_day = date(2026, 12, 1)
 
-    source.fetch_window("massive_equity:ANSS-DELISTED", _at(2025, 1, 2), _at(2026, 12, 1), "1d")
+    source.fetch_window(f"massive_equity:{series}", _at(start_day), _at(end_day), "1d")
 
     url = session.get.call_args.args[0]
-    assert url.endswith("/ticker/ANSS/range/1/day/2025-01-02/2025-07-16")
+    assert url.endswith(
+        f"/ticker/{ticker}/range/1/day/{start_day.isoformat()}/{last_day.isoformat()}"
+    )
 
     session.get.reset_mock()
     assert not source.fetch_window(
-        "massive_equity:ANSS-DELISTED", _at(2026, 1, 2), _at(2026, 12, 1), "1d"
+        f"massive_equity:{series}", _at(last_day + timedelta(days=1)), _at(end_day), "1d"
     )
     session.get.assert_not_called()
