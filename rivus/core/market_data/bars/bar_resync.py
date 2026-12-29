@@ -73,6 +73,7 @@ from rivus.core.market_data.bars.shard_index import (
 from rivus.core.market_data.bars.timestamp_convention import read_series_epoch
 from rivus.core.market_data.client import Bar as MarketDataBar
 from rivus.core.market_data.coverage_ledger import CoverageLedger, SeriesConvention
+from rivus.core.market_data.data_coverage_sync import dual_write_bar_epoch_bump
 from rivus.core.market_data.equity_adjustment_resync import (
     DAILY_FREQUENCY,
     EQUITY_ADJUSTMENT_RESYNC_EVENT,
@@ -657,10 +658,22 @@ def resync_on_adjustment_basis_change(
             "rel_diff": change.rel_diff,
         },
     )
-    deps.coverage_ledger().bump_epoch(
-        SeriesId(instrument_id, frequency).coverage_key,
+    series = SeriesId(instrument_id, frequency)
+    pin = deps.coverage_ledger().bump_epoch(
+        series.coverage_key,
         _serving_vendor(instrument_id, bars) or bucket_for_instrument(instrument_id),
         SeriesConvention.VERIFIED,
+    )
+    dual_write_bar_epoch_bump(
+        series,
+        epoch=pin.epoch,
+        detail={
+            "trigger": "adjustment_basis_change",
+            "sample_date": change.sample_date.isoformat(),
+            "cached_close": change.cached_close,
+            "fetched_close": change.fetched_close,
+            "rel_diff": change.rel_diff,
+        },
     )
     return change
 

@@ -111,6 +111,13 @@ from rivus.core.market_data.bars.timestamp_convention import (
     read_series_epoch,
 )
 from rivus.core.market_data.client import Bar as MarketDataBar
+from rivus.core.market_data.data_coverage_store import DataCoverageRecord
+from rivus.core.market_data.data_coverage_sync import (
+    data_coverage_pg_write_enabled,
+    dual_write_coverage_records,
+    empty_bar_record,
+    record_from_consolidated_summary,
+)
 from rivus.core.market_data.equity_adjustment_resync import DAILY_FREQUENCY
 from rivus.core.market_data.local_file_io import LocalFileIo
 from rivus.core.market_data.series.identity import SeriesId
@@ -1719,6 +1726,30 @@ _SUMMARY_DERIVE_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+def _dual_write_refreshed_summaries(
+    results: Sequence[tuple[SeriesId, ConsolidatedCoverageSummary | None, bool]],
+    deps: ColdStoreSyncDeps,
+) -> None:
+    if not data_coverage_pg_write_enabled():
+        return
+    records: list[DataCoverageRecord] = []
+    for target, summary, ok in results:
+        if not ok:
+            continue
+        if summary is None:
+            epoch = deps.stored_shard_epoch(target.instrument_id, target.frequency)
+            rec = empty_bar_record(target, epoch=0 if epoch is None else epoch)
+        else:
+            rec = record_from_consolidated_summary(target, summary)
+        if rec is not None:
+            records.append(rec)
+    if records:
+        dual_write_coverage_records(
+            records,
+            source="cold_store_sync.refresh_consolidated_summary",
+        )
+
+
 def _refresh_frequency_group(
     backend: StorageBackend,
     freq: str,
@@ -1783,6 +1814,7 @@ def _refresh_frequency_group(
         )
         if not committed:
             all_ok = False
+    _dual_write_refreshed_summaries(results, deps)
     return all_ok
 
 
