@@ -4,8 +4,8 @@ Stored values stay as filed. A daily bar carries ``split_factor``: the number it
 divided by, taken from the same response. A value filed on day ``d`` is divided by the factor of the
 last daily bar on or before ``d``, which puts it on the share basis of the stored closes, splits
 after the read date included: value / close is what was knowable then, the per-share level alone
-reflects later splits. A name whose factor is unknown, and any read on a non-daily grid, is
-missing, never unadjusted.
+reflects later splits. A name whose factor is unknown, and any read on a non-daily grid without
+served daily bars, is missing, never unadjusted.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import bisect
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -99,6 +99,13 @@ class SplitFactors:
 
 
 NO_FACTORS = SplitFactors((), date.min)
+
+
+def share_basis_frequency(frequency: str, served_frequencies: Collection[str] | None = None) -> str:
+    """Bar frequency supplying the share basis for split-adjusted fields."""
+    if served_frequencies is not None and DAILY_FREQUENCY in served_frequencies:
+        return DAILY_FREQUENCY
+    return frequency
 
 
 def off_share_basis(field_name: str, frequency: str) -> bool:

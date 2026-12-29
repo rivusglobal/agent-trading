@@ -48,6 +48,7 @@ from rivus.core.market_data.bars.provider import BarProvider, HistoricalBarProvi
 from rivus.core.market_data.catalog.canonical import canonical_field_instrument_id
 from rivus.core.market_data.coverage_ledger import field_series_key
 from rivus.core.market_data.coverage_ledger_hook import require_coverage_ledger
+from rivus.core.market_data.equity_adjustment_resync import DAILY_FREQUENCY
 from rivus.core.market_data.fields.bar_field_venue import require_bar_field_available
 from rivus.core.market_data.fields.constant import (
     BAR_FIELD_BACKFILL_HINT,
@@ -172,6 +173,18 @@ class FieldSeriesPolicy:
 
 _DEFAULT_LOCATION = FieldStoreLocation()
 _DEFAULT_POLICY = FieldSeriesPolicy()
+
+
+@dataclass(frozen=True)
+class _AlignedReadRequest:
+    """Inputs for :meth:`FieldStore._read_aligned` with an explicit share-basis frequency."""
+
+    instrument_id: str
+    name: str
+    lookback: int
+    grid: BarGrid
+    asof: datetime
+    basis_frequency: str
 
 
 class FieldStore:
@@ -873,6 +886,43 @@ class FieldStore:
         ``lookback < 1`` or (on a calendar-bound grid) an ``asof`` that is not a
         real trading session.
         """
+        return self._read_aligned(
+            _AlignedReadRequest(
+                instrument_id=instrument_id,
+                name=name,
+                lookback=lookback,
+                grid=grid,
+                asof=asof,
+                basis_frequency=grid.bar_frequency.value,
+            )
+        )
+
+    def read_aligned_on_daily_basis(
+        self,
+        instrument_id: str,
+        name: str,
+        lookback: int,
+        grid: BarGrid,
+        asof: datetime,
+    ) -> list[float]:
+        """Like :meth:`read_aligned`, using daily split factors when ``grid`` is intraday."""
+        return self._read_aligned(
+            _AlignedReadRequest(
+                instrument_id=instrument_id,
+                name=name,
+                lookback=lookback,
+                grid=grid,
+                asof=asof,
+                basis_frequency=DAILY_FREQUENCY,
+            )
+        )
+
+    def _read_aligned(self, req: _AlignedReadRequest) -> list[float]:
+        instrument_id = req.instrument_id
+        name = req.name
+        lookback = req.lookback
+        grid = req.grid
+        asof = req.asof
         if lookback < 1:
             raise ValueError(f"lookback must be >= 1, got {lookback}")
         definition = self._definition(name)
@@ -886,7 +936,7 @@ class FieldStore:
         # Read the full native series: a count-bounded read anchors at the DATASET TAIL, not at
         # ``asof``, so for any historical ``asof`` it would return tail bars the as-of cut
         # below then discards (all leading-NaN). The view makes the full series free to hold.
-        if off_share_basis(name, grid.bar_frequency.value):
+        if off_share_basis(name, req.basis_frequency):
             self._last_split_unknown[(instrument_id, name)] = (asof, True)
             return [math.nan] * lookback
         view = self._native_view(instrument_id, name, grid.bar_frequency.value)
