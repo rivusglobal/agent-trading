@@ -1,0 +1,53 @@
+index_id,symbol,reason
+sp500,APC-DELISTED,Anadarko: Tiingo now lists another company under APC
+sp500,STI-DELISTED,SunTrust: Tiingo now lists another company under STI
+sp500,CDAY,Ceridian: renamed DAY; the row is DAY
+sp500,LLL,L-3 Communications: Tiingo lists the ticker only as an ETF
+sp500,TSS,Total System Services: Tiingo lists the ticker only as an ETF
+sp500,ADT-DELISTED,"It left the index on 2016-05-03, and Tiingo also lists a later security under it (from 2018-01-19)"
+sp500,AGN-DELISTED,"Tiingo's one listing under the ticker runs 1989-06-22 to 2020-05-08; it left the index on 2015-03-23, so that listing is not shown to be this company's"
+sp500,ALTR-DELISTED,"It left the index on 2015-12-29, and Tiingo also lists a later security under it (from 2017-11-01)"
+sp500,APOL,"Tiingo's stock listings under the ticker start 2016-01-04 or later, after it left the index on 2013-07-01"
+sp500,BBBY-DELISTED,"Tiingo's stock listings under the ticker start 2025-11-05 or later, after it left the index on 2017-07-26"
+sp500,BEAM-DELISTED,"It left the index on 2014-05-01, and Tiingo also lists a later security under it (from 2020-02-06)"
+sp500,BIG,Tiingo's ticker list has no row for it
+sp500,BMC,Tiingo's ticker list has no row for it
+sp500,BTU-DELISTED,"It left the index on 2014-09-22, and Tiingo also lists a later security under it (from 2017-04-03)"
+sp500,CA-DELISTED,"It left the index on 2018-11-06, and Tiingo also lists a later security under it (from 2023-12-14)"
+sp500,CAM-DELISTED,Tiingo lists the ticker only as an ETF
+sp500,CB-DELISTED,"Tiingo's one listing under the ticker runs 1984-09-07 to 2026-12-23; it left the index on 2016-01-15, so that listing is not shown to be this company's"
+sp500,CSRA-DELISTED,"It left the index on 2018-04-04, and Tiingo also lists a later security under it (from 2026-08-12)"
+sp500,DELL-DELISTED,"It left the index on 2013-10-29, and Tiingo also lists a later security under it (from 2018-12-21)"
+sp500,DF,Tiingo's ticker list has no row for it
+sp500,DNB-DELISTED,"It left the index on 2017-04-05, and Tiingo also lists a later security under it (from 2020-07-01)"
+sp500,DO,"It left the index on 2016-10-03, and Tiingo also lists a later security under it (from 2022-03-30)"
+sp500,DOW-DELISTED,"It left the index on 2017-09-01, and Tiingo also lists a later security under it (from 2019-03-20)"
+sp500,DTV-DELISTED,"Tiingo's stock listings under the ticker start 2016-09-30 or later, after it left the index on 2015-07-29"
+sp500,EMC-DELISTED,"It left the index on 2016-09-08, and Tiingo also lists a later security under it (from 2023-05-15)"
+sp500,ENDP,Tiingo's ticker list has no row for it
+sp500,ESV,Tiingo's ticker list has no row for it
+sp500,FTR,"It left the index on 2017-03-20, and Tiingo also lists a later security under it (from 2020-04-23)"
+sp500,HOT,Tiingo lists the ticker only as an ETF
+sp500,IGT,Tiingo's ticker list has no row for it
+sp500,JCP,Tiingo's ticker list has no row for it
+sp500,LIFE-DELISTED,"Tiingo's stock listings under the ticker start 2026-01-29 or later, after it left the index on 2014-01-24"
+sp500,LO-DELISTED,"It left the index on 2015-06-12, and Tiingo also lists a later security under it (from 2026-12-15)"
+sp500,LSI-DELISTED,"Tiingo's one listing under the ticker runs 1995-06-21 to 2023-07-19; it left the index on 2014-05-08, so that listing is not shown to be this company's"
+sp500,MNK,Tiingo's ticker list has no row for it
+sp500,MOLX,Tiingo's ticker list has no row for it
+sp500,MON-DELISTED,"It left the index on 2018-06-07, and Tiingo also lists a later security under it (from 2021-03-16)"
+sp500,NE-DELISTED,"Tiingo's stock listings under the ticker start 2021-06-09 or later, after it left the index on 2015-07-20"
+sp500,PCL,Tiingo's ticker list has no row for it
+sp500,PCS-DELISTED,"It left the index on 2013-05-01, and Tiingo also lists a later security under it (from 2025-08-01)"
+sp500,PLL-DELISTED,"It left the index on 2015-08-31, and Tiingo also lists a later security under it (from 2018-01-02)"
+sp500,POM-DELISTED,"It left the index on 2016-03-30, and Tiingo also lists a later security under it (from 2025-10-08)"
+sp500,PX-DELISTED,"Tiingo's one listing under the ticker runs 1992-06-17 to 2025-11-05; it left the index on 2018-10-31, so that listing is not shown to be this company's"
+sp500,S-DELISTED,"It left the index on 2013-07-09, and Tiingo also lists a later security under it (from 2021-06-30)"
+sp500,SE-DELISTED,"It left the index on 2017-02-28, and Tiingo also lists a later security under it (from 2017-10-20)"
+sp500,SNDK-DELISTED,"It left the index on 2016-05-13, and Tiingo also lists a later security under it (from 2025-02-24)"
+sp500,SPLS-DELISTED,"It left the index on 2017-09-18, and Tiingo also lists a later security under it (from 2026-01-16)"
+sp500,TE-DELISTED,"Tiingo's stock listings under the ticker start 2021-07-08 or later, after it left the index on 2016-07-01"
+sp500,TYC,Tiingo's ticker list has no row for it
+sp500,WIN,Tiingo's ticker list has no row for it
+venue:hyperliquid_perp,*,hand-picked list
+venue:okx_spot,*,hand-picked list

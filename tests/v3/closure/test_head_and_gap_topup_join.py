@@ -1,0 +1,63 @@
+"""A head or gap top-up reaches the bar that touches the stored coverage.
+
+Coverage counts bar starts, the vendor window bar closes; without the extra bar width OKX 1d
+series lost 2021-02-28, 2021-05-30 and 2026-04-30 and the ledger recorded them as held.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from rivus.core.market_data.bars import provider
+from rivus.core.market_data.bars.coverage_holes import Hole, HoleKind
+
+STORED_HEAD = datetime(2021, 3, 1, tzinfo=timezone.utc)
+DAY = timedelta(days=1)
+
+
+@pytest.mark.parametrize("kind", [HoleKind.HEAD_TOPUP, HoleKind.GAP_TOPUP])
+def test_the_bar_before_the_stored_coverage_is_fetched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: HoleKind
+) -> None:
+    starts = [STORED_HEAD + n * DAY for n in range(-4, 3)]
+    fetched: list[datetime] = []
+
+    def _vendor(request: provider.LiveBackfillRequest, *_a: object, **_k: object) -> list:
+        assert request.start is not None
+        # The vendor clients' window: [start, end) on the bar's close instant.
+        fetched.extend(s for s in starts if request.start <= s + DAY < request.end)
+        return []
+
+    monkeypatch.setattr(provider, "_fetch_live_backfill_bars_with_retry", _vendor)
+    monkeypatch.setattr(
+        provider, "_refetch_full_history_on_basis_change", lambda _s, bars, **_k: bars
+    )
+    series = provider.StoredBarSeries("okx_perp:BTC-USDT-SWAP", "1d", tmp_path)
+    provider._fetch_hole_bars(
+        provider._EnsureContext(series, None, None),
+        Hole(STORED_HEAD - 3 * DAY, STORED_HEAD, kind, STORED_HEAD),
+    )
+
+    assert fetched == [STORED_HEAD - n * DAY for n in (4, 3, 2, 1)]
+
+
+@pytest.mark.parametrize("kind", [HoleKind.HEAD_TOPUP, HoleKind.GAP_TOPUP])
+def test_a_vendor_returning_only_the_stored_bar_has_nothing_for_the_hole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: HoleKind
+) -> None:
+    # Equity clients filter [start, end) on the bar's start, so the wider window reaches it.
+    stored = SimpleNamespace(timestamp=STORED_HEAD)
+    monkeypatch.setattr(
+        provider, "_fetch_live_backfill_bars_with_retry", lambda *_a, **_k: [stored]
+    )
+    series = provider.StoredBarSeries("tiingo_iex:AAPL", "1d", tmp_path)
+
+    with pytest.raises(provider.NoBarsAvailableError):
+        provider._fetch_hole_bars(
+            provider._EnsureContext(series, None, None),
+            Hole(STORED_HEAD - 3 * DAY, STORED_HEAD, kind, STORED_HEAD),
+        )

@@ -1,0 +1,45 @@
+kind	game_id	et_date	rule	reason	evidence
+DATE		2025-12-12	DATA_QUALITY	incomplete or unreliable market data	not distributed
+DATE		2025-12-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+DATE		2026-02-22	DATA_QUALITY	incomplete or unreliable market data	not distributed
+DATE		2026-03-19	DATA_QUALITY	incomplete or unreliable market data	not distributed
+DATE		2026-04-03	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-chi-nop-2024-10-23	2024-10-23	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-orl-mia-2024-10-23	2024-10-23	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-gsw-hou-2024-11-02	2024-11-02	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-ind-dal-2024-11-04	2024-11-04	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-por-nop-2024-11-04	2024-11-04	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-dal-uta-2024-11-14	2024-11-14	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-cha-bkn-2024-11-19	2024-11-19	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-gsw-min-2025-01-15	2025-01-15	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-cha-bkn-2025-02-10	2025-02-10	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-den-min-2025-11-15	2025-11-15	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-atl-det-2025-12-12	2025-12-12	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-chi-cha-2025-12-12	2025-12-12	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-cle-was-2025-12-12	2025-12-12	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-ind-phi-2025-12-12	2025-12-12	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-phi-atl-2025-12-14	2025-12-14	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-det-uta-2025-12-26	2025-12-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-lac-por-2025-12-26	2025-12-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-mil-mem-2025-12-26	2025-12-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-phi-chi-2025-12-26	2025-12-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-phx-nop-2025-12-26	2025-12-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-sas-cha-2026-01-31	2026-01-31	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-nop-cha-2026-02-02	2026-02-02	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-ind-nyk-2026-02-10	2026-02-10	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-bos-lal-2026-02-22	2026-02-22	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-sas-nyk-2026-03-01	2026-03-01	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-lac-nop-2026-03-19	2026-03-19	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-lal-mia-2026-03-19	2026-03-19	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-mil-uta-2026-03-19	2026-03-19	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-phx-sas-2026-03-19	2026-03-19	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-min-phi-2026-04-03	2026-04-03	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-nyk-atl-2026-04-25	2026-04-25	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-cle-tor-2026-04-26	2026-04-26	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-okc-phx-2026-04-27	2026-04-27	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-den-min-2026-04-30	2026-04-30	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-cle-det-2026-05-07	2026-05-07	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-sas-min-2026-05-08	2026-05-08	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-cle-det-2026-05-13	2026-05-13	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-nyk-cle-2026-05-23	2026-05-23	DATA_QUALITY	incomplete or unreliable market data	not distributed
+GAME	nba-okc-sas-2026-05-24	2026-05-24	DATA_QUALITY	incomplete or unreliable market data	not distributed

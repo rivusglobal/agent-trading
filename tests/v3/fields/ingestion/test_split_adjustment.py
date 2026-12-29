@@ -1,0 +1,670 @@
+"""Per-share SEC values are split-adjusted on read by the factor stored on the daily bars."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+import pandas as pd
+import pytest
+
+from rivus.adapters.finra.source import finra_short_interest_field_definition
+from rivus.adapters.local.storage.local_backend import LocalStorageBackend
+from rivus.adapters.polygon.fundamentals_source import polygon_field_definitions
+from rivus.adapters.sec.sec_13f_source import sec_13f_field_definitions
+from rivus.adapters.sec.xbrl_source import xbrl_field_definitions
+from rivus.adapters.tiingo.adapter import _split_adjusted_daily_bars
+from rivus.core.market_data.bars import provider
+from rivus.core.market_data.bars.bar_builder import Bar, Frequency
+from rivus.core.market_data.bars.provider import (
+    BarProvider,
+    HistoricalBarProvider,
+    _bar_shard_row,
+)
+from rivus.core.market_data.bars.sources.us_equity_bar_source import (
+    GENERIC_US_EQUITY_PREFIX,
+    YFINANCE_EQUITY,
+)
+from rivus.core.market_data.client import Bar as MarketDataBar
+from rivus.core.market_data.fields.data_context import DataContext
+from rivus.core.market_data.fields.field.store import (
+    FieldSeriesPolicy,
+    FieldStore,
+    FieldStoreLocation,
+)
+from rivus.core.market_data.fields.field.types import FieldObservation
+from rivus.core.market_data.fields.ingestion.field.writer import (
+    read_full_series,
+    write_field_series,
+)
+from rivus.core.market_data.fields.split_adjustment import (
+    SPLIT_FACTORS_FILENAME,
+    SplitFactors,
+    factors_from_bars,
+    split_factors,
+    write_split_factors,
+)
+from rivus.core.market_data.fields.types import CarryRoute, InstrumentMeta, ResolvedUniverse
+from rivus.core.market_data.hooks.live_fetch_hook import BAR_NO_BACKFILL_ENV
+from rivus.core.market_data.series.identity import SeriesId
+from rivus.core.market_data.trading_calendar import MarketCalendar
+from rivus.core.research.features.bar.grid import BarGrid
+
+_ID = "tiingo_iex:NVDA"
+_UNFACTORED = "alpaca_equity:NVDA"
+_FIELD = "xbrl_book_value_ps"
+_DAILY = BarGrid(Frequency.D_1, MarketCalendar.CONTINUOUS)
+_SPLIT = date(2024, 6, 10)
+_AS_TRADED_CLOSE = 1100.0
+
+
+def _at(month: int, day: int) -> datetime:
+    return datetime(2024, month, day, 12, tzinfo=timezone.utc)
+
+
+def _vendor_bar(day: date) -> Bar:
+    """What the Tiingo adapter stores for a row served after the 10:1 split."""
+    factor = 10.0 if day < _SPLIT else 1.0
+    close = _AS_TRADED_CLOSE if day < _SPLIT else _AS_TRADED_CLOSE / 10.0
+    [served] = _split_adjusted_daily_bars(
+        _ID,
+        [
+            {
+                "date": f"{day}T00:00:00Z",
+                "open": close,
+                "high": close,
+                "low": close,
+                "close": close,
+                "volume": 100.0,
+                "adjVolume": 100.0 * factor,
+                "splitFactor": 1.0,
+            }
+        ],
+    )
+    assert served.split_factor is not None
+    return Bar(
+        instrument_id=_ID,
+        timestamp=served.timestamp,
+        frequency=Frequency.D_1,
+        open=served.open,
+        high=served.high,
+        low=served.low,
+        close=served.close,
+        volume=served.volume,
+        split_factor=served.split_factor,
+    )
+
+
+class _History:
+    def __init__(self, first: date, last: date) -> None:
+        days = (first + timedelta(days=n) for n in range((last - first).days + 1))
+        self._bars = [_vendor_bar(day) for day in days]
+
+    def get_bars(self, instrument_id: str, lookback: int, frequency: str) -> list[Bar]:
+        return self._bars if instrument_id == _ID else []
+
+
+def _store(root: Path, history: _History) -> FieldStore:
+    store = FieldStore(
+        {d.name: d for d in xbrl_field_definitions()},
+        location=FieldStoreLocation(root=root),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    filed = [FieldObservation(_at(5, 29), 100.0), FieldObservation(_at(8, 28), 12.0)]
+    write_field_series(store, "NVDA", _FIELD, filed)
+    return store
+
+
+_FULL = _History(date(2024, 5, 1), date(2024, 9, 1))
+
+
+def _read(store: FieldStore, instrument_id: str, asof: datetime) -> list[float]:
+    return [o.value for o in store.read_raw(instrument_id, _FIELD, None, asof)]
+
+
+def test_split_inside_the_window_restates_only_the_earlier_filing(tmp_path: Path) -> None:
+    store = _store(tmp_path, _FULL)
+    assert _read(store, _ID, _at(9, 1)) == [10.0, 12.0]
+    assert store.read_aligned(_ID, _FIELD, 3, _DAILY, asof=_at(8, 29)) == [10.0, 10.0, 12.0]
+    assert [o.value for o in read_full_series(store, "NVDA", _FIELD)] == [100.0, 12.0]
+
+
+def test_a_read_before_the_split_gives_the_ratio_a_trader_saw_then(tmp_path: Path) -> None:
+    store = _store(tmp_path, _FULL)
+    (value,) = _read(store, _ID, _at(6, 5))
+    close = _FULL.get_bars(_ID, 0, "1d")[0].close
+    assert value / float(close) == pytest.approx(100.0 / _AS_TRADED_CLOSE)
+
+
+@pytest.mark.parametrize(
+    ("instrument_id", "history"),
+    (
+        (_UNFACTORED, _FULL),
+        ("NVDA", _FULL),
+        (_ID, _History(date(2024, 6, 1), date(2024, 9, 1))),
+        (_ID, _History(date(2024, 5, 1), date(2024, 5, 28))),
+    ),
+)
+def test_an_unknown_factor_reads_as_missing_and_is_labelled_not_raised(
+    tmp_path: Path, instrument_id: str, history: _History
+) -> None:
+    context = DataContext(
+        timestamp=_at(6, 5),
+        universe=cast(ResolvedUniverse, None),
+        _store=_store(tmp_path, history),
+        bar_grid=_DAILY,
+    )
+    assert context.get_raw_field(instrument_id, _FIELD) == []
+    assert math.isnan(context.get_field(instrument_id, _FIELD, 1)[0])
+    assert {(e["instrument_id"], e["reason"]) for e in context.field_coverage_events()} == {
+        (instrument_id, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+
+def test_an_intraday_read_is_the_same_labelled_skip(tmp_path: Path) -> None:
+    context = DataContext(
+        timestamp=_at(9, 1),
+        universe=cast(ResolvedUniverse, None),
+        _store=_store(tmp_path, _FULL),
+        bar_grid=BarGrid(Frequency.H_1, MarketCalendar.CONTINUOUS),
+    )
+    assert context.get_raw_field(_ID, _FIELD) == []
+    assert [math.isnan(v) for v in context.get_field(_ID, _FIELD, 2)] == [True, True]
+    assert {(e["instrument_id"], e["reason"]) for e in context.field_coverage_events()} == {
+        (_ID, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+
+def test_thin_days_take_their_spans_one_factor() -> None:
+    # 1:10 reverse split on 06-10; whole-share adjVolume makes thin days read 0.0959 and 0.0870.
+    rows = [
+        (6, 5, 73, 7, 1.0),
+        (6, 6, 100_000, 10_000, 1.0),
+        (6, 7, 23, 2, 1.0),
+        (6, 10, 40, 40, 0.1),
+    ]
+    bars = _split_adjusted_daily_bars(
+        _ID,
+        [
+            {
+                "date": date(2024, m, d).isoformat(),
+                "open": 1.0,
+                "high": 1.0,
+                "low": 1.0,
+                "close": 1.0,
+                "volume": v,
+                "adjVolume": a,
+                "splitFactor": s,
+            }
+            for m, d, v, a, s in rows
+        ],
+    )
+    factor = 10_009 / 100_096
+    assert [b.split_factor for b in bars] == pytest.approx([factor, factor, factor, 1.0])
+    assert [b.close for b in bars] == pytest.approx([1 / factor] * 3 + [1.0])
+
+
+def test_a_child_with_only_window_bars_uses_the_parents_whole_history(tmp_path: Path) -> None:
+    child = _store(tmp_path, _History(date(2024, 7, 1), date(2024, 9, 1)))
+    write_split_factors(tmp_path, _FULL, [_ID, "okx:BTC-USDT-SWAP"])
+    assert _read(child, _ID, _at(9, 1)) == [10.0, 12.0]
+
+
+def test_the_factor_survives_the_bar_shard_and_a_missing_series_is_not_fetched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(BAR_NO_BACKFILL_ENV, "1")
+    bar = _vendor_bar(date(2024, 6, 5))
+    (tmp_path / "consolidated").mkdir()
+    shard = f"{SeriesId(_ID, '1d').shard_prefix}202406.feather"
+    row = _bar_shard_row(cast(MarketDataBar, bar), _ID, pd.Timestamp(bar.timestamp), None)
+    pd.DataFrame([row]).to_feather(tmp_path / "consolidated" / shard)
+    history = HistoricalBarProvider(tmp_path, fetch_missing=False)
+    assert [b.split_factor for b in history.get_bars(_ID, 0, "1d")] == [10.0]
+    assert history.get_bars("tiingo_iex:ABSENT", 0, "1d") == []
+
+
+def test_a_parent_with_an_empty_bar_root_reads_factors_from_the_cold_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bar = _vendor_bar(date(2024, 6, 5))
+    stored = tmp_path / "store" / "bar" / "consolidated"
+    stored.mkdir(parents=True)
+    shard = f"{SeriesId(_ID, '1d').shard_prefix}202406_M.feather"
+    pd.DataFrame(
+        [_bar_shard_row(cast(MarketDataBar, bar), _ID, pd.Timestamp(bar.timestamp), None)]
+    ).to_feather(stored / shard)
+    monkeypatch.delenv(BAR_NO_BACKFILL_ENV, raising=False)
+    monkeypatch.setattr(provider, "_is_gcp_cloud_backend", lambda: False)
+    monkeypatch.setattr(provider, "_s3_bucket_configured", lambda: True)
+    monkeypatch.setattr(
+        provider, "_get_cold_store_backend", lambda: LocalStorageBackend(tmp_path / "store")
+    )
+    monkeypatch.setattr(provider, "current_series_epoch", lambda _key: 0)
+    history = HistoricalBarProvider(tmp_path / "node_bars", fetch_missing=False)
+    write_split_factors(tmp_path / "run", history, [_ID])
+    staged = (tmp_path / "run" / SPLIT_FACTORS_FILENAME).read_text()
+    assert json.loads(staged)[_ID]["steps"] == [["2024-06-05", 10.0]]
+
+
+class _FactorBars:
+    """Daily bars that carry only a day and a factor."""
+
+    def __init__(self, factors: list[float]) -> None:
+        self._bars = [
+            SimpleNamespace(timestamp=_at(6, 1 + n), split_factor=f) for n, f in enumerate(factors)
+        ]
+
+    def get_bars(self, instrument_id: str, lookback: int, frequency: str) -> list[SimpleNamespace]:
+        return self._bars
+
+
+def _steps(factors: list[float], instrument_id: str = _ID) -> SplitFactors:
+    return factors_from_bars(cast(BarProvider, _FactorBars(factors)), instrument_id)
+
+
+def test_a_factor_applies_from_its_first_day_through_the_last_bar() -> None:
+    first, second, last = date(2024, 6, 1), date(2024, 6, 10), date(2024, 6, 20)
+    factors = SplitFactors(((first, 1.0), (second, 10.0)), last)
+
+    assert factors.at(second) == 10.0
+    assert factors.at(last) == 10.0
+    assert math.isnan(factors.at(last + timedelta(days=1)))
+    assert math.isnan(factors.at(first - timedelta(days=1)))
+
+
+def test_equal_factors_merge_into_one_step_and_a_real_change_starts_a_new_one() -> None:
+    assert [f for _, f in _steps([1.0, 1.0000001]).steps] == [1.0]
+    assert [f for _, f in _steps([1.0, 1.01]).steps] == [1.0, 1.01]
+    assert len(_steps([math.nan, math.nan]).steps) == 1
+    assert len(_steps([1.0, math.nan]).steps) == 2
+
+
+def test_only_us_equity_series_carry_factors() -> None:
+    assert len(_steps([1.0], f"{GENERIC_US_EQUITY_PREFIX}:NVDA").steps) == 1
+    assert len(_steps([1.0], f"{YFINANCE_EQUITY}:NVDA").steps) == 1
+    assert _steps([1.0], "alpaca_equity:NVDA").steps == ()
+    assert _steps([1.0], "okx:BTC-USDT-SWAP").steps == ()
+    assert _steps([1.0], "NVDA").steps == ()
+
+
+def test_a_staged_root_never_falls_back_to_bars_for_a_name_it_lacks(tmp_path: Path) -> None:
+    write_split_factors(tmp_path, _FULL, [_ID, "okx:BTC-USDT-SWAP"])
+    staged = json.loads((tmp_path / SPLIT_FACTORS_FILENAME).read_text())
+    assert list(staged) == [_ID]
+
+    other = "tiingo_iex:AAPL"
+    assert split_factors(tmp_path, cast(BarProvider, _FactorBars([2.0])), other).steps == ()
+
+
+def test_a_store_that_is_not_frozen_sees_a_resynced_history_on_the_next_read(
+    tmp_path: Path,
+) -> None:
+    history = _History(date(2024, 5, 1), date(2024, 9, 1))
+    store = _store(tmp_path, history)
+    assert _read(store, _ID, _at(9, 1)) == [10.0, 12.0]
+
+    history._bars = _History(date(2024, 7, 1), date(2024, 9, 1))._bars
+
+    assert _read(store, _ID, _at(9, 1)) == [12.0]
+
+
+def test_a_filing_with_an_unknown_factor_is_flagged_from_its_own_instant(tmp_path: Path) -> None:
+    store = _store(tmp_path, _History(date(2024, 6, 1), date(2024, 9, 1)))
+    assert _read(store, _ID, _at(9, 1)) == [12.0]
+
+    assert store.split_factor_unknown(_ID, _FIELD, _at(5, 29), "1d")
+    assert not store.split_factor_unknown(_ID, _FIELD, _at(5, 28), "1d")
+
+
+class _DatedFactorHistory:
+    """Daily bar history with explicit per-day split factors for one or more instruments."""
+
+    def __init__(self, bars_by_id: dict[str, list[tuple[date, float]]]) -> None:
+        self._bars = {
+            iid: [
+                Bar(
+                    instrument_id=iid,
+                    timestamp=datetime(d.year, d.month, d.day, tzinfo=timezone.utc),
+                    frequency=Frequency.D_1,
+                    open=100.0,
+                    high=100.0,
+                    low=100.0,
+                    close=100.0,
+                    volume=1000.0,
+                    split_factor=factor,
+                )
+                for d, factor in rows
+            ]
+            for iid, rows in bars_by_id.items()
+        }
+
+    def get_bars(self, instrument_id: str, lookback: int, frequency: str) -> list[Bar]:
+        return self._bars.get(instrument_id, [])
+
+
+def _daily_range(
+    first: date, last: date, factor_fn: Callable[[date], float]
+) -> list[tuple[date, float]]:
+    return [
+        (day, float(factor_fn(day)))
+        for n in range((last - first).days + 1)
+        for day in (first + timedelta(days=n),)
+    ]
+
+
+_XBRL_SPLIT_FIELDS = (
+    "xbrl_book_value_ps",
+    "xbrl_cfo_ps",
+    "xbrl_sales_ps",
+    "xbrl_shares_outstanding",
+)
+
+
+def _stage_pre_bar_split_fixture(tmp_path: Path) -> tuple[FieldStore, ResolvedUniverse]:
+    amt = "tiingo_iex:AMT"
+    agilent = "yfinance_equity:A"
+    aapl = "tiingo_iex:AAPL"
+    nvda = "yfinance_equity:NVDA"
+    bar_start, bar_end = date(2015, 1, 2), date(2025, 12, 31)
+    history = _DatedFactorHistory(
+        {
+            amt: _daily_range(bar_start, bar_end, lambda _d: 1.0),
+            agilent: _daily_range(bar_start, bar_end, lambda _d: 1.0),
+            aapl: _daily_range(bar_start, bar_end, lambda d: 4.0 if d < date(2020, 8, 31) else 1.0),
+            nvda: _daily_range(
+                bar_start, bar_end, lambda d: 10.0 if d < date(2024, 6, 10) else 1.0
+            ),
+        }
+    )
+    defs = {
+        d.name: d
+        for d in [
+            *xbrl_field_definitions(),
+            *polygon_field_definitions(),
+            *sec_13f_field_definitions(),
+            finra_short_interest_field_definition(),
+        ]
+    }
+    store = FieldStore(
+        defs,
+        location=FieldStoreLocation(root=tmp_path / "canonical"),
+        policy=FieldSeriesPolicy(
+            bar_provider=history, frozen_history=True, carry_route=CarryRoute.ENGINE
+        ),
+    )
+    pre_bar_ts = datetime(2009, 5, 1, 20, tzinfo=timezone.utc)
+    series_by_symbol: dict[str, list[FieldObservation]] = {
+        "AMT": [
+            FieldObservation(pre_bar_ts, 50.0),
+            FieldObservation(datetime(2020, 5, 1, 20, tzinfo=timezone.utc), 80.0),
+            FieldObservation(datetime(2024, 5, 1, 20, tzinfo=timezone.utc), 120.0),
+        ],
+        "A": [
+            FieldObservation(pre_bar_ts, 50.0),
+            FieldObservation(datetime(2020, 5, 1, 20, tzinfo=timezone.utc), 80.0),
+            FieldObservation(datetime(2024, 5, 1, 20, tzinfo=timezone.utc), 120.0),
+        ],
+        "AAPL": [
+            FieldObservation(pre_bar_ts, 16.0),
+            FieldObservation(datetime(2020, 5, 1, 20, tzinfo=timezone.utc), 40.0),
+            FieldObservation(datetime(2020, 11, 2, 20, tzinfo=timezone.utc), 12.0),
+        ],
+        "NVDA": [
+            FieldObservation(pre_bar_ts, 20.0),
+            FieldObservation(datetime(2024, 5, 29, 20, tzinfo=timezone.utc), 100.0),
+            FieldObservation(datetime(2024, 8, 28, 20, tzinfo=timezone.utc), 15.0),
+        ],
+    }
+    for sym, observations in series_by_symbol.items():
+        for fname in _XBRL_SPLIT_FIELDS:
+            write_field_series(store, sym, fname, observations)
+    for sym in ("AMT", "NVDA"):
+        for fname, raw_val in (
+            ("div_ttm_ps", 6.5),
+            ("sec_13f_institutional_shares_held", 5_000_000.0),
+            ("short_interest_shares", 1_250_000.0),
+        ):
+            write_field_series(
+                store,
+                sym,
+                fname,
+                [
+                    FieldObservation(pre_bar_ts, raw_val / 2.0),
+                    FieldObservation(datetime(2024, 5, 29, 20, tzinfo=timezone.utc), raw_val),
+                ],
+            )
+
+    # Read through staged split_factors.json (Batch sandbox path, including yfinance_equity).
+    staged_root = tmp_path / "staged"
+    for fname in defs:
+        for sym in series_by_symbol:
+            src = store.series_path(fname, sym)
+            if src.exists():
+                dst = staged_root / src.parent.name / src.name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+    universe_ids = (amt, agilent, aapl, nvda)
+    write_split_factors(staged_root, history, universe_ids)
+    staged_store = FieldStore(
+        defs,
+        location=FieldStoreLocation(root=staged_root),
+        policy=FieldSeriesPolicy(
+            bar_provider=_DatedFactorHistory({}),
+            frozen_history=True,
+            carry_route=CarryRoute.ENGINE,
+        ),
+    )
+    universe = ResolvedUniverse(
+        full_instruments=universe_ids,
+        active_instruments=universe_ids,
+        metas={iid: InstrumentMeta(instrument_id=iid) for iid in universe_ids},
+    )
+    return staged_store, universe
+
+
+def test_pre_bar_2009_filing_never_poisons_in_span_reads_for_non_splitting_and_splitting_stocks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    staged_store, universe = _stage_pre_bar_split_fixture(tmp_path)
+    amt, agilent, aapl, nvda = universe.full_instruments
+    caplog.clear()
+
+    # Non-splitting AMT (tiingo_iex) and A (yfinance_equity) in 2024: exact values, 0 skips.
+    ctx_2024 = DataContext(
+        timestamp=datetime(2024, 7, 15, 0, tzinfo=timezone.utc),
+        universe=universe,
+        _store=staged_store,
+        bar_grid=_DAILY,
+    )
+    for iid in (amt, agilent):
+        for fname in _XBRL_SPLIT_FIELDS:
+            assert ctx_2024.get_field(iid, fname, 5) == pytest.approx([120.0] * 5)
+            raw_obs = ctx_2024.get_raw_field(iid, fname, window=2)
+            assert [o.value for o in raw_obs] == pytest.approx([80.0, 120.0])
+
+    # Splitting AAPL (4:1 on 2020-08-31) read across the split on 2020-09-15.
+    ctx_aapl = DataContext(
+        timestamp=datetime(2020, 9, 15, 0, tzinfo=timezone.utc),
+        universe=universe,
+        _store=staged_store,
+        bar_grid=_DAILY,
+    )
+    for fname in ("xbrl_book_value_ps", "xbrl_cfo_ps", "xbrl_sales_ps"):
+        assert ctx_aapl.get_field(aapl, fname, 3) == pytest.approx([10.0, 10.0, 10.0])
+    assert ctx_aapl.get_field(aapl, "xbrl_shares_outstanding", 3) == pytest.approx(
+        [160.0, 160.0, 160.0]
+    )
+
+    # Splitting NVDA (10:1 on 2024-06-10) on yfinance_equity.
+    for fname in ("xbrl_book_value_ps", "xbrl_cfo_ps", "xbrl_sales_ps"):
+        assert ctx_2024.get_field(nvda, fname, 3) == pytest.approx([10.0, 10.0, 10.0])
+    assert ctx_2024.get_field(nvda, "xbrl_shares_outstanding", 3) == pytest.approx(
+        [1000.0, 1000.0, 1000.0]
+    )
+
+    # Non-split-adjusted fields (div_ttm_ps, 13F, FINRA) never raise SPLIT_FACTOR_UNKNOWN.
+    for iid in (amt, nvda):
+        assert ctx_2024.get_field(iid, "div_ttm_ps", 1) == pytest.approx([6.5])
+        assert ctx_2024.get_field(iid, "sec_13f_institutional_shares_held", 1) == pytest.approx(
+            [5_000_000.0]
+        )
+        assert ctx_2024.get_field(iid, "short_interest_shares", 1) == pytest.approx([1_250_000.0])
+
+    assert ctx_2024.field_coverage_events() == []
+    assert ctx_aapl.field_coverage_events() == []
+    assert not any(rec.message == "split_factor_unknown" for rec in caplog.records)
+
+    # Reading at 2010 (only the pre-bar 2009 filing exists) STILL fails loudly.
+    ctx_2010 = DataContext(
+        timestamp=datetime(2010, 6, 1, 0, tzinfo=timezone.utc),
+        universe=universe,
+        _store=staged_store,
+        bar_grid=_DAILY,
+    )
+    assert math.isnan(ctx_2010.get_field(amt, "xbrl_book_value_ps", 1)[0])
+    assert {(e["instrument_id"], e["reason"]) for e in ctx_2010.field_coverage_events()} == {
+        (amt, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+    # Unbounded get_raw_field(window=None) spans 2009, omits that filing, and flags skip.
+    ctx_unbounded = DataContext(
+        timestamp=datetime(2024, 9, 15, 0, tzinfo=timezone.utc),
+        universe=universe,
+        _store=staged_store,
+        bar_grid=_DAILY,
+    )
+    unbounded_obs = ctx_unbounded.get_raw_field(nvda, "xbrl_book_value_ps")
+    assert [o.value for o in unbounded_obs] == pytest.approx([10.0, 15.0])
+    assert {(e["instrument_id"], e["reason"]) for e in ctx_unbounded.field_coverage_events()} == {
+        (nvda, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+
+def test_interior_nan_truncated_tail_and_corrupt_split_factor_fail_loudly(tmp_path: Path) -> None:
+    # Interior NaN shard between May filing and August read must refuse, never assume 1.0.
+    gapped_id = "tiingo_iex:NVDA"
+    corrupt_id = "yfinance_equity:BAD"
+    truncated_id = "tiingo_iex:TRUNC"
+    unbackfilled_id = "yfinance_equity:NAN"
+
+    gapped_bars = [
+        (date(2024, 5, 1) + timedelta(days=n), f)
+        for n in range(124)
+        for d in (date(2024, 5, 1) + timedelta(days=n),)
+        for f in (10.0 if d < date(2024, 6, 10) else (math.nan if d < date(2024, 7, 1) else 1.0),)
+    ]
+    history = _DatedFactorHistory(
+        {
+            gapped_id: gapped_bars,
+            corrupt_id: _daily_range(date(2024, 5, 1), date(2024, 9, 1), lambda _d: 0.0),
+            truncated_id: _daily_range(date(2024, 5, 1), date(2024, 6, 3), lambda _d: 1.0),
+            unbackfilled_id: _daily_range(date(2024, 5, 1), date(2024, 9, 1), lambda _d: math.nan),
+        }
+    )
+    store = FieldStore(
+        {d.name: d for d in xbrl_field_definitions()},
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(
+            bar_provider=history, frozen_history=True, carry_route=CarryRoute.ENGINE
+        ),
+    )
+    may_filing = FieldObservation(_at(5, 29), 100.0)
+    aug_filing = FieldObservation(_at(8, 28), 12.0)
+    write_field_series(store, "NVDA", _FIELD, [may_filing, aug_filing])
+    write_field_series(store, "BAD", _FIELD, [may_filing])
+    write_field_series(store, "TRUNC", _FIELD, [may_filing])
+    write_field_series(store, "NAN", _FIELD, [may_filing])
+
+    # Before the June NaN gap, [5/29, 6/05] is verified -> exact 10.0, 0 skips.
+    ctx_before_gap = DataContext(
+        timestamp=_at(6, 5),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=_DAILY,
+    )
+    assert ctx_before_gap.get_field(gapped_id, _FIELD, 1) == pytest.approx([10.0])
+    assert ctx_before_gap.field_coverage_events() == []
+
+    # Across the June NaN gap (May filing read on Aug 1): must return NaN + SPLIT_FACTOR_UNKNOWN.
+    ctx_across_gap = DataContext(
+        timestamp=_at(8, 1),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=_DAILY,
+    )
+    assert math.isnan(ctx_across_gap.get_field(gapped_id, _FIELD, 1)[0])
+    assert ctx_across_gap.get_raw_field(gapped_id, _FIELD, window=1) == []
+    assert {(e["instrument_id"], e["reason"]) for e in ctx_across_gap.field_coverage_events()} == {
+        (gapped_id, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+    # After the Aug filing (post-gap [8/28, 8/29] is clean): returns exact 12.0, 0 skips.
+    ctx_after_gap = DataContext(
+        timestamp=_at(8, 29),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=_DAILY,
+    )
+    assert ctx_after_gap.get_field(gapped_id, _FIELD, 1) == pytest.approx([12.0])
+    assert ctx_after_gap.field_coverage_events() == []
+
+    # Corrupt (0.0), truncated tail (6/03 < 6/05), and unbackfilled (all-NaN) all refuse.
+    ctx_refusals = DataContext(
+        timestamp=_at(6, 5),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=_DAILY,
+    )
+    for bad_id in (corrupt_id, truncated_id, unbackfilled_id):
+        assert math.isnan(ctx_refusals.get_field(bad_id, _FIELD, 1)[0])
+        assert ctx_refusals.get_raw_field(bad_id, _FIELD, window=1) == []
+    assert {(e["instrument_id"], e["reason"]) for e in ctx_refusals.field_coverage_events()} == {
+        (corrupt_id, "SPLIT_FACTOR_UNKNOWN"),
+        (truncated_id, "SPLIT_FACTOR_UNKNOWN"),
+        (unbackfilled_id, "SPLIT_FACTOR_UNKNOWN"),
+    }
+
+
+def test_weekend_bar_end_instant_and_holiday_session_do_not_false_flag_tail(tmp_path: Path) -> None:
+    # Last trading bar is Friday 2024-08-30; Monday 2024-09-02 is Labor Day (XNYS closed).
+    history = _DatedFactorHistory(
+        {_ID: _daily_range(date(2024, 5, 1), date(2024, 8, 30), lambda _d: 1.0)}
+    )
+    store = FieldStore(
+        {d.name: d for d in xbrl_field_definitions()},
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    write_field_series(store, "NVDA", _FIELD, [FieldObservation(_at(8, 28), 12.0)])
+
+    # Saturday 00:00 UTC (Friday bar_end_instant) and Tuesday 00:00 UTC (pre-seal): ok.
+    for ts in (
+        datetime(2024, 8, 31, 0, tzinfo=timezone.utc),
+        datetime(2024, 9, 3, 0, tzinfo=timezone.utc),
+    ):
+        ctx = DataContext(
+            timestamp=ts,
+            universe=cast(ResolvedUniverse, None),
+            _store=store,
+            bar_grid=_DAILY,
+        )
+        assert ctx.get_field(_ID, _FIELD, 1) == pytest.approx([12.0])
+        assert ctx.field_coverage_events() == []
+
+    # Wednesday 00:00 UTC: Tuesday 2024-09-03 bar sealed, so tail ending 8/30 is missing.
+    ctx_missing_tue = DataContext(
+        timestamp=datetime(2024, 9, 4, 0, tzinfo=timezone.utc),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=_DAILY,
+    )
+    assert math.isnan(ctx_missing_tue.get_field(_ID, _FIELD, 1)[0])
+    assert {(e["instrument_id"], e["reason"]) for e in ctx_missing_tue.field_coverage_events()} == {
+        (_ID, "SPLIT_FACTOR_UNKNOWN")
+    }

@@ -1,0 +1,187 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-trading"
+version = "0.1.0"
+description = "Quantitative trading core for AI agents: custom financial alpha DSL, Ledoit-Wolf + OSQP portfolio optimization, zero-look-ahead backtesting, one engine for live trading, and RFC 3161 decision logs."
+readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.13"
+authors = [
+    { name = "Rivus Contributors" },
+]
+keywords = [
+    "ai-agents",
+    "llm",
+    "trading",
+    "bitcoin",
+    "backtesting",
+    "agent-evaluation",
+    "decision-log",
+    "look-ahead-bias",
+    "rfc3161",
+    "timestamping",
+    "quantitative-finance",
+    "alpha-research",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+    "numpy>=2.0.2",
+    "pandas>=2.3.0,<3",
+    "pyarrow>=19.0.0,<24",
+    "pydantic>=2.11.0",
+    "scipy>=1.13.1",
+    "osqp>=1.0.0,<2",
+    "requests>=2.32.3",
+    "PyYAML>=6.0.2",
+    "defusedxml>=0.7.1",
+    "python-dotenv>=1.1.0",
+    "websocket-client>=1.9.0",
+    "exchange_calendars>=4.10,<5",
+]
+
+[project.scripts]
+rivus-judge = "rivus.adapters.local.judge_cli:main"
+
+[project.urls]
+Homepage = "https://github.com/rivusglobal/agent-trading"
+Source = "https://github.com/rivusglobal/agent-trading"
+Issues = "https://github.com/rivusglobal/agent-trading/issues"
+"For coding agents" = "https://github.com/rivusglobal/agent-trading/blob/main/AGENTS.md"
+
+[project.optional-dependencies]
+ml = [
+    "scikit-learn>=1.6.1",
+    "lightgbm>=4.6.0",
+    "xgboost>=2.1.0",
+]
+adapters = [
+    "httpx>=0.28.0",
+    "cryptography>=43.0.3",
+    "vaderSentiment>=3.3.2",
+    "nltk>=3.8.0",
+    "openpyxl>=3.1.0",
+    "xlrd>=2.0.1",
+    "boto3>=1.26.0",
+    "yfinance>=0.2.0,<0.3.0",
+    "pandas-ta>=0.4.0",
+    "coinbase-advanced-py==1.8.2",
+    "azure-identity>=1.15.0",
+    "azure-storage-blob>=12.19.0",
+    "anthropic>=0.40.0",
+    "polymarket-client==0.24.0",
+]
+dev = [
+    "pytest>=8.4.0",
+    "pytest-asyncio>=1.0.0",
+    "pytest-xdist>=3.5,<4",
+    "hypothesis>=6.100.0",
+    "ruff>=0.9.0",
+    "mypy>=1.15.0",
+    "build>=1.2.0",
+    "twine>=6.0.0",
+    "scikit-learn>=1.6.1",
+    "lightgbm>=4.6.0",
+    "xgboost>=2.1.0",
+    "httpx>=0.28.0",
+    "cryptography>=43.0.3",
+    "vaderSentiment>=3.3.2",
+    "nltk>=3.8.0",
+    "openpyxl>=3.1.0",
+    "xlrd>=2.0.1",
+    "boto3>=1.26.0",
+    "moto[secretsmanager,server]>=5.0",
+    "yfinance>=0.2.0,<0.3.0",
+    "pandas-ta>=0.4.0",
+    "coinbase-advanced-py==1.8.2",
+    "azure-identity>=1.15.0",
+    "azure-storage-blob>=12.19.0",
+    "anthropic>=0.40.0",
+    "polymarket-client==0.24.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rivus*", "rivus_sdk*"]
+exclude = ["tests*", "examples*"]
+
+[tool.setuptools.package-data]
+rivus = [
+    "core/market_data/catalog/data/*.csv",
+    "core/market_data/catalog/data/*.txt",
+    "core/market_data/catalog/data/inputs/*.csv",
+    "adapters/okx/data/*.csv",
+    "adapters/hyperliquid/data/*.csv",
+    "adapters/gate/data/*.csv",
+    "adapters/lighter/data/*.csv",
+    "adapters/sec/*.csv",
+    "adapters/local/data/*.csv",
+    "adapters/polymarket/game_markets/*.tsv",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "scoreboard/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+exclude = [
+    ".venv",
+    "build",
+    "dist",
+    "*.egg-info",
+]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "N"]
+extend-select = [
+    "T20",
+    "BLE",
+    "ERA",
+    "RUF100",
+    "PGH",
+    "C901",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "TRY004",
+    "TRY400",
+    "ANN401",
+    "FIX",
+    "TD",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["rivus", "rivus_sdk"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.mypy]
+python_version = "3.13"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_return_any = false
+warn_unused_ignores = true
+explicit_package_bases = true
+namespace_packages = true
+mypy_path = "."
+exclude = [
+    "^tests/",
+    "^examples/",
+    ".venv/",
+]

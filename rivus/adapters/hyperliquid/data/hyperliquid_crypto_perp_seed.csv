@@ -1,0 +1,31 @@
+symbol,coin,name,hint_start,unit_multiplier
+BTC-HL,BTC,BTC/USDC perpetual swap (Hyperliquid),2023-05-12,1
+ETH-HL,ETH,ETH/USDC perpetual swap (Hyperliquid),2023-05-12,1
+SOL-HL,SOL,SOL/USDC perpetual swap (Hyperliquid),2023-05-12,1
+DOGE-HL,DOGE,DOGE/USDC perpetual swap (Hyperliquid),2023-05-12,1
+XRP-HL,XRP,XRP/USDC perpetual swap (Hyperliquid),2023-06-18,1
+AAVE-HL,AAVE,AAVE/USDC perpetual swap (Hyperliquid),2023-07-18,1
+ADA-HL,ADA,ADA/USDC perpetual swap (Hyperliquid),2023-10-22,1
+ATOM-HL,ATOM,ATOM/USDC perpetual swap (Hyperliquid),2023-05-12,1
+AVAX-HL,AVAX,AVAX/USDC perpetual swap (Hyperliquid),2023-05-12,1
+BCH-HL,BCH,BCH/USDC perpetual swap (Hyperliquid),2023-06-30,1
+COMP-HL,COMP,COMP/USDC perpetual swap (Hyperliquid),2023-07-18,1
+DOT-HL,DOT,DOT/USDC perpetual swap (Hyperliquid),2023-09-12,1
+ETC-HL,ETC,ETC/USDC perpetual swap (Hyperliquid),2024-01-12,1
+LINK-HL,LINK,LINK/USDC perpetual swap (Hyperliquid),2023-05-18,1
+LTC-HL,LTC,LTC/USDC perpetual swap (Hyperliquid),2023-05-12,1
+KSHIB-HL,kSHIB,"1,000 SHIB/USDC perpetual swap (Hyperliquid, 1000x unit)",2023-08-11,1000
+UNI-HL,UNI,UNI/USDC perpetual swap (Hyperliquid),2023-08-11,1
+ALGO-HL,ALGO,ALGO/USDC perpetual swap (Hyperliquid),2024-12-04,1
+APE-HL,APE,APE/USDC perpetual swap (Hyperliquid),2023-05-12,1
+APT-HL,APT,APT/USDC perpetual swap (Hyperliquid),2023-06-30,1
+AXS-HL,AXS,AXS/USDC perpetual swap (Hyperliquid),2026-01-18,1
+CELO-HL,CELO,CELO/USDC perpetual swap (Hyperliquid),2024-09-25,1
+CFX-HL,CFX,CFX/USDC perpetual swap (Hyperliquid),2023-05-25,1
+CRV-HL,CRV,CRV/USDC perpetual swap (Hyperliquid),2023-05-15,1
+DYDX-HL,DYDX,DYDX/USDC perpetual swap (Hyperliquid),2023-05-12,1
+ARB-HL,ARB,ARB/USDC perpetual swap (Hyperliquid),2023-05-12,1
+OP-HL,OP,OP/USDC perpetual swap (Hyperliquid),2023-05-12,1
+SUI-HL,SUI,SUI/USDC perpetual swap (Hyperliquid),2023-05-12,1
+WIF-HL,WIF,WIF/USDC perpetual swap (Hyperliquid),2023-12-22,1
+KPEPE-HL,kPEPE,"1,000 PEPE/USDC perpetual swap (Hyperliquid, 1000x unit)",2023-05-12,1000

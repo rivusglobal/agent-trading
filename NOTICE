@@ -1,0 +1,47 @@
+agent-trading
+Required Notice: Copyright 2026 Rivus (https://github.com/rivusglobal/agent-trading)
+
+The PolyForm Noncommercial License 1.0.0 (PolyForm-Noncommercial-1.0.0) in
+LICENSE covers the source code for personal and non-commercial research use
+only; commercial use is not permitted. It does not grant rights in the
+third-party data listed here.
+
+rivus/core/market_data/catalog/data/inputs/sp500_members.csv
+    The column header only.
+
+rivus/adapters/sec/sec_symbol_ledger_seed.csv
+    Ticker and CIK facts from the U.S. SEC's EDGAR full-text search.
+
+rivus/adapters/{gate,hyperliquid,lighter,okx}/data/*.csv
+rivus/adapters/okx/volume_units.py
+    Instrument listings and contract sizes read from each venue's public
+    interface. Each venue's own terms apply to them.
+
+rivus/core/market_data/catalog/data/us_equity_seed.csv
+    A short hand-typed list of the US symbols that the tests and examples use.
+    It is not a market directory. To add the listings in the U.S. SEC's
+    company list, see rivus/adapters/sec/build_us_equity_seed.py. There are no
+    listing or delisting dates, so it cannot support a survivorship-safe
+    backtest.
+
+rivus/core/market_data/catalog/data/coverage_exceptions.csv
+    Hand-maintained index and venue ticker exceptions used by catalog coverage
+    checks (renamed or reused US equity symbols and venue list notes).
+
+rivus/adapters/polymarket/game_markets/nba_game_denylist.tsv
+    Keys of NBA games, or whole dates, that backtests skip because their market
+    data is incomplete or unreliable.
+
+rivus/adapters/sec/nport_cusip_crosswalk.csv
+    The column header only.
+
+rivus/adapters/local/data/binance_us_btcusdt_1d_2026-08-25_to_2026-12-23.csv
+    121 daily BTCUSDT bars read from the Binance.US public market-data API.
+
+Not included: historical S&P 500 membership rows, real CUSIP identifiers, the
+FINRA symbol history, China A-share listings, CSI index membership and Tiingo
+ticker data. CUSIP values in the tests are made up. The CUSIP crosswalk and
+S&P 500 membership files ship with their column headers only, so a CUSIP lookup
+raises KeyError and `load_sp500_ever_member_symbols()` returns `()` until you
+add rows.
+scripts/build_finra_symbol_history.py builds the FINRA history.

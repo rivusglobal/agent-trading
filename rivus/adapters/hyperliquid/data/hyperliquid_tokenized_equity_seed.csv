@@ -1,0 +1,3 @@
+symbol,coin,name,hint_start
+OPENAI-HL,io:OAI,OpenAI perpetual swap (Hyperliquid),2026-09-02
+ANTHROPIC-HL,io:ANTH,Anthropic perpetual swap (Hyperliquid),2026-08-19
