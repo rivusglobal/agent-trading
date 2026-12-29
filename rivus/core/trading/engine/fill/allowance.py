@@ -32,8 +32,24 @@ from rivus.core.trading.engine.fill.types import FillVolumeBasis
 
 _ZERO: Final[Decimal] = Decimal("0")
 _ONE: Final[Decimal] = Decimal("1")
+_SCALE_AGREEMENT_REL_TOL: Final[float] = 1e-9
+_SCALE_AGREEMENT_ABS_TOL: Final[float] = 1e-12
 
 PriceScaleFactorResolver = Callable[[str, Bar], Optional[Decimal]]
+
+
+def _parse_bar_price_scale(bar: Bar) -> float | None:
+    """Validate ``bar.price_scale_factor``; return positive float or ``None`` when NaN."""
+    raw = bar.price_scale_factor
+    bar_scale_f = float("inf") if isinstance(raw, bool) else float(raw)
+    if math.isnan(bar_scale_f):
+        return None
+    if not math.isfinite(bar_scale_f) or bar_scale_f <= 0.0:
+        raise ValueError(
+            f"Bar for {bar.instrument_id!r} at {bar.timestamp.isoformat()} carries invalid "
+            f"price_scale_factor ({raw!r}); price scale factor must be finite and > 0."
+        )
+    return bar_scale_f
 
 
 def resolve_volume_price_scale(
@@ -49,22 +65,33 @@ def resolve_volume_price_scale(
     an explicit ``price_scale_factor`` nor ``bar.price_scale_factor`` is set.
 
     Raises:
-        ValueError: If an explicit or bar-carried scale factor is non-finite or ``<= 0``.
+        ValueError: If an explicit or bar-carried scale factor is a ``bool``, non-finite,
+            ``<= 0``, or if both are present and disagree beyond tight floating-point tolerance.
     """
-    bar_scale_f = float(bar.price_scale_factor)
-    if not math.isnan(bar_scale_f) and (not math.isfinite(bar_scale_f) or bar_scale_f <= 0.0):
-        raise ValueError(
-            f"Bar for {bar.instrument_id!r} at {bar.timestamp.isoformat()} carries invalid "
-            f"price_scale_factor ({bar_scale_f!r}); price scale factor must be finite and > 0."
-        )
+    bar_scale_f = _parse_bar_price_scale(bar)
     if price_scale_factor is not None:
-        if not price_scale_factor.is_finite() or price_scale_factor <= _ZERO:
+        if (
+            isinstance(price_scale_factor, bool)
+            or not price_scale_factor.is_finite()
+            or price_scale_factor <= _ZERO
+        ):
             raise ValueError(
                 f"price_scale_factor must be finite and strictly positive, "
                 f"got {price_scale_factor!r}"
             )
+        if bar_scale_f is not None and not math.isclose(
+            bar_scale_f,
+            float(price_scale_factor),
+            rel_tol=_SCALE_AGREEMENT_REL_TOL,
+            abs_tol=_SCALE_AGREEMENT_ABS_TOL,
+        ):
+            raise ValueError(
+                f"Conflicting price_scale_factor for {bar.instrument_id!r} at "
+                f"{bar.timestamp.isoformat()}: bar carries {bar.price_scale_factor!r}, "
+                f"resolver supplied {price_scale_factor!r}."
+            )
         return price_scale_factor
-    if math.isnan(bar_scale_f):
+    if bar_scale_f is None:
         return _ONE
     return Decimal(str(bar.price_scale_factor))
 

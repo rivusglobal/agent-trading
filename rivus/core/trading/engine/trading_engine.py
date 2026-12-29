@@ -610,9 +610,12 @@ class TradingEngine(
         ctx = self._a_share_policy.resolve_session_context(instrument_id, bar.timestamp)
         if ctx is None:
             return None
+        if (ctx.is_suspended or ctx.is_intraday_halt) and not (float(bar.volume) > 0.0):
+            return None
         if (
             ctx.require_price_scale_factor
             and ctx.price_scale_factor is None
+            and not isinstance(bar.price_scale_factor, bool)
             and math.isnan(float(bar.price_scale_factor))
         ):
             raise ValueError(

@@ -665,7 +665,7 @@ def _scale_bars_by_step_multipliers(
 
 
 def _scale_bar(bar: Bar, multiplier: float) -> Bar:
-    if not math.isfinite(multiplier) or multiplier <= 0.0:
+    if isinstance(multiplier, bool) or not math.isfinite(multiplier) or multiplier <= 0.0:
         raise AshareHistoryPayloadError(
             f"ashare price scale multiplier for {bar.instrument_id!r} on "
             f"{bar.timestamp.date().isoformat()} must be finite and > 0, got {multiplier!r}"

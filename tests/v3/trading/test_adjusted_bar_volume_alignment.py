@@ -14,7 +14,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import List
+from typing import List, cast
 
 import pyarrow as pa
 import pytest
@@ -354,9 +354,174 @@ def test_invalid_explicit_price_scale_factor_fails_loud(bad_override: Decimal) -
 
 def test_tencent_scale_bar_rejects_non_positive_or_non_finite_multiplier() -> None:
     raw = RestBar("ashare_equity:600519.SH", _T0, 100.0, 102.0, 99.0, 101.0, 1_000_000.0)
-    for bad in (0.0, -0.5, float("nan"), float("inf")):
+    for bad in (0.0, -0.5, float("nan"), float("inf"), True, False):
         with pytest.raises(AshareHistoryPayloadError, match="price scale multiplier"):
-            _scale_bar(raw, bad)
+            _scale_bar(raw, cast(float, bad))
+
+
+def test_conflicting_bar_and_resolver_price_scale_factor_fails_loud() -> None:
+    """Disagreeing bar.price_scale_factor and explicit resolver scale must raise ValueError."""
+    bar_qfq = _engine_bar(price=50.0, volume=1_000_000.0, price_scale_factor=0.5)
+    with pytest.raises(ValueError, match="Conflicting price_scale_factor"):
+        resolve_volume_price_scale(bar_qfq, Decimal("10.0"))
+    with pytest.raises(ValueError, match="Conflicting price_scale_factor"):
+        compute_fill_allowance(
+            bar_qfq, Decimal("1000"), Decimal("0.05"), price_scale_factor=Decimal("10.0")
+        )
+    auditor = FillIntegrityAuditor(price_scale_factor_resolver=lambda _iid, _b: Decimal("10.0"))
+    with pytest.raises(ValueError, match="Conflicting price_scale_factor"):
+        auditor.record_fill(
+            _trade(Decimal("1000"), Decimal("50")),
+            bar_qfq,
+            created_bar_timestamp=_T0,
+            max_participation_rate=Decimal("0.05"),
+        )
+
+    bar_unit = _engine_bar(price=100.0, volume=1_000_000.0, price_scale_factor=1.0)
+    with pytest.raises(ValueError, match="Conflicting price_scale_factor"):
+        resolve_volume_price_scale(bar_unit, Decimal("10.0"))
+
+    # Matching bar and resolver values (exact or within tight float tolerance) succeed cleanly.
+    bar_hfq = _engine_bar(price=100.0, volume=1_000_000.0, price_scale_factor=10.0)
+    assert resolve_volume_price_scale(bar_hfq, Decimal("10.0")) == Decimal("10.0")
+    assert resolve_volume_price_scale(bar_hfq, Decimal("10.0000000001")) == Decimal("10.0000000001")
+
+
+@pytest.mark.parametrize("bad_bool", [True, False])
+def test_bool_price_scale_factor_is_rejected_with_value_error(bad_bool: bool) -> None:
+    bar_with_bool = _engine_bar(volume=1000.0, price_scale_factor=cast(float, bad_bool))
+    with pytest.raises(ValueError, match="price_scale_factor"):
+        resolve_volume_price_scale(bar_with_bool)
+    with pytest.raises(ValueError, match="price_scale_factor"):
+        compute_fill_allowance(bar_with_bool, Decimal("10"), Decimal("0.05"))
+    auditor = FillIntegrityAuditor()
+    with pytest.raises(ValueError, match="price_scale_factor"):
+        auditor.record_fill(
+            _trade(Decimal("10"), Decimal("100")),
+            bar_with_bool,
+            created_bar_timestamp=_T0,
+            max_participation_rate=Decimal("0.05"),
+        )
+
+    plain_bar = _engine_bar(volume=1000.0)
+    with pytest.raises(ValueError, match="price_scale_factor"):
+        resolve_volume_price_scale(plain_bar, cast(Decimal, bad_bool))
+    with pytest.raises(ValueError, match="price_scale_factor"):
+        compute_fill_allowance(
+            plain_bar, Decimal("10"), Decimal("0.05"), price_scale_factor=cast(Decimal, bad_bool)
+        )
+
+
+class _OneShotLimitBuyStrategy:
+    """Queues one resting LIMIT buy on the first bar to test suspended/halted zero-volume days."""
+
+    def __init__(self, instrument_id: str, limit_price: Decimal) -> None:
+        self._instrument_id = instrument_id
+        self._limit_price = limit_price
+        self._sent = False
+
+    def target_intents(self, _context: object, _portfolio: Portfolio) -> List[TradingIntent]:
+        if self._sent:
+            return []
+        self._sent = True
+        return [
+            TradingIntent(
+                instrument_id=self._instrument_id,
+                side=Side.LONG,
+                target_weight=Decimal("0.20"),
+                order_type=SignalOrderType.LIMIT,
+                limit_price=self._limit_price,
+                reason="test_resting_limit",
+            )
+        ]
+
+
+@pytest.mark.parametrize(
+    ("is_suspended", "is_intraday_halt", "zero_vol"),
+    [
+        (True, False, 0.0),
+        (False, True, 0.0),
+        (True, False, float("nan")),
+    ],
+)
+def test_suspended_or_halted_zero_volume_bar_does_not_crash_resting_limit(
+    is_suspended: bool,
+    is_intraday_halt: bool,
+    zero_vol: float,
+) -> None:
+    """Resting LIMIT order skips a suspended/halted zero-volume bar missing scale and fills next."""
+    instrument = "tushare_ashare:600519.SH"
+    adj_factor = Decimal("10")
+    day_queue = datetime(2025, 1, 2, 0, 0, tzinfo=_UTC)  # Thu: emits LIMIT @ 95
+    day_rest = datetime(2025, 1, 3, 0, 0, tzinfo=_UTC)  # Fri: low 98 > 95, order rests
+    day_halted = datetime(2025, 1, 6, 0, 0, tzinfo=_UTC)  # Mon: suspended/halted, vol=0/NaN
+    day_resume = datetime(2025, 1, 7, 0, 0, tzinfo=_UTC)  # Tue: active, opens 94 -> fills
+    seen_halted_day = False
+
+    def _resolver(
+        instrument_id: str, now: datetime, _field_store: object | None
+    ) -> AShareSessionContext | None:
+        nonlocal seen_halted_day
+        if instrument_id != instrument:
+            return None
+        if now.date() == day_halted.date():
+            seen_halted_day = True
+            return AShareSessionContext(
+                is_suspended=is_suspended,
+                is_intraday_halt=is_intraday_halt,
+                price_scale_factor=None,
+                require_price_scale_factor=True,
+            )
+        return AShareSessionContext(
+            price_scale_factor=adj_factor,
+            require_price_scale_factor=True,
+        )
+
+    register_a_share_session_context_resolver(_resolver)
+    try:
+        cfg = EngineConfig(
+            initial_capital=Decimal("10000000"),
+            primary_frequency="1d",
+            frequencies=["1d"],
+            market_rule_policy="a_share",
+            limit_order_ttl_bars=5,
+        )
+        adapter = SimulatedAdapter(
+            SimulatedFillSettings(
+                fees_taker_bps=0.0,
+                slippage_bps=0.0,
+                max_participation_rate=Decimal("0.05"),
+            )
+        )
+        engine = TradingEngine(
+            strategy=_OneShotLimitBuyStrategy(instrument, limit_price=Decimal("95")),
+            config=cfg,
+            execution_adapter=adapter,
+        )
+        bars = [
+            _engine_bar(instrument_id=instrument, ts=day_queue, price=100.0, volume=1_000_000.0),
+            _engine_bar(instrument_id=instrument, ts=day_rest, price=100.0, volume=1_000_000.0),
+            _engine_bar(instrument_id=instrument, ts=day_halted, price=95.0, volume=zero_vol),
+            _engine_bar(instrument_id=instrument, ts=day_resume, price=94.0, volume=1_000_000.0),
+        ]
+        for b in bars:
+            engine.process_bar(b)
+        assert seen_halted_day is True
+        result = engine.get_result()
+        limit_trades = [t for t in result.trades if t.fill_type != "settlement"]
+        assert len(limit_trades) == 1
+        assert limit_trades[0].quantity == Decimal("5000")
+        assert result.fill_integrity_audit is not None
+        assert result.fill_integrity_audit.fills_checked == 1
+        assert result.fill_integrity_audit.has_violations is False
+
+        # Positive-volume suspended bar with missing required scale still fails loud.
+        pos_bar = _engine_bar(instrument_id=instrument, ts=day_halted, price=95.0, volume=100.0)
+        with pytest.raises(ValueError, match="requires a positive price_scale_factor"):
+            engine._a_share_price_scale_factor(instrument, pos_bar)
+    finally:
+        unregister_a_share_session_context_resolver(_resolver)
+        clear_a_share_session_context_resolvers()
 
 
 class _OneShotTargetWeightStrategy:
