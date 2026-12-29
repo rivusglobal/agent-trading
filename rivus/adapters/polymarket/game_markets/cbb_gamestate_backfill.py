@@ -24,11 +24,11 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 
 from rivus.adapters.espn.cbb_summary_cache import (
-    CBB_SUMMARY_CACHE_PREFIX,
     PoliteEspnCbbSummaryFetcher,
     load_cached_cbb_summary,
-    slug_from_cbb_summary_cache_key,
+    slug_from_summary_cache_key,
     store_cached_cbb_summary,
+    summary_cache_prefix,
 )
 from rivus.adapters.espn.nba_pbp_features_job import EspnPoliteFetchConfig, paced_espn_json_get
 from rivus.adapters.espn.nfl_summary_parser import (
@@ -170,8 +170,8 @@ def _index_existing_cbb_storage(
         if matched_slug is not None:
             gs_keys_by_slug.setdefault(matched_slug, set()).add(key)
     cached_slugs: set[str] = set()
-    for cache_key in backend.list_keys(CBB_SUMMARY_CACHE_PREFIX):
-        cached_slug = slug_from_cbb_summary_cache_key(cache_key)
+    for cache_key in backend.list_keys(summary_cache_prefix(league)):
+        cached_slug = slug_from_summary_cache_key(league, cache_key)
         if cached_slug is not None:
             cached_slugs.add(cached_slug)
     return bar_slugs, gs_keys_by_slug, cached_slugs
