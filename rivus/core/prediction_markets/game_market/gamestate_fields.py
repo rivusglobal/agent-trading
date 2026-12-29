@@ -32,6 +32,57 @@ SG_IS_TURNOVER = "sg_is_turnover"
 SG_HOME_SKATERS = "sg_home_skaters"
 SG_AWAY_SKATERS = "sg_away_skaters"
 SG_IS_EMPTY_NET = "sg_is_empty_net"
+SG_HOME_FGM = "sg_home_fgm"
+SG_AWAY_FGM = "sg_away_fgm"
+SG_HOME_FGA = "sg_home_fga"
+SG_AWAY_FGA = "sg_away_fga"
+SG_HOME_FG_PCT = "sg_home_fg_pct"
+SG_AWAY_FG_PCT = "sg_away_fg_pct"
+SG_HOME_3PM = "sg_home_3pm"
+SG_AWAY_3PM = "sg_away_3pm"
+SG_HOME_3PA = "sg_home_3pa"
+SG_AWAY_3PA = "sg_away_3pa"
+SG_HOME_FTM = "sg_home_ftm"
+SG_AWAY_FTM = "sg_away_ftm"
+SG_HOME_FTA = "sg_home_fta"
+SG_AWAY_FTA = "sg_away_fta"
+SG_HOME_OREB = "sg_home_oreb"
+SG_AWAY_OREB = "sg_away_oreb"
+SG_HOME_DREB = "sg_home_dreb"
+SG_AWAY_DREB = "sg_away_dreb"
+SG_HOME_REB = "sg_home_reb"
+SG_AWAY_REB = "sg_away_reb"
+SG_HOME_TOV = "sg_home_tov"
+SG_AWAY_TOV = "sg_away_tov"
+SG_HOME_AST = "sg_home_ast"
+SG_AWAY_AST = "sg_away_ast"
+
+SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES: tuple[str, ...] = (
+    SG_HOME_FGM,
+    SG_AWAY_FGM,
+    SG_HOME_FGA,
+    SG_AWAY_FGA,
+    SG_HOME_FG_PCT,
+    SG_AWAY_FG_PCT,
+    SG_HOME_3PM,
+    SG_AWAY_3PM,
+    SG_HOME_3PA,
+    SG_AWAY_3PA,
+    SG_HOME_FTM,
+    SG_AWAY_FTM,
+    SG_HOME_FTA,
+    SG_AWAY_FTA,
+    SG_HOME_OREB,
+    SG_AWAY_OREB,
+    SG_HOME_DREB,
+    SG_AWAY_DREB,
+    SG_HOME_REB,
+    SG_AWAY_REB,
+    SG_HOME_TOV,
+    SG_AWAY_TOV,
+    SG_HOME_AST,
+    SG_AWAY_AST,
+)
 
 SPORTS_GAMESTATE_FIELD_NAMES: tuple[str, ...] = (
     SG_HOME_SCORE,
@@ -49,6 +100,7 @@ SPORTS_GAMESTATE_FIELD_NAMES: tuple[str, ...] = (
     SG_HOME_SKATERS,
     SG_AWAY_SKATERS,
     SG_IS_EMPTY_NET,
+    *SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES,
 )
 
 # Paper/live events carry ``row_field_values(row)`` as flat metadata, so the metadata key IS
@@ -103,6 +155,104 @@ _DESCRIPTIONS: dict[str, str] = {
     SG_IS_EMPTY_NET: (
         "1.0 when the NHL play carries ESPN strength.id == '903' (empty net), 0.0 otherwise on "
         "NHL plays, NaN on non-NHL (EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_FGM: (
+        "Home-team causal cumulative field goals made from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_FGM: (
+        "Away-team causal cumulative field goals made from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_FGA: (
+        "Home-team causal cumulative field goals attempted from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_FGA: (
+        "Away-team causal cumulative field goals attempted from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_FG_PCT: (
+        "Home-team causal cumulative field-goal percentage in [0.0, 1.0] from play-by-play "
+        "(NaN when FGA == 0 or non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_FG_PCT: (
+        "Away-team causal cumulative field-goal percentage in [0.0, 1.0] from play-by-play "
+        "(NaN when FGA == 0 or non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_3PM: (
+        "Home-team causal cumulative three-point field goals made from play-by-play "
+        "(NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_3PM: (
+        "Away-team causal cumulative three-point field goals made from play-by-play "
+        "(NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_3PA: (
+        "Home-team causal cumulative three-point field goals attempted from play-by-play "
+        "(NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_3PA: (
+        "Away-team causal cumulative three-point field goals attempted from play-by-play "
+        "(NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_FTM: (
+        "Home-team causal cumulative free throws made from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_FTM: (
+        "Away-team causal cumulative free throws made from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_FTA: (
+        "Home-team causal cumulative free throws attempted from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_FTA: (
+        "Away-team causal cumulative free throws attempted from play-by-play (NaN on non-CBB; "
+        "EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_OREB: (
+        "Home-team causal cumulative offensive rebounds from play-by-play, including live team "
+        "rebounds and excluding dead-ball rebounds (NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_OREB: (
+        "Away-team causal cumulative offensive rebounds from play-by-play, including live team "
+        "rebounds and excluding dead-ball rebounds (NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_DREB: (
+        "Home-team causal cumulative defensive rebounds from play-by-play, including live team "
+        "rebounds and excluding dead-ball rebounds (NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_DREB: (
+        "Away-team causal cumulative defensive rebounds from play-by-play, including live team "
+        "rebounds and excluding dead-ball rebounds (NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_REB: (
+        "Home-team causal cumulative total rebounds (OREB + DREB, including live team rebounds "
+        "and excluding dead-ball rebounds; NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_REB: (
+        "Away-team causal cumulative total rebounds (OREB + DREB, including live team rebounds "
+        "and excluding dead-ball rebounds; NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_TOV: (
+        "Home-team causal cumulative turnovers from play-by-play, including both player and team "
+        "turnovers (NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_TOV: (
+        "Away-team causal cumulative turnovers from play-by-play, including both player and team "
+        "turnovers (NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_HOME_AST: (
+        "Home-team causal cumulative assists from play-by-play (made FGs with >= 2 participants; "
+        "known 0-24% ESPN PBP recall shortfall vs post-game boxscore totals; boxscore is never "
+        "read; NaN on non-CBB; EVENT/LAST_IN_GRID)."
+    ),
+    SG_AWAY_AST: (
+        "Away-team causal cumulative assists from play-by-play (made FGs with >= 2 participants; "
+        "known 0-24% ESPN PBP recall shortfall vs post-game boxscore totals; boxscore is never "
+        "read; NaN on non-CBB; EVENT/LAST_IN_GRID)."
     ),
 }
 

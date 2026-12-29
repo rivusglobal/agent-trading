@@ -13,14 +13,38 @@ from rivus.adapters.espn.constant import ESPN_NFL_MAX_PLAYS_PER_PAYLOAD
 from rivus.adapters.espn.types import EspnDrive, EspnPlay, EspnPlayRow, EspnPlayState, EspnSummary
 from rivus.core.market_data.errors.code import stored_repr
 from rivus.core.prediction_markets.game_market.gamestate_fields import (
+    SG_AWAY_3PA,
+    SG_AWAY_3PM,
+    SG_AWAY_AST,
+    SG_AWAY_DREB,
+    SG_AWAY_FG_PCT,
+    SG_AWAY_FGA,
+    SG_AWAY_FGM,
+    SG_AWAY_FTA,
+    SG_AWAY_FTM,
+    SG_AWAY_OREB,
+    SG_AWAY_REB,
     SG_AWAY_SCORE,
     SG_AWAY_SKATERS,
+    SG_AWAY_TOV,
     SG_DISTANCE,
     SG_DOWN,
     SG_ENDED,
+    SG_HOME_3PA,
+    SG_HOME_3PM,
+    SG_HOME_AST,
+    SG_HOME_DREB,
+    SG_HOME_FG_PCT,
+    SG_HOME_FGA,
+    SG_HOME_FGM,
+    SG_HOME_FTA,
+    SG_HOME_FTM,
+    SG_HOME_OREB,
     SG_HOME_POSSESSION,
+    SG_HOME_REB,
     SG_HOME_SCORE,
     SG_HOME_SKATERS,
+    SG_HOME_TOV,
     SG_IS_EMPTY_NET,
     SG_IS_TURNOVER,
     SG_LIVE,
@@ -57,6 +81,24 @@ _CBB_REGULATION_PERIODS = 2
 _CBB_HALF_SECONDS = 1200
 _CBB_OT_SECONDS = 300
 MAX_CBB_RETROACTIVE_EDIT_FRACTION = 0.05
+_CBB_EXACT_TURNOVER_TYPES: frozenset[str] = frozenset(
+    {
+        "traveling",
+        "double dribble",
+        "discontinue dribble",
+        "palming",
+        "backcourt",
+        "3-second violation",
+        "5-second violation",
+        "8-second violation",
+        "10-second violation",
+        "shot clock violation",
+        "bad pass",
+        "lost ball",
+        "step out of bounds",
+    }
+)
+_CBB_MAX_PLAY_POINTS = 10
 _COMPETITOR_SCORE_PATTERN = re.compile(r"[0-9]{1,4}")
 _PENALTY_MINUTES_PATTERN = re.compile(r"[0-9]{1,2}")
 _NHL_REGULATION_PERIODS = 3
@@ -839,8 +881,263 @@ def summary_has_plays(summary: EspnSummary, parser_key: GamestateParserKey) -> b
         raise ValueError(f"malformed ESPN summary drives: {stored_repr(exc)}") from exc
 
 
-def _timed_cbb_rows(plays: list[EspnPlay]) -> list[EspnPlayRow]:
-    raw_rows: list[EspnPlayRow] = []
+@dataclasses.dataclass(frozen=True)
+class _CbbBoxscoreDelta:
+    side: str
+    fgm: int = 0
+    fga: int = 0
+    fg3m: int = 0
+    fg3a: int = 0
+    ftm: int = 0
+    fta: int = 0
+    oreb: int = 0
+    dreb: int = 0
+    tov: int = 0
+    ast: int = 0
+
+
+@dataclasses.dataclass
+class _CbbTeamBoxscore:
+    """Causal CBB cumulative team box-score counters derived strictly from ``plays[]``.
+
+    ``ast`` counts made FGs with ``len(participants) >= 2`` (covering both Nov 2025
+    ``"Assisted by ..."`` and Jan-Dec 2026 ``"(... assists)"`` ESPN text formats without
+    regexes). ESPN PBP omits 0-24% of final boxscore assists on some games; ``boxscore[]``
+    carries no timestamps and is never read, keeping backtest and live feeds 100% consistent.
+    """
+
+    fgm: int = 0
+    fga: int = 0
+    fg3m: int = 0
+    fg3a: int = 0
+    ftm: int = 0
+    fta: int = 0
+    oreb: int = 0
+    dreb: int = 0
+    tov: int = 0
+    ast: int = 0
+
+    @property
+    def reb(self) -> int:
+        return self.oreb + self.dreb
+
+    @property
+    def fg_pct(self) -> float | None:
+        return self.fgm / self.fga if self.fga > 0 else None
+
+    def apply(self, delta: _CbbBoxscoreDelta) -> None:
+        self.fgm += delta.fgm
+        self.fga += delta.fga
+        self.fg3m += delta.fg3m
+        self.fg3a += delta.fg3a
+        self.ftm += delta.ftm
+        self.fta += delta.fta
+        self.oreb += delta.oreb
+        self.dreb += delta.dreb
+        self.tov += delta.tov
+        self.ast += delta.ast
+
+
+def _normalize_play_text(raw: object, name: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise TypeError(f"ESPN {name} must be str, got {str(raw)[:40]!r}")
+    return " ".join(raw.lower().split())
+
+
+def _cbb_play_type_text(play: EspnPlay) -> str:
+    if "type" not in play or play["type"] is None:
+        return ""
+    play_type = play["type"]
+    if not isinstance(play_type, dict):
+        raise TypeError(f"ESPN play type must be a dict, got {type(play_type).__name__}")
+    raw_text = play_type["text"] if "text" in play_type else None
+    return _normalize_play_text(raw_text, "play.type.text")
+
+
+def _cbb_opt_bool(raw: object, name: str) -> bool:
+    if raw is None:
+        return False
+    if type(raw) is not bool:
+        raise ValueError(f"ESPN play {name} must be bool, got {str(raw)[:40]!r}")
+    return raw
+
+
+def _cbb_opt_points(raw: object, name: str) -> int:
+    if raw is None:
+        return 0
+    return bounded_int(raw, f"play.{name}", 0, _CBB_MAX_PLAY_POINTS)
+
+
+def _cbb_made_fg_has_assist(play: EspnPlay) -> bool:
+    if "participants" not in play or play["participants"] is None:
+        return False
+    participants = play["participants"]
+    if not isinstance(participants, list):
+        raise TypeError(f"ESPN play participants must be a list, got {type(participants).__name__}")
+    return len(participants) >= 2
+
+
+def _cbb_shooting_delta(
+    play: EspnPlay, side: str, norm_type: str, norm_text: str
+) -> _CbbBoxscoreDelta:
+    made = _cbb_opt_bool(play["scoringPlay"] if "scoringPlay" in play else None, "scoringPlay")
+    points_attempted = _cbb_opt_points(
+        play["pointsAttempted"] if "pointsAttempted" in play else None, "pointsAttempted"
+    )
+    score_value = _cbb_opt_points(
+        play["scoreValue"] if "scoreValue" in play else None, "scoreValue"
+    )
+    if points_attempted == 1 or "free throw" in norm_type or "freethrow" in norm_type:
+        return _CbbBoxscoreDelta(side=side, ftm=1 if made else 0, fta=1)
+    is_three = (
+        points_attempted == 3
+        or (made and score_value == 3)
+        or "three point" in norm_text
+        or "three point" in norm_type
+    )
+    ast = 1 if (made and _cbb_made_fg_has_assist(play)) else 0
+    return _CbbBoxscoreDelta(
+        side=side,
+        fgm=1 if made else 0,
+        fga=1,
+        fg3m=1 if (made and is_three) else 0,
+        fg3a=1 if is_three else 0,
+        ast=ast,
+    )
+
+
+def _cbb_rebound_delta(side: str, norm_type: str, norm_text: str) -> _CbbBoxscoreDelta | None:
+    if (
+        "dead ball" in norm_type
+        or "deadball" in norm_type
+        or "dead ball" in norm_text
+        or "deadball" in norm_text
+    ):
+        return None
+    if "offensive" in norm_type or ("defensive" not in norm_type and "offensive" in norm_text):
+        return _CbbBoxscoreDelta(side=side, oreb=1)
+    if "defensive" in norm_type or "defensive" in norm_text:
+        return _CbbBoxscoreDelta(side=side, dreb=1)
+    return None
+
+
+def _cbb_play_boxscore_delta(
+    play: EspnPlay,
+    home_team_id: str,
+    away_team_id: str,
+) -> _CbbBoxscoreDelta | None:
+    side = _nhl_play_side(play, home_team_id, away_team_id)
+    if side is None:
+        return None
+    norm_type = _cbb_play_type_text(play)
+    norm_text = _normalize_play_text(play["text"] if "text" in play else None, "play.text")
+    if _cbb_opt_bool(play["shootingPlay"] if "shootingPlay" in play else None, "shootingPlay"):
+        return _cbb_shooting_delta(play, side, norm_type, norm_text)
+    if "rebound" in norm_type:
+        return _cbb_rebound_delta(side, norm_type, norm_text)
+    if "turnover" in norm_type or norm_type in _CBB_EXACT_TURNOVER_TYPES:
+        return _CbbBoxscoreDelta(side=side, tov=1)
+    return None
+
+
+def _apply_cbb_delta(
+    delta: _CbbBoxscoreDelta,
+    home: _CbbTeamBoxscore,
+    away: _CbbTeamBoxscore,
+) -> None:
+    if delta.side == "home":
+        home.apply(delta)
+    else:
+        away.apply(delta)
+
+
+def _flush_deferred_cbb_deltas(
+    deferred: list[tuple[datetime, _CbbBoxscoreDelta]],
+    as_of: datetime,
+    home: _CbbTeamBoxscore,
+    away: _CbbTeamBoxscore,
+) -> list[tuple[datetime, _CbbBoxscoreDelta]]:
+    still_pending: list[tuple[datetime, _CbbBoxscoreDelta]] = []
+    for edit_wc, edit_delta in deferred:
+        if edit_wc <= as_of:
+            _apply_cbb_delta(edit_delta, home, away)
+        else:
+            still_pending.append((edit_wc, edit_delta))
+    return still_pending
+
+
+def _cbb_row_with_boxscore(
+    row: EspnPlayRow,
+    wallclock: datetime,
+    home: _CbbTeamBoxscore,
+    away: _CbbTeamBoxscore,
+) -> EspnPlayRow:
+    return dataclasses.replace(
+        row,
+        wallclock=wallclock,
+        home_fgm=home.fgm,
+        away_fgm=away.fgm,
+        home_fga=home.fga,
+        away_fga=away.fga,
+        home_fg_pct=home.fg_pct,
+        away_fg_pct=away.fg_pct,
+        home_3pm=home.fg3m,
+        away_3pm=away.fg3m,
+        home_3pa=home.fg3a,
+        away_3pa=away.fg3a,
+        home_ftm=home.ftm,
+        away_ftm=away.ftm,
+        home_fta=home.fta,
+        away_fta=away.fta,
+        home_oreb=home.oreb,
+        away_oreb=away.oreb,
+        home_dreb=home.dreb,
+        away_dreb=away.dreb,
+        home_reb=home.reb,
+        away_reb=away.reb,
+        home_tov=home.tov,
+        away_tov=away.tov,
+        home_ast=home.ast,
+        away_ast=away.ast,
+    )
+
+
+def _accumulate_cbb_rows(
+    raw_entries: list[tuple[EspnPlayRow, EspnPlay]],
+    is_retro: list[bool],
+    home_team_id: str,
+    away_team_id: str,
+) -> list[EspnPlayRow]:
+    home_box = _CbbTeamBoxscore()
+    away_box = _CbbTeamBoxscore()
+    deferred: list[tuple[datetime, _CbbBoxscoreDelta]] = []
+    running_max_wc: datetime | None = None
+    kept: list[EspnPlayRow] = []
+    for (row, play), retro in zip(raw_entries, is_retro, strict=True):
+        delta = _cbb_play_boxscore_delta(play, home_team_id, away_team_id)
+        if retro:
+            if delta is not None:
+                deferred.append((row.wallclock, delta))
+            continue
+        if running_max_wc is None or row.wallclock >= running_max_wc:
+            running_max_wc = row.wallclock
+        if deferred:
+            deferred = _flush_deferred_cbb_deltas(deferred, running_max_wc, home_box, away_box)
+        if delta is not None:
+            _apply_cbb_delta(delta, home_box, away_box)
+        kept.append(_cbb_row_with_boxscore(row, running_max_wc, home_box, away_box))
+    return kept
+
+
+def _timed_cbb_rows(
+    plays: list[EspnPlay],
+    *,
+    home_team_id: str | None = None,
+    away_team_id: str | None = None,
+) -> list[EspnPlayRow]:
+    raw_entries: list[tuple[EspnPlayRow, EspnPlay]] = []
     for idx, play in enumerate(plays, 1):
         if "wallclock" not in play:
             continue
@@ -851,27 +1148,28 @@ def _timed_cbb_rows(plays: list[EspnPlay]) -> list[EspnPlayRow]:
                 f"CBB clock {row.period_seconds_remaining}s exceeds period length {period_max}s "
                 f"in period {row.period}"
             )
-        raw_rows.append(row)
-    if not raw_rows:
+        raw_entries.append((row, play))
+    if not raw_entries:
         return []
-    total = len(raw_rows)
-    suffix_min: list[datetime] = [raw_rows[-1].wallclock] * total
+    total = len(raw_entries)
+    suffix_min: list[datetime] = [raw_entries[-1][0].wallclock] * total
     for idx in range(total - 2, -1, -1):
-        cur_wc = raw_rows[idx].wallclock
+        cur_wc = raw_entries[idx][0].wallclock
         next_min = suffix_min[idx + 1]
         suffix_min[idx] = cur_wc if cur_wc < next_min else next_min
-    kept = [
-        row
-        for idx, row in enumerate(raw_rows)
-        if not (idx + 1 < total and row.wallclock - suffix_min[idx + 1] > MAX_WALLCLOCK_SKEW)
+    is_retro = [
+        idx + 1 < total and raw_entries[idx][0].wallclock - suffix_min[idx + 1] > MAX_WALLCLOCK_SKEW
+        for idx in range(total)
     ]
-    dropped = total - len(kept)
-    if not kept or dropped / total > MAX_CBB_RETROACTIVE_EDIT_FRACTION:
+    dropped = sum(1 for flag in is_retro if flag)
+    if dropped == total or dropped / total > MAX_CBB_RETROACTIVE_EDIT_FRACTION:
         raise ValueError(
             f"CBB summary has {dropped}/{total} retroactive-edit plays "
             f"(max fraction {MAX_CBB_RETROACTIVE_EDIT_FRACTION:.2f})"
         )
-    return kept
+    if home_team_id is None or away_team_id is None:
+        return [row for (row, _), retro in zip(raw_entries, is_retro, strict=True) if not retro]
+    return _accumulate_cbb_rows(raw_entries, is_retro, home_team_id, away_team_id)
 
 
 def _timed_rows(
@@ -887,7 +1185,11 @@ def _timed_rows(
     is reshuffled for late-added plays (measured: list order has 0-7 stamp regressions per game,
     the sequence order 12+)."""
     if parser_key is GamestateParserKey.CBB_PLAYS:
-        return _timed_cbb_rows(plays)
+        return _timed_cbb_rows(
+            plays,
+            home_team_id=home_team_id,
+            away_team_id=away_team_id,
+        )
     if parser_key is GamestateParserKey.NBA_PLAYS:
         return [
             _play_row(p, i, parser_key=parser_key)
@@ -960,7 +1262,12 @@ def parse_nfl_summary(summary: EspnSummary, parser_key: GamestateParserKey) -> l
         )
         home_team_id, away_team_id = (
             _competitor_team_ids(summary)
-            if parser_key in (GamestateParserKey.NFL_SUMMARY, GamestateParserKey.NHL_PLAYS)
+            if parser_key
+            in (
+                GamestateParserKey.NFL_SUMMARY,
+                GamestateParserKey.NHL_PLAYS,
+                GamestateParserKey.CBB_PLAYS,
+            )
             else (None, None)
         )
         rows = _timed_rows(
@@ -1004,6 +1311,10 @@ def _opt_float(value: int | None) -> float:
     return math.nan if value is None else float(value)
 
 
+def _opt_real(value: float | None) -> float:
+    return math.nan if value is None else float(value)
+
+
 def _opt_flag(value: bool | None) -> float:
     if value is None:
         return math.nan
@@ -1028,4 +1339,28 @@ def row_field_values(row: EspnPlayRow) -> dict[str, float]:
         SG_HOME_SKATERS: _opt_float(row.home_skaters),
         SG_AWAY_SKATERS: _opt_float(row.away_skaters),
         SG_IS_EMPTY_NET: _opt_flag(row.is_empty_net),
+        SG_HOME_FGM: _opt_float(row.home_fgm),
+        SG_AWAY_FGM: _opt_float(row.away_fgm),
+        SG_HOME_FGA: _opt_float(row.home_fga),
+        SG_AWAY_FGA: _opt_float(row.away_fga),
+        SG_HOME_FG_PCT: _opt_real(row.home_fg_pct),
+        SG_AWAY_FG_PCT: _opt_real(row.away_fg_pct),
+        SG_HOME_3PM: _opt_float(row.home_3pm),
+        SG_AWAY_3PM: _opt_float(row.away_3pm),
+        SG_HOME_3PA: _opt_float(row.home_3pa),
+        SG_AWAY_3PA: _opt_float(row.away_3pa),
+        SG_HOME_FTM: _opt_float(row.home_ftm),
+        SG_AWAY_FTM: _opt_float(row.away_ftm),
+        SG_HOME_FTA: _opt_float(row.home_fta),
+        SG_AWAY_FTA: _opt_float(row.away_fta),
+        SG_HOME_OREB: _opt_float(row.home_oreb),
+        SG_AWAY_OREB: _opt_float(row.away_oreb),
+        SG_HOME_DREB: _opt_float(row.home_dreb),
+        SG_AWAY_DREB: _opt_float(row.away_dreb),
+        SG_HOME_REB: _opt_float(row.home_reb),
+        SG_AWAY_REB: _opt_float(row.away_reb),
+        SG_HOME_TOV: _opt_float(row.home_tov),
+        SG_AWAY_TOV: _opt_float(row.away_tov),
+        SG_HOME_AST: _opt_float(row.home_ast),
+        SG_AWAY_AST: _opt_float(row.away_ast),
     }
