@@ -11,26 +11,37 @@
 For the ready-to-use app and advanced agent autoresearch, visit <a href="https://rivus.global"><img src="docs/assets/rivus-logo.svg" alt="" width="16" height="16" align="absmiddle"> rivus.global</a>.
 
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/pytest-5%2C561%20passed-2EA043?style=flat-square)](Makefile)
-[![Typecheck](https://img.shields.io/badge/mypy-1%2C788%20files%20clean-007ACC?style=flat-square)](Makefile)
+[![Tests](https://img.shields.io/badge/pytest-5%2C943%20passed-2EA043?style=flat-square)](Makefile)
+[![Typecheck](https://img.shields.io/badge/mypy-1%2C793%20files%20clean-007ACC?style=flat-square)](Makefile)
 [![Lint](https://img.shields.io/badge/ruff-lint%20%26%20format%20clean-6E40C9?style=flat-square)](Makefile)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-57606A?style=flat-square)](LICENSE)
 
-`agent-trading` is a Python 3.13+ quantitative trading core built so AI agents and quantitative developers share one deterministic pipeline:
-
-- **Custom financial alpha DSL** with well-defined operators so agents can compose signals freely
-- **Clock-bound point-in-time reads** to block look-ahead across research and backtests
-- **Next-bar execution** with explicit fees, slippage, and volume caps
-- **Integrated broker & exchange adapters** for US stocks (Alpaca, Robinhood), crypto (OKX, Coinbase, plus Binance.US market data), and prediction markets (Polymarket, Polymarket US) — see [CONNECTORS.md](CONNECTORS.md)
-- **Cryptographically time-stamped decision logs** (`rivus-judge`, RFC 3161 + raw `openssl`)
-
-It is source-available and free for personal and non-commercial research use under [PolyForm Noncommercial 1.0.0](LICENSE).
+`agent-trading` is a Python 3.13+ quantitative trading system built so AI agents and quantitative developers share one deterministic pipeline — source-available for personal and non-commercial research under [PolyForm Noncommercial 1.0.0](LICENSE).
 
 ```bash
-pip install agent-trading          # Python 3.13+ on macOS and Linux
+pip install agent-trading                       # Python 3.13+ on macOS and Linux (extras: '[ml]', '[adapters]')
 # or from a local checkout:
 python3.13 -m venv .venv && . .venv/bin/activate && pip install -e .
 ```
+
+## What's in the box
+
+| Pillar | What ships in this repository | Entrypoint / Docs |
+|---|---|---|
+| **`agent-trading` Core (`rivus.core`)** | Point-in-time `FieldStore` & `DataContext`, AST-sandboxed `FormulaEngine` alpha DSL (`GLOBAL_OPS`), Ledoit-Wolf + OSQP portfolio optimizer, ML model zoo (`[ml]`: LightGBM, XGBoost, DoubleEnsemble, MLP, `TorchTabularModel`, Transformer, TRA, embargo folds), and single deterministic `TradingEngine` (backtest / simulated paper / live). | [`rivus/core/`](rivus/core/) |
+| **Typed SDK (`rivus_sdk` & `rivus_sdk.local`)** | Stable public boundary (`Strategy.target_intents`, `TradingIntent`, `DataContext`, `AppendOnlyDecisionLog`, `stamp_decision_log`, plus `BookBuilder` plugin protocol in `rivus.core.market_data.book_plugins`) so agents build against clean types instead of engine internals. | [`rivus_sdk`](rivus_sdk/__init__.py) · [`rivus_sdk.local`](rivus_sdk/local.py) |
+| **5 Portable Agent Skills & Plugin (`skills/`, `plugin.json`)** | `rivus-research`, `rivus-backtest`, `rivus-paper`, `rivus-prove`, `rivus-audit` — standard `agentskills.io` `SKILL.md` playbooks for Claude Code, ChatGPT/Codex, Cursor, Antigravity, and Gemini CLI. | [`skills/`](skills/) · [`plugin.json`](plugin.json) |
+| **Exchange, Broker & Data Connectors (`rivus.adapters`)** | US equities (Alpaca, Robinhood, Yahoo Finance, SEC 13F/XBRL, FINRA short interest, OpenFIGI, FRED), crypto (OKX, Coinbase, Binance.US), and prediction markets (Polymarket, Polymarket US, Kalshi). | [`CONNECTORS.md`](CONNECTORS.md) |
+| **Independent Decision Verification (`rivus-judge` CLI)** | SHA-256 hash-chained JSONL logs, DigiCert RFC 3161 timestamps, pre-bar scoring after costs, standalone `openssl` verification, and external agent ledger converters. | [`skills/rivus-prove/SKILL.md`](skills/rivus-prove/SKILL.md) |
+| **9 Runnable Examples (`examples/01`–`09`)** | Offline causal replay (`01`), formula parity (`02`), plugin book builder (`03`), adversarial research loop (`04`), external agent converters (`05`–`06`), OpenAI-compatible forward recorder (`08`), and real US stock (`SPY`/`AAPL`, `09`) & crypto (`BTCUSDT`, `07`) backtests. | [`examples/`](examples/) |
+
+**Scope (v1):** Python library, `rivus-judge` CLI, and skills-only agent plugin — no built-in daemon/server, no bundled MCP server or executable hooks, and no proprietary signals (see [This Repository vs. Hosted Cloud](#this-repository-vs-hosted-cloud-rivusglobal) and [Status & License](#status--license) for the optional hosted app and separate [`rivus-mcp-plugin`](https://github.com/rivusglobal/rivus-mcp-plugin)).
+
+| Quick entrypoint | Command | Next step |
+|---|---|---|
+| **Core & SDK** | `pip install agent-trading` (`'[ml]'`, `'[adapters]'`) | [`examples/04_research_loop.py`](examples/04_research_loop.py) · [`CODEMAP.md`](CODEMAP.md) |
+| **Agent plugin & skills** | `/plugin marketplace add rivusglobal/agent-trading` | [`skills/`](skills/) · [`AGENTS.md`](AGENTS.md) · [Plugin setup](#use-as-a-plugin) |
+| **Verify decisions** | `rivus-judge verify <log>.jsonl --no-bars` | [`skills/rivus-prove/SKILL.md`](skills/rivus-prove/SKILL.md) · [Record & stamp](#3-record-stamp-and-verify-real-forward-decisions) |
 
 ## Architecture
 
@@ -40,20 +51,20 @@ Every layer enforces one contract: agents propose formulas, strategies, or posit
 flowchart TD
     subgraph Deterministic["Deterministic Core"]
         direction TB
-        L1["<b>1. Data &amp; Connectors</b><br/>rivus.core.market_data · rivus.adapters<br/>Sealed OHLCV bars · point-in-time FieldStore · venue descriptors<br/>Alpaca · Robinhood · OKX · Coinbase · Polymarket · Binance.US"]
-        L2["<b>2. Custom Financial Alpha DSL &amp; Research</b><br/>rivus.core.research · DataContext<br/>FormulaEngine ($field / field('name')) · well-defined GLOBAL_OPS<br/>AST-validated, clock-bound FieldFormulaAlphaFamily · next-bar IC &amp; turnover"]
-        L3["<b>3. One TradingEngine</b><br/>rivus.core.trading.engine · rivus_sdk<br/>Strategy.target_intents(ctx, portfolio) → TradingIntent (Decimal)<br/>Next-bar open fills · fees &amp; slippage · PreTradeLimits · order lifecycle<br/>Sparse-tape event-time expiry (Backtest / Simulated Paper / Live)"]
+        L1["1. Data &amp; Connectors<br/>rivus.core.market_data · rivus.adapters<br/>Sealed OHLCV bars · point-in-time FieldStore · venue descriptors<br/>Alpaca · Robinhood · OKX · Coinbase · Polymarket · Binance.US"]
+        L2["2. Custom Financial Alpha DSL &amp; Research<br/>rivus.core.research · DataContext<br/>FormulaEngine ($field / field('name')) · well-defined GLOBAL_OPS<br/>AST-validated, clock-bound FieldFormulaAlphaFamily · next-bar IC &amp; turnover"]
+        L3["3. One TradingEngine<br/>rivus.core.trading.engine · rivus_sdk<br/>Strategy.target_intents(ctx, portfolio) → TradingIntent (Decimal)<br/>Next-bar open fills · fees &amp; slippage · PreTradeLimits · order lifecycle<br/>Sparse-tape event-time expiry (Backtest / Simulated Paper / Live)"]
         L1 --> L2 --> L3
     end
 
     subgraph Propose["Propose"]
         direction TB
-        L4["<b>4. Agent Skills &amp; SDK</b><br/>skills/ · plugin.json · rivus_sdk · rivus_sdk.local<br/>Portable SKILL.md playbooks for Claude Code, Codex, Cursor, Antigravity &amp; Gemini CLI<br/>Strict SDK / local adapter boundary"]
+        L4["4. Agent Skills &amp; SDK<br/>skills/ · plugin.json · rivus_sdk · rivus_sdk.local<br/>Portable SKILL.md playbooks for Claude Code, Codex, Cursor, Antigravity &amp; Gemini CLI<br/>Strict SDK / local adapter boundary"]
     end
 
     subgraph Verify["Verify"]
         direction TB
-        L5["<b>5. Tamper-Evident Verification</b><br/>rivus-judge · AppendOnlyDecisionLog<br/>SHA-256 hash-chained JSONL logs · RFC 3161 public timestamps (DigiCert)<br/>Pre-bar scoring after costs · independent verification via raw openssl"]
+        L5["5. Tamper-Evident Verification<br/>rivus-judge · AppendOnlyDecisionLog<br/>SHA-256 hash-chained JSONL logs · RFC 3161 public timestamps (DigiCert)<br/>Pre-bar scoring after costs · independent verification via raw openssl"]
     end
 
     L3 --> L4 --> L5
@@ -85,7 +96,7 @@ Every core quantitative discipline is inspectable directly in this repository:
 - **Multi-venue broker & exchange connectors** — execution and data adapters under [`rivus/adapters/`](rivus/adapters/) covering US stocks (`Alpaca`, `Robinhood`), crypto (`OKX`, `Coinbase`, plus `Binance.US` spot market data), and prediction markets (`Polymarket`, `Polymarket US`), alongside market-data and fundamental feeds (`Tiingo`, `Polygon`, `Yahoo Finance`, `SEC`, `FRED`, `Databento`, and more). Only Binance.US spot bars and Yahoo Finance US equity daily bars were exercised live for this release — see [`CONNECTORS.md`](CONNECTORS.md) for exact per-venue capabilities, standalone caveats (including OKX), and API key setup.
 - **Cryptographic RFC 3161 decision time-stamping** — SHA-256 hash-chained JSONL logs anchored to public RFC 3161 timestamps via `rivus-judge`, independently verifiable with raw `openssl`.
 
-Verified continuously in CI on Python 3.13: **5,561 passing tests** (`make test`), **`mypy` clean across 1,788 source files** (`make typecheck`), and **`ruff` lint & format clean** (`make lint`, `make format-check`).
+Verified continuously in CI on Python 3.13: **5,943 passing tests** (`make test`), **`mypy` clean across 1,793 source files** (`make typecheck`), and **`ruff` lint & format clean** (`make lint`, `make format-check`).
 
 ## This Repository vs. Hosted Cloud ([rivus.global](https://rivus.global))
 
