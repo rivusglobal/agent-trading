@@ -3,7 +3,7 @@
 import logging
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from typing import (
     Callable,
@@ -972,37 +972,32 @@ class EngineSignalSizing(TradingEngineState):
             return None
         return created_at + signal.valid_for
 
-    def _market_order_expires_at(
+    def _market_order_fill_timeout(
         self,
         signal: Signal,
-        created_at: datetime,
         qty: Decimal,
         sizing_basis: PositionBasis,
-    ) -> Optional[datetime]:
-        """Event-time deadline for a MARKET order.
+    ) -> Optional[timedelta]:
+        """Fill-timeout duration for a simulated entry MARKET order, or ``None``.
 
         Exits (orders that reduce or flip the committed position) are never time-expired,
         matching ``_order_expires_at`` so closing orders on sparse contracts survive until the
-        contract's next own bar rather than expiring unfilled. For simulated entries (backtest
-        and paper) on ``LIVE_FILL_TIMEOUT`` families, caps at ``created_at + ttl_bars *
-        bar_seconds`` (intersecting via ``min`` with ``signal.valid_for`` when present). Live
-        ``sends_after_decision`` entries start their fill-timeout deadline on their first venue
-        offer instead, so replay/waiting orders keep their one-try-from-offer contract. For
-        ``GTC`` families, returns the ``signal.valid_for`` entry deadline unchanged.
+        contract's next own bar rather than expiring unfilled. Live ``sends_after_decision``
+        entries start their fill-timeout deadline on their first venue offer instead, so
+        replay/waiting orders keep their one-try-from-offer contract. ``GTC`` families return
+        ``None``.
+
+        Returned as a duration rather than a pre-computed timestamp so ``SimulationExchange``
+        anchors the deadline to ``max(created_at, placed_at)`` when a paper ``placement_clock``
+        is active (preventing entries placed after a sealing hold or barrier wait from expiring
+        before any post-``placed_at`` bar can fill).
         """
         committed = sizing_basis.committed_quantity
         if committed != 0 and (qty > 0) != (committed > 0):
             return None
-        valid_for_deadline = self._order_expires_at(signal, created_at, qty, sizing_basis)
         if sends_after_decision(self._adapter):
-            return valid_for_deadline
-        ttl_duration = self._market_order_ttl_duration(signal.instrument_id)
-        if ttl_duration is None:
-            return valid_for_deadline
-        fill_timeout_deadline = created_at + ttl_duration
-        if valid_for_deadline is None:
-            return fill_timeout_deadline
-        return min(valid_for_deadline, fill_timeout_deadline)
+            return None
+        return self._market_order_ttl_duration(signal.instrument_id)
 
     def _queue_market_order(
         self, signal: Signal, qty: Decimal, created_at: datetime, *, engine_owned: bool = False
@@ -1598,7 +1593,8 @@ class EngineSignalSizing(TradingEngineState):
                 limit_price=None,
                 created_bar_end=created_at,
                 ttl_bars=self._market_order_ttl_bars(signal.instrument_id),
-                expires_at=self._market_order_expires_at(signal, created_at, qty, sizing_basis),
+                expires_at=self._order_expires_at(signal, created_at, qty, sizing_basis),
+                fill_timeout_duration=self._market_order_fill_timeout(signal, qty, sizing_basis),
                 after_decided_exit=self._protective_exit.is_exit_decided(signal.instrument_id),
                 supersedes_order_id=next(
                     (o.order_id for o in superseded_market if (o.quantity > 0) == (qty > 0)),

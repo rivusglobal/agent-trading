@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import IntEnum, StrEnum
 from typing import Optional
@@ -121,6 +121,7 @@ class SubmitOrder:
     ttl_bars: Optional[int]
     reduce_only: bool = False
     expires_at: Optional[datetime] = None
+    fill_timeout_duration: Optional[timedelta] = None
     client_order_id: Optional[str] = None
     post_only: bool = False
     # The pending order this one replaces: paper matches late bars against it.
@@ -129,7 +130,24 @@ class SubmitOrder:
     target: Optional[Decimal] = None
     signal_bar_price: Optional[Decimal] = None
 
-    def to_pending(self) -> PendingOrder:
+    def __post_init__(self) -> None:
+        if self.fill_timeout_duration is not None and self.fill_timeout_duration <= timedelta(0):
+            raise ValueError(
+                f"fill_timeout_duration must be positive, got {self.fill_timeout_duration!r}"
+            )
+
+    def to_pending(self, *, placed_at: Optional[datetime] = None) -> PendingOrder:
+        expires_at = self.expires_at
+        if self.fill_timeout_duration is not None:
+            anchor = (
+                self.created_bar_end if placed_at is None else max(self.created_bar_end, placed_at)
+            )
+            fill_timeout_deadline = anchor + self.fill_timeout_duration
+            expires_at = (
+                fill_timeout_deadline
+                if expires_at is None
+                else min(expires_at, fill_timeout_deadline)
+            )
         return PendingOrder(
             order_id=self.order_id,
             signal=self.signal,
@@ -141,7 +159,7 @@ class SubmitOrder:
             created_bar_timestamp=self.created_bar_end,
             ttl_bars=self.ttl_bars,
             reduce_only=self.reduce_only,
-            expires_at=self.expires_at,
+            expires_at=expires_at,
             post_only=self.post_only,
             target=self.target,
             signal_bar_price=self.signal_bar_price,

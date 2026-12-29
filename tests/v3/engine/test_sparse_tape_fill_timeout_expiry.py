@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -166,6 +167,33 @@ def _engine(
         config,
         exchange=SimulationExchange.for_config(config),
         attachments=attachments,
+    )
+
+
+def _paper_engine(
+    script: Dict[datetime, List[Signal]],
+    placement_clock: Callable[[], datetime],
+    *,
+    primary_frequency: str = "1m",
+    fill_timeout_seconds: float = 5.0,
+) -> TradingEngine:
+    config = EngineConfig(
+        initial_capital=Decimal("10000"),
+        primary_frequency=primary_frequency,
+        frequencies=[primary_frequency],
+        fill_timeout_seconds=fill_timeout_seconds,
+        slippage_bps=0.0,
+        fees_bps=0.0,
+    )
+    adapter = SimulatedAdapter(
+        SimulatedFillSettings(fees_maker_bps=0.0, fees_taker_bps=0.0, slippage_bps=0.0)
+    )
+    return TradingEngine(
+        _ScriptedStrategy(script),
+        adapter,
+        config,
+        exchange=SimulationExchange.for_config(config, placement_clock=placement_clock),
+        attachments=NO_ATTACHMENTS,
     )
 
 
@@ -1141,3 +1169,138 @@ def test_reference_bar_entry_anchors_deadline_to_decision_step_cut_not_stale_sig
     engine_exp.process_step([_bar(_OTHER_SPORTS, _T0 + timedelta(minutes=12), price=0.50)])
     assert engine_exp.pending_orders == ()
     assert engine_exp.trades == []
+
+
+@pytest.mark.parametrize(
+    ("instrument_id", "frequency", "bar_seconds", "placement_delay_seconds"),
+    [
+        (_POLY_NBA, "15s", 15, 45),
+        (_SPARSE_SPORTS, "1m", 60, 90),
+    ],
+    ids=["nba-15s-delay-45s", "sports-1m-delay-90s"],
+)
+def test_paper_delayed_placement_anchors_fill_timeout_to_placed_at(
+    instrument_id: str,
+    frequency: str,
+    bar_seconds: int,
+    placement_delay_seconds: int,
+) -> None:
+    """In paper mode with placement_clock past signal_bar_ts + ttl_duration, an entry MARKET
+    order anchors its fill_timeout deadline to max(created_at, placed_at) so it survives
+    expire_due at placed_at, fills on a post-placed_at bar, and still expires past
+    placed_at + ttl_duration."""
+    bar_delta = timedelta(seconds=bar_seconds)
+    decision_end = _T0 + bar_delta
+    placed_at = decision_end + timedelta(seconds=placement_delay_seconds)
+    expected_deadline = placed_at + bar_delta
+
+    # Next bar strictly after placed_at (aligned to the bar grid).
+    post_placed_bars = (placement_delay_seconds // bar_seconds) + 1
+    post_placed_start = decision_end + (post_placed_bars - 1) * bar_delta
+    post_placed_end = post_placed_start + bar_delta
+    assert post_placed_end > placed_at
+    assert post_placed_end <= expected_deadline
+
+    # Case A: survives expire_due at placed_at and fills on the first post-placed_at bar.
+    engine_fill = _paper_engine(
+        {decision_end: [_target_signal(instrument_id, decision_end, Decimal("10"))]},
+        lambda: placed_at,
+        primary_frequency=frequency,
+        fill_timeout_seconds=5.0,
+    )
+    engine_fill.process_step([_bar(instrument_id, _T0, frequency=frequency)])
+    assert len(engine_fill.pending_orders) == 1
+    assert engine_fill.pending_orders[0].expires_at == expected_deadline
+
+    # Expire check at placed_at itself must not evict the order.
+    assert engine_fill._exchange.expire_due(placed_at) == []
+    assert len(engine_fill.pending_orders) == 1
+
+    # Any bar closed at or before placed_at is skipped without filling or expiring the order.
+    pre_placed_start = post_placed_start - bar_delta
+    if pre_placed_start > _T0:
+        engine_fill.process_step([_bar(instrument_id, pre_placed_start, frequency=frequency)])
+        assert engine_fill.trades == []
+        assert len(engine_fill.pending_orders) == 1
+
+    # First post-placed_at bar fills cleanly.
+    engine_fill.process_step([_bar(instrument_id, post_placed_start, frequency=frequency)])
+    assert engine_fill.pending_orders == ()
+    assert len(engine_fill.trades) == 1
+    assert engine_fill.trades[0].quantity == Decimal("10")
+
+    # Case B: if no post-placed_at bar fills within timeout, expires cleanly past placed_at + ttl.
+    engine_exp = _paper_engine(
+        {decision_end: [_target_signal(instrument_id, decision_end, Decimal("10"))]},
+        lambda: placed_at,
+        primary_frequency=frequency,
+        fill_timeout_seconds=5.0,
+    )
+    engine_exp.process_step([_bar(instrument_id, _T0, frequency=frequency)])
+    assert engine_exp._exchange.expire_due(placed_at) == []
+    assert len(engine_exp.pending_orders) == 1
+
+    after_deadline_start = post_placed_start + bar_delta
+    assert after_deadline_start + bar_delta > expected_deadline
+    engine_exp.process_step([_bar(_OTHER_SPORTS, after_deadline_start, frequency=frequency)])
+    assert engine_exp.pending_orders == ()
+    assert engine_exp.trades == []
+
+    # Subsequent own bar never fills an expired order.
+    engine_exp.process_step(
+        [_bar(instrument_id, after_deadline_start + bar_delta, frequency=frequency)]
+    )
+    assert engine_exp.trades == []
+
+
+def test_paper_fill_timeout_respects_valid_for_early_clock_and_limit_orders() -> None:
+    """Paper fill-timeout anchoring intersects with valid_for, clamps against early clocks via
+    max(created_at, placed_at), and leaves resting LIMIT orders untouched."""
+    decision_end = _T0 + timedelta(minutes=1)
+    placed_at = decision_end + timedelta(seconds=90)
+
+    # 1) Longer valid_for (180s -> +180s) is capped by placed_at + 60s (+150s).
+    e_long_vf = _paper_engine(
+        {
+            decision_end: [
+                _target_signal(
+                    _SPARSE_SPORTS, decision_end, Decimal("10"), valid_for=timedelta(seconds=180)
+                )
+            ]
+        },
+        lambda: placed_at,
+    )
+    e_long_vf.process_step([_bar(_SPARSE_SPORTS, _T0)])
+    assert e_long_vf.pending_orders[0].expires_at == placed_at + timedelta(seconds=60)
+    e_long_vf.process_step([_bar(_SPARSE_SPORTS, _T0 + timedelta(minutes=2))])
+    assert len(e_long_vf.trades) == 1
+
+    # 2) Shorter valid_for (60s -> +60s) still wins over placed_at + 60s (+150s).
+    e_short_vf = _paper_engine(
+        {
+            decision_end: [
+                _target_signal(
+                    _SPARSE_SPORTS, decision_end, Decimal("10"), valid_for=timedelta(seconds=60)
+                )
+            ]
+        },
+        lambda: placed_at,
+    )
+    e_short_vf.process_step([_bar(_SPARSE_SPORTS, _T0)])
+    assert e_short_vf.pending_orders[0].expires_at == decision_end + timedelta(seconds=60)
+
+    # 3) Placement clock earlier than created_at anchors to created_at (never shortens TTL).
+    early_clock = decision_end - timedelta(seconds=30)
+    e_early = _paper_engine(
+        {decision_end: [_target_signal(_SPARSE_SPORTS, decision_end, Decimal("10"))]},
+        lambda: early_clock,
+    )
+    e_early.process_step([_bar(_SPARSE_SPORTS, _T0)])
+    assert e_early.pending_orders[0].expires_at == decision_end + timedelta(seconds=60)
+
+    # 4) Resting LIMIT order in paper mode is unaffected by fill_timeout_duration.
+    limit_sig = _limit_signal(_SPARSE_SPORTS, decision_end, Decimal("10"), Decimal("0.45"))
+    e_limit = _paper_engine({decision_end: [limit_sig]}, lambda: placed_at)
+    e_limit.process_step([_bar(_SPARSE_SPORTS, _T0)])
+    assert len(e_limit.pending_orders) == 1
+    assert e_limit.pending_orders[0].expires_at is None

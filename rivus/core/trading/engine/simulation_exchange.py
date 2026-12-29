@@ -164,10 +164,10 @@ class SimulationExchange:
     def submit(
         self, cmd: SubmitOrder, *, engine_owned: bool = False, last_bar: Optional[Bar] = None
     ) -> list[ExchangeEvent]:
-        order = cmd.to_pending()
+        placed_at = None if self._placement_clock is None else self._placement_clock()
+        order = cmd.to_pending(placed_at=placed_at)
         if last_bar is not None:
             order = judged_when_sent(order, last_bar)
-        placed_at = None if self._placement_clock is None else self._placement_clock()
         if placed_at is not None:
             self._placed_at_by_id[order.order_id] = placed_at
             if len(self._placed_at_by_id) > 4096:
