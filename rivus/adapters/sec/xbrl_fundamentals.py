@@ -584,9 +584,11 @@ _QUARTERS_IN_YEAR = 4
 _DEBT_CURRENT_COVERAGE_TOLERANCE = 0.98
 # Prior short-term investments below 5% of current cash are immaterial when discontinued.
 _UNREADABLE_INVESTMENTS_MIN_CASH_RATIO = 0.05
-# Basic shares stand in for diluted shares only when basic/diluted EPS match (1c and 1%).
+# Basic shares stand in for diluted shares only when basic/diluted EPS match (1c and 1%),
+# with positive EPS >= $0.50 (so 2-decimal rounding cannot mask >1% dilution) or a loss.
 _BASIC_DILUTED_EPS_ABS_TOL = 0.01 + 1e-9
 _BASIC_DILUTED_EPS_REL_TOL = 0.01
+_BASIC_DILUTED_EPS_MIN_POSITIVE = 0.50
 
 
 @dataclass(frozen=True)
@@ -1241,48 +1243,38 @@ def _ranked_share_entries(
     )
 
 
-def _earliest_plausible_shares(
-    ctx: _ExtractionContext,
-    tags: tuple[str, ...],
-    period_end: str,
-    span_filter: _SpanFilter = _DEFAULT_SPAN_FILTER,
-) -> _StampedValue | None:
-    for acc, _, _, entry in _ranked_share_entries(ctx, tags, period_end, span_filter):
-        if _plausible_share_count(ctx.facts, entry, ctx.acceptance_by_accn):
-            return _StampedValue(float(entry["val"]), entry["filed"], acc)
-    return None
-
-
 def _basic_equals_diluted_eps_for_entry(
     facts: dict[str, list[SecFactEntry]],
     entry: SecFactEntry,
 ) -> bool:
-    """True when the same filing and span report basic EPS equal to diluted EPS."""
+    """True when the same filing and span unambiguously prove basic EPS equals diluted EPS."""
     if "start" not in entry:
         return False
     target = (_filing_key(entry), entry["start"], entry["end"])
-    for combined in facts.get(_BASIC_AND_DILUTED_EPS_TAG, []):
-        if (
-            "start" in combined
-            and (_filing_key(combined), combined["start"], combined["end"]) == target
-        ):
-            return True
-    basic_vals = [
+    basic_vals = {
         float(e["val"])
         for e in facts.get(_BASIC_EPS_TAG, [])
         if "start" in e and (_filing_key(e), e["start"], e["end"]) == target
-    ]
-    diluted_vals = [
+    }
+    diluted_vals = {
         float(e["val"])
         for e in facts.get(_DILUTED_EPS_ONLY_TAG, [])
         if "start" in e and (_filing_key(e), e["start"], e["end"]) == target
-    ]
-    if not basic_vals or not diluted_vals:
-        return False
-    basic_eps = max(basic_vals, key=abs)
-    diluted_eps = max(diluted_vals, key=abs)
-    return abs(basic_eps - diluted_eps) <= _BASIC_DILUTED_EPS_ABS_TOL and math.isclose(
-        basic_eps, diluted_eps, rel_tol=_BASIC_DILUTED_EPS_REL_TOL, abs_tol=1e-9
+    }
+    if basic_vals or diluted_vals:
+        if len(basic_vals) != 1 or len(diluted_vals) != 1:
+            return False
+        basic_eps = next(iter(basic_vals))
+        diluted_eps = next(iter(diluted_vals))
+        if 0.0 <= basic_eps < _BASIC_DILUTED_EPS_MIN_POSITIVE:
+            return False
+        return abs(basic_eps - diluted_eps) <= _BASIC_DILUTED_EPS_ABS_TOL and math.isclose(
+            basic_eps, diluted_eps, rel_tol=_BASIC_DILUTED_EPS_REL_TOL, abs_tol=1e-9
+        )
+    return any(
+        "start" in combined
+        and (_filing_key(combined), combined["start"], combined["end"]) == target
+        for combined in facts.get(_BASIC_AND_DILUTED_EPS_TAG, [])
     )
 
 
@@ -1291,16 +1283,18 @@ def _diluted_shares_for_period(
     period_end: str,
     span_filter: _SpanFilter = _DEFAULT_SPAN_FILTER,
 ) -> _StampedValue | None:
-    """Diluted shares for ``period_end``, falling back to Basic shares when basic == diluted EPS."""
-    direct = _earliest_plausible_shares(ctx, _DILUTED_SHARES_TAGS, period_end, span_filter)
-    if direct is not None:
-        return direct
-    for acc, _, _, entry in _ranked_share_entries(
-        ctx, _BASIC_SHARES_FALLBACK_TAGS, period_end, span_filter
-    ):
-        if _plausible_share_count(
-            ctx.facts, entry, ctx.acceptance_by_accn
-        ) and _basic_equals_diluted_eps_for_entry(ctx.facts, entry):
+    """Earliest-accepted diluted shares, falling back to Basic shares on equal basic/diluted EPS.
+
+    Ranks diluted and Basic tags together by ``(accepted_at, rank, span_days)`` so direct diluted
+    tags win same-filing ties while a later comparative filing never retroactively erases an
+    earlier filing's authorized Basic share count.
+    """
+    all_tags = (*_DILUTED_SHARES_TAGS, *_BASIC_SHARES_FALLBACK_TAGS)
+    direct_count = len(_DILUTED_SHARES_TAGS)
+    for acc, rank, _, entry in _ranked_share_entries(ctx, all_tags, period_end, span_filter):
+        if not _plausible_share_count(ctx.facts, entry, ctx.acceptance_by_accn):
+            continue
+        if rank < direct_count or _basic_equals_diluted_eps_for_entry(ctx.facts, entry):
             return _StampedValue(float(entry["val"]), entry["filed"], acc)
     return None
 

@@ -1724,11 +1724,13 @@ def test_discontinued_immaterial_short_term_investments_keeps_cash() -> None:
         (FundamentalPeriodType.TTM, date(2026, 9, 30))
     ].cash_and_short_term_investments == pytest.approx(4_885e6)
 
-    # Materiality boundary: 4.9% keeps cash; 5.1% and zero-cash with positive prior blank cash.
+    # Materiality boundary: 4.9% keeps cash; exact 5%, 5.1%, zero-cash, and negative-cash blank.
     for prior_st, curr_cash, expected in (
         (49e6, 1_000e6, 1_000e6),
+        (50e6, 1_000e6, None),
         (51e6, 1_000e6, None),
         (10e6, 0.0, None),
+        (10e6, -100e6, None),
     ):
         boundary_cf = _cf(
             {
@@ -1831,8 +1833,8 @@ def test_basic_shares_fallback_when_basic_equals_diluted_eps() -> None:
     (combined_ttm,) = _ttm_at(combined_cf, date(2025, 12, 31))
     assert combined_ttm.diluted_shares == pytest.approx(900e6)
 
-    # Real dilution (including low-EPS 2x dilution within 1 cent) must keep diluted_shares None.
-    for basic_eps, diluted_eps in ((5.00, 4.85), (0.02, 0.01)):
+    # Real dilution, breakeven ($0.00), and penny-rounded positive EPS keep diluted_shares None.
+    for basic_eps, diluted_eps in ((5.00, 4.85), (0.02, 0.01), (0.0, 0.0), (0.01, 0.01)):
         diluted_cf = _cf(
             {
                 "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
@@ -1852,6 +1854,119 @@ def test_basic_shares_fallback_when_basic_equals_diluted_eps() -> None:
         )
         (diluted_ttm,) = _ttm_at(diluted_cf, date(2025, 12, 31))
         assert diluted_ttm.diluted_shares is None
+
+    # Loss period with equal basic and diluted EPS (anti-dilutive) still authorizes Basic shares.
+    loss_cf = _cf(
+        {
+            "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", -1.50, "2026-02-20")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", -1.50, "2026-02-20")],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 900e6, "2026-02-20")],
+            ),
+        }
+    )
+    (loss_ttm,) = _ttm_at(loss_cf, date(2025, 12, 31))
+    assert loss_ttm.diluted_shares == pytest.approx(900e6)
+
+    # Combined tag cannot override disagreeing separate EPS tags, nor can ambiguous multi-entry EPS.
+    for extra_facts in (
+        {
+            "EarningsPerShareBasicAndDiluted": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 0.05, "2026-02-20")],
+            ),
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 4.50, "2026-02-20")],
+            ),
+        },
+        {
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [
+                    _flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20"),
+                    _flow("2025-01-01", "2025-12-31", 2.00, "2026-02-20"),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [
+                    _flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20"),
+                    _flow("2025-01-01", "2025-12-31", 1.50, "2026-02-20"),
+                ],
+            ),
+        },
+    ):
+        conflict_cf = _cf(
+            {
+                "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
+                **extra_facts,
+                "WeightedAverageNumberOfSharesOutstandingBasic": (
+                    "shares",
+                    [_flow("2025-01-01", "2025-12-31", 900e6, "2026-02-20")],
+                ),
+            }
+        )
+        (conflict_ttm,) = _ttm_at(conflict_cf, date(2025, 12, 31))
+        assert conflict_ttm.diluted_shares is None
+
+    # PIT monotonicity: a later comparative filing adding diluted shares never erases T1 Basic.
+    pit_acc = {
+        "k24": _utc("2025-02-20T13:00:00"),
+        "k25": _utc("2026-02-20T13:00:00"),
+    }
+    pit_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _flow("2024-01-01", "2024-12-31", 340_000e6, "2025-02-20", accn="k24"),
+                    _flow("2025-01-01", "2025-12-31", 350_000e6, "2026-02-20", accn="k25"),
+                ],
+            ),
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [_flow("2024-01-01", "2024-12-31", 7.80, "2025-02-20", accn="k24")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2024-01-01", "2024-12-31", 7.80, "2025-02-20", accn="k24")],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [_flow("2024-01-01", "2024-12-31", 4_300e6, "2025-02-20", accn="k24")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [
+                    _flow("2024-01-01", "2024-12-31", 4_305e6, "2026-02-20", accn="k25"),
+                    _flow("2025-01-01", "2025-12-31", 4_250e6, "2026-02-20", accn="k25"),
+                ],
+            ),
+        }
+    )
+    pit_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(pit_cf), "XOM", date(2024, 1, 1), date(2026, 12, 31), pit_acc
+    )
+    fy24_rows = [
+        (p.filing_date, p.diluted_shares)
+        for p in pit_periods
+        if p.period_type is FundamentalPeriodType.ANNUAL
+        and p.fiscal_period_end == date(2024, 12, 31)
+    ]
+    assert fy24_rows == [(date(2025, 2, 20), pytest.approx(4_300e6))]
 
     # Direct diluted shares tag wins over Basic shares when both are present.
     both_cf = _cf(
