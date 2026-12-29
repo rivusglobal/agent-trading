@@ -17,7 +17,8 @@ import zlib
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from http import HTTPStatus
-from typing import cast
+from types import MappingProxyType
+from typing import Final, cast
 
 import requests
 
@@ -41,37 +42,55 @@ from rivus.adapters.polymarket.resolution_stage import (
 from rivus.core.infra.storage.base import StorageBackend
 from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
+from rivus.core.prediction_markets.game_market.league_table import LEAGUE_SPECS, league_spec
 
 logger = logging.getLogger(__name__)
 
-CBB_SUMMARY_CACHE_PREFIX = "espn/cbb/summary/"
-_CBB_SUMMARY_SUFFIX = ".json.gz"
-_ALLOWED_CBB_SUMMARY_KEYS: tuple[str, ...] = ("header", "plays")
+ESPN_SUMMARY_CACHE_PREFIX_BY_LEAGUE: Final[Mapping[str, str]] = MappingProxyType(
+    {spec.code: f"espn/{spec.code}/summary/" for spec in LEAGUE_SPECS}
+)
+_SUMMARY_CACHE_SUFFIX: Final[str] = ".json.gz"
+_ALLOWED_SUMMARY_KEYS: Final[tuple[str, ...]] = ("header", "plays")
+_CBB_LEAGUE_CODE: Final[str] = "cbb"
 _THROTTLE_STATUSES: frozenset[int] = frozenset({403, 429})
 _IDENTITY_ENCODINGS: frozenset[str] = frozenset({"", "identity"})
 _SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,120}$")
 _GZIP_WBITS = 16 + zlib.MAX_WBITS
 
 
+def summary_cache_prefix(league: LeagueSpec | str) -> str:
+    """Artifact-store prefix ``espn/{code}/summary/`` for a registered ESPN-joined league."""
+    code = league.code if isinstance(league, LeagueSpec) else league
+    return ESPN_SUMMARY_CACHE_PREFIX_BY_LEAGUE[league_spec(code).code]
+
+
+def summary_cache_key(league: LeagueSpec | str, slug: str) -> str:
+    """Artifact-store key ``espn/{code}/summary/{slug}.json.gz`` for one validated game slug."""
+    code = league.code if isinstance(league, LeagueSpec) else league
+    spec = league_spec(code)
+    if _SLUG_PATTERN.fullmatch(slug) is None:
+        raise ValueError(f"invalid {spec.code.upper()} slug for summary cache key: {slug!r}")
+    return f"{ESPN_SUMMARY_CACHE_PREFIX_BY_LEAGUE[spec.code]}{slug}{_SUMMARY_CACHE_SUFFIX}"
+
+
+def slug_from_summary_cache_key(league: LeagueSpec | str, key: str) -> str | None:
+    """Inverse of :func:`summary_cache_key`; returns None for keys outside the league pattern."""
+    prefix = summary_cache_prefix(league)
+    if not (key.startswith(prefix) and key.endswith(_SUMMARY_CACHE_SUFFIX)):
+        return None
+    slug = key[len(prefix) : -len(_SUMMARY_CACHE_SUFFIX)]
+    return slug if _SLUG_PATTERN.fullmatch(slug) is not None else None
+
+
 def cbb_summary_cache_key(slug: str) -> str:
     """Artifact-store key ``espn/cbb/summary/{slug}.json.gz`` for one validated CBB slug."""
-    if _SLUG_PATTERN.fullmatch(slug) is None:
-        raise ValueError(f"invalid CBB slug for summary cache key: {slug!r}")
-    return f"{CBB_SUMMARY_CACHE_PREFIX}{slug}{_CBB_SUMMARY_SUFFIX}"
-
-
-def slug_from_cbb_summary_cache_key(key: str) -> str | None:
-    """Inverse of :func:`cbb_summary_cache_key`; returns None for keys outside the pattern."""
-    if not (key.startswith(CBB_SUMMARY_CACHE_PREFIX) and key.endswith(_CBB_SUMMARY_SUFFIX)):
-        return None
-    slug = key[len(CBB_SUMMARY_CACHE_PREFIX) : -len(_CBB_SUMMARY_SUFFIX)]
-    return slug if _SLUG_PATTERN.fullmatch(slug) is not None else None
+    return summary_cache_key(_CBB_LEAGUE_CODE, slug)
 
 
 def sanitize_cbb_summary(payload: Mapping[str, object]) -> EspnSummary:
     """Keep strictly ``header`` and ``plays`` so ``injuries`` and ``boxscore`` are never stored."""
     cleaned: dict[str, object] = {}
-    for key in _ALLOWED_CBB_SUMMARY_KEYS:
+    for key in _ALLOWED_SUMMARY_KEYS:
         if key in payload:
             cleaned[key] = payload[key]
     return cast(EspnSummary, cleaned)

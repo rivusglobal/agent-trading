@@ -16,13 +16,17 @@ import pytest
 import requests
 
 from rivus.adapters.espn.cbb_summary_cache import (
+    ESPN_SUMMARY_CACHE_PREFIX_BY_LEAGUE,
     PoliteEspnCbbSummaryFetcher,
     cbb_summary_cache_key,
     decode_cbb_summary_gz,
     encode_cbb_summary_gz,
     load_cached_cbb_summary,
     sanitize_cbb_summary,
+    slug_from_summary_cache_key,
     store_cached_cbb_summary,
+    summary_cache_key,
+    summary_cache_prefix,
 )
 from rivus.adapters.espn.descriptor import ESPN_SPORTS_PBP_FEED
 from rivus.adapters.espn.market_data.errors import EspnRequestError
@@ -57,7 +61,11 @@ from rivus.core.market_data.fields.field.store import (
 from rivus.core.market_data.fields.types import CarryRoute
 from rivus.core.market_data.trading_calendar import MarketCalendar
 from rivus.core.prediction_markets.game_market import gamestate_fields as sg
-from rivus.core.prediction_markets.game_market.league_table import league_spec
+from rivus.core.prediction_markets.game_market.league_table import (
+    LEAGUE_SPECS,
+    UnknownLeagueError,
+    league_spec,
+)
 from rivus.core.research.features.bar.grid import BarGrid
 
 _UTC = timezone.utc
@@ -144,6 +152,38 @@ class _FakeSession:
         allow_redirects = bool(kwargs["allow_redirects"])
         self.calls.append((url, dict(params), allow_redirects))
         return self._responses.pop(0)
+
+
+def test_summary_cache_prefix_and_key_helpers_are_driven_by_league_specs() -> None:
+    expected_codes = {spec.code for spec in LEAGUE_SPECS}
+    assert set(ESPN_SUMMARY_CACHE_PREFIX_BY_LEAGUE) == expected_codes
+    for spec in LEAGUE_SPECS:
+        expected_prefix = f"espn/{spec.code}/summary/"
+        assert ESPN_SUMMARY_CACHE_PREFIX_BY_LEAGUE[spec.code] == expected_prefix
+        assert summary_cache_prefix(spec) == expected_prefix
+        assert summary_cache_prefix(spec.code) == expected_prefix
+
+        slug = f"{spec.code}-away-home-2025-11-04"
+        key = summary_cache_key(spec, slug)
+        assert key == f"{expected_prefix}{slug}.json.gz"
+        assert summary_cache_key(spec.code, slug) == key
+        assert slug_from_summary_cache_key(spec, key) == slug
+        assert slug_from_summary_cache_key(spec.code, key) == slug
+
+    assert cbb_summary_cache_key(_SLUG_IS) == summary_cache_key("cbb", _SLUG_IS)
+    assert slug_from_summary_cache_key("cbb", cbb_summary_cache_key(_SLUG_IS)) == _SLUG_IS
+    assert slug_from_summary_cache_key("nba", cbb_summary_cache_key(_SLUG_IS)) is None
+    assert slug_from_summary_cache_key("cbb", "espn/cbb/summary/../escape.json.gz") is None
+    assert slug_from_summary_cache_key("cbb", f"espn/cbb/summary/{_SLUG_IS}.json") is None
+
+    with pytest.raises(UnknownLeagueError):
+        summary_cache_prefix("unknown")
+    with pytest.raises(UnknownLeagueError):
+        summary_cache_prefix("atp")
+    with pytest.raises(UnknownLeagueError):
+        summary_cache_key("unknown", _SLUG_IS)
+    with pytest.raises(ValueError, match="invalid NFL slug"):
+        summary_cache_key("nfl", "../escape")
 
 
 def test_cbb_summary_sanitization_strips_injuries_and_boxscore_and_roundtrips_gz(
