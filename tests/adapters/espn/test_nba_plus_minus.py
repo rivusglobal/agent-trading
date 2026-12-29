@@ -16,11 +16,13 @@ from rivus.adapters.espn.constant import (
     ESPN_NBA_HOME_ON_COURT_PLUS_MINUS,
     ESPN_NBA_HOME_PREV_STARTER_PLUS_MINUS,
 )
+from rivus.adapters.espn.errors import EspnNbaPlusMinusError
 from rivus.adapters.espn.nba_pbp_features import NbaPbpFeatureSnapshot, parse_nba_pbp_features
 from rivus.adapters.espn.nba_pbp_features_job import EspnNbaPbpFeaturesPorts
 from rivus.adapters.espn.nba_plus_minus import (
     NbaBoxLine,
     NbaPlayedGame,
+    parse_box_lines,
     previous_starter_plus_minus,
 )
 from rivus.adapters.espn.nba_plus_minus_job import run_espn_nba_plus_minus_job
@@ -266,3 +268,263 @@ def test_job_skips_pregame_value_while_a_prior_game_is_unsettled(tmp_path: Path)
     assert unsettled == (instrument,)
     assert not store.series_exists(ESPN_NBA_HOME_PREV_STARTER_PLUS_MINUS, instrument)
     assert store.series_exists(ESPN_NBA_HOME_ON_COURT_PLUS_MINUS, instrument)
+
+
+def _two_team_boxscore(
+    home_keys: list[str],
+    home_athletes: list[dict[str, object]],
+    away_athletes: list[dict[str, object]] | None = None,
+) -> Mapping[str, object]:
+    away = away_athletes if away_athletes is not None else []
+    return {
+        "boxscore": {
+            "players": [
+                {
+                    "team": {"id": "4", "abbreviation": "CHI"},
+                    "statistics": [{"keys": home_keys, "athletes": home_athletes}],
+                },
+                {
+                    "team": {"id": "11", "abbreviation": "IND"},
+                    "statistics": [{"keys": ["minutes", "plusMinus"], "athletes": away}],
+                },
+            ]
+        }
+    }
+
+
+def test_parse_box_lines_skips_unlinked_and_non_playing_entries() -> None:
+    keys = [
+        "minutes",
+        "points",
+        "fieldGoalsMade-fieldGoalsAttempted",
+        "threePointFieldGoalsMade-threePointFieldGoalsAttempted",
+        "freeThrowsMade-freeThrowsAttempted",
+        "rebounds",
+        "assists",
+        "turnovers",
+        "steals",
+        "blocks",
+        "offensiveRebounds",
+        "defensiveRebounds",
+        "fouls",
+        "plusMinus",
+    ]
+    summary = _two_team_boxscore(
+        keys,
+        [
+            {
+                "athlete": {"id": "4711294", "shortName": "M. Buzelis"},
+                "starter": True,
+                "didNotPlay": False,
+                "stats": [
+                    "34",
+                    "8",
+                    "3-9",
+                    "2-5",
+                    "0-2",
+                    "11",
+                    "2",
+                    "3",
+                    "1",
+                    "3",
+                    "4",
+                    "7",
+                    "0",
+                    "-12",
+                ],
+            },
+            {
+                "active": False,
+                "athlete": {"links": [], "shortName": "Olbrich"},
+                "starter": False,
+                "didNotPlay": False,
+                "reason": "COACH'S DECISION",
+                "ejected": False,
+                "stats": [
+                    "--",
+                    "0",
+                    "0-0",
+                    "0-0",
+                    "0-0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                ],
+            },
+            {
+                "athlete": {"id": "4683024"},
+                "starter": False,
+                "didNotPlay": False,
+                "stats": [
+                    "--",
+                    "0",
+                    "0-0",
+                    "0-0",
+                    "0-0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                ],
+            },
+            {
+                "athlete": {"id": "5105553"},
+                "starter": False,
+                "didNotPlay": True,
+                "stats": [
+                    "5",
+                    "0",
+                    "0-0",
+                    "0-0",
+                    "0-0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "+3",
+                ],
+            },
+            {
+                "athlete": {"id": "4395626"},
+                "starter": False,
+                "didNotPlay": False,
+                "stats": [
+                    "12",
+                    "4",
+                    "2-3",
+                    "0-0",
+                    "0-0",
+                    "1",
+                    "1",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "1",
+                    "0",
+                    "--",
+                ],
+            },
+            {
+                "athlete": {"links": [], "shortName": "Unlinked"},
+                "starter": False,
+                "didNotPlay": False,
+                "stats": [
+                    "11",
+                    "2",
+                    "1-3",
+                    "0-1",
+                    "0-0",
+                    "3",
+                    "0",
+                    "1",
+                    "0",
+                    "0",
+                    "0",
+                    "3",
+                    "2",
+                    "+15",
+                ],
+            },
+            {
+                "athlete": {"id": "4432872"},
+                "starter": False,
+                "didNotPlay": False,
+                "stats": [
+                    "0",
+                    "0",
+                    "0-0",
+                    "0-0",
+                    "0-0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "-2",
+                ],
+            },
+        ],
+        away_athletes=[
+            {
+                "athlete": {"id": "3149673"},
+                "starter": True,
+                "didNotPlay": False,
+                "stats": ["36", "+22"],
+            },
+            {"athlete": {"id": "4065673"}, "starter": False, "didNotPlay": True, "stats": []},
+        ],
+    )
+
+    lines = parse_box_lines(summary, "nba-chi-ind-2025-11-29")
+    assert lines == (
+        NbaBoxLine(team_tricode="CHI", athlete_id="4711294", starter=True, plus_minus=-12),
+        NbaBoxLine(team_tricode="CHI", athlete_id="4432872", starter=False, plus_minus=-2),
+        NbaBoxLine(team_tricode="IND", athlete_id="3149673", starter=True, plus_minus=22),
+    )
+
+
+def test_parse_box_lines_does_not_fabricate_zeros_for_unrecorded_play_in_boxscore() -> None:
+    placeholder_starters = [
+        {"athlete": {"id": pid}, "starter": True, "didNotPlay": False, "stats": ["--", "0"]}
+        for pid in HOME
+    ]
+    summary = _two_team_boxscore(["minutes", "plusMinus"], placeholder_starters)
+    lines = parse_box_lines(summary, "nba-cha-ind-2021-05-18")
+    assert lines == ()
+    played = NbaPlayedGame(tipoff_utc=datetime(2021, 5, 18, 22, 30, tzinfo=UTC), lines=lines)
+    assert math.isnan(
+        previous_starter_plus_minus("CHI", previous_game=played, season_games=[played])
+    )
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        _two_team_boxscore(
+            ["minutes", "plusMinus"],
+            [{"athlete": {"id": "1"}, "starter": True, "stats": ["20", "N/A"]}],
+        ),
+        _two_team_boxscore(
+            ["minutes", "plusMinus"],
+            [{"athlete": {"id": "1"}, "starter": True, "stats": ["20"]}],
+        ),
+        {
+            "boxscore": {
+                "players": [
+                    {"team": {"id": "4"}, "statistics": []},
+                    {"team": {"id": "11", "abbreviation": "IND"}, "statistics": []},
+                ]
+            }
+        },
+        {
+            "boxscore": {
+                "players": [
+                    {"team": {"id": "4", "abbreviation": "CHI"}, "statistics": [{"athletes": []}]},
+                    {"team": {"id": "11", "abbreviation": "IND"}, "statistics": []},
+                ]
+            }
+        },
+    ],
+)
+def test_parse_box_lines_rejects_malformed_rows_loudly(summary: Mapping[str, object]) -> None:
+    with pytest.raises(EspnNbaPlusMinusError):
+        parse_box_lines(summary, "malformed-game")
