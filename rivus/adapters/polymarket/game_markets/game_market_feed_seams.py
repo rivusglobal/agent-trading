@@ -10,7 +10,7 @@ from typing import Callable
 from rivus.adapters.polymarket.game_markets.bounded_json_get import bounded_json_get
 from rivus.adapters.polymarket.game_markets.game_market_trade_tape import fetch_game_trades
 from rivus.adapters.polymarket.market_data.trade_types import PolymarketTrade
-from rivus.core.prediction_markets.game_market.json_get import JsonGet
+from rivus.core.prediction_markets.game_market.json_get import JsonGet, JsonGetPairs
 
 TapeFetcher = Callable[..., list[PolymarketTrade]]
 
@@ -25,6 +25,7 @@ class GameMarketFeedSeams:
     fetch_tape: TapeFetcher = fetch_game_trades
     now: Callable[[], datetime] = _utc_now
     sleep: Callable[[float], None] = time.sleep
+    get_json_pairs: JsonGetPairs | None = None
 
 
 DEFAULT_GAME_MARKET_FEED_SEAMS = GameMarketFeedSeams()
