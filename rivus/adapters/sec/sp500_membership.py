@@ -138,6 +138,7 @@ SP500_REUSED_TICKERS: Final[dict[str, date]] = {
     "PCS": date(2013, 5, 1),
     "S": date(2013, 7, 9),
     "DELL": date(2013, 10, 29),
+    "NYX": date(2013, 11, 13),
     "LIFE": date(2014, 1, 24),
     "BEAM": date(2014, 5, 1),
     "LSI": date(2014, 5, 8),

@@ -19,6 +19,7 @@ def _at(day: date) -> datetime:
     [
         ("ANSS-DELISTED", "ANSS", date(2025, 1, 2), date(2025, 7, 16)),
         ("NFX-DELISTED", "NFX", date(2018, 1, 2), date(2019, 2, 14)),
+        ("NYX-DELISTED", "NYX", date(2013, 1, 2), date(2013, 11, 12)),
     ],
 )
 def test_a_departed_companys_request_stops_before_the_tickers_next_holder(

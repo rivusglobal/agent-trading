@@ -250,6 +250,8 @@ def test_missing_required_column_or_empty_csv_raises_value_error(
         ("ANSS", dt.date(2025, 7, 17), "ANSS-DELISTED"),
         ("NFX", dt.date(2019, 2, 14), "NFX-DELISTED"),
         ("NFX", dt.date(2019, 2, 15), "NFX"),
+        ("NYX", dt.date(2013, 11, 12), "NYX-DELISTED"),
+        ("NYX", dt.date(2013, 11, 13), "NYX"),
         # The old Ingersoll-Rand is today's Trane; the IR held after is another company.
         ("IR", dt.date(2019, 1, 2), "TT"),
         ("IR", dt.date(2020, 3, 3), "IR"),
