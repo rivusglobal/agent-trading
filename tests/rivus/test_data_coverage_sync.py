@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
 from collections.abc import Mapping, Sequence
@@ -15,6 +16,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from rivus.core.infra.process import env_hook
+from rivus.core.infra.storage.errors import PostgresInfrastructureError
 from rivus.core.market_data.bars import bar_resync, cold_store_sync
 from rivus.core.market_data.bars.shard_index import (
     ConsolidatedCoverageSummary,
@@ -345,6 +347,259 @@ def test_dual_write_is_guarded_non_fatal_and_logs_warning(
     assert "data_coverage_dual_write_quarantine_failed" in messages
 
 
+def test_parse_bar_series_key_multi_word_venues_unsorted_prefixes_and_freq_validation() -> None:
+    assert parse_bar_series_key("databento_equity_AAPL_1d") == DataCoverageKey(
+        "databento_equity", "AAPL", "1d"
+    )
+    assert parse_bar_series_key("polymarket_tennis_match-1_1m") == DataCoverageKey(
+        "polymarket_tennis", "match-1", "1m"
+    )
+    assert parse_bar_series_key("polymarket_mlb_nyy-bos_1m") == DataCoverageKey(
+        "polymarket_mlb", "nyy-bos", "1m"
+    )
+    assert parse_bar_series_key(
+        "okx_perp_BTC-USDT-SWAP_1d", venue_prefixes=("okx", "okx_perp")
+    ) == DataCoverageKey("okx_perp", "BTC-USDT-SWAP", "1d")
+    assert parse_bar_series_key("us_equity_AAPL_bad freq", frequency="bad freq") is None
+
+
+def test_missing_months_rejects_invalid_month_and_metrics_dedupe_duplicates() -> None:
+    with pytest.raises(ValueError, match="invalid covered"):
+        missing_months_from_covered([(2024, 13), (2025, 1)])
+    with pytest.raises(ValueError, match="invalid covered"):
+        missing_months_from_covered([(2024, 0), (2025, 1)])
+
+    pct_single, nan_single = bar_coverage_metrics(date(2024, 1, 1), date(2024, 3, 31), ("2024-02",))
+    pct_dup, nan_dup = bar_coverage_metrics(
+        date(2024, 1, 1), date(2024, 3, 31), ("2024-02", "2024-02")
+    )
+    assert math.isclose(pct_single, pct_dup, abs_tol=1e-12)
+    assert math.isclose(nan_single, nan_dup, abs_tol=1e-12)
+
+
+def test_refresh_frequency_group_preserves_quarantine_and_survives_epoch_lookup_error(
+    env_vars: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    env_vars[DATA_COVERAGE_PG_WRITE_ENV] = "1"
+    store = _InMemoryCoverageStore()
+    nvda_key = DataCoverageKey("us_equity", "NVDA", "1d")
+    store.upsert_many(
+        [
+            DataCoverageRecord(
+                venue="us_equity",
+                instrument_id="NVDA",
+                freq="1d",
+                epoch=3,
+                quarantine_reason=BASIS_RESYNC_PENDING_REASON,
+            )
+        ]
+    )
+    prior_summary = ConsolidatedCoverageSummary(
+        epoch=2,
+        listing_digest="old",
+        covered_months=((2024, 1),),
+        bar_start=date(2024, 1, 2),
+        bar_end=date(2024, 1, 31),
+        first_bar=date(2024, 1, 2),
+        last_bar=date(2024, 1, 31),
+    )
+    monkeypatch.setattr(
+        cold_store_sync,
+        "read_consolidated_summary_manifest",
+        lambda _backend, _freq: ConsolidatedSummaryManifest(
+            entries={"us_equity_NVDA_1d": prior_summary, "us_equity_ERR_1d": prior_summary},
+            absent=frozenset(),
+            dirty={},
+            complete=False,
+            exists=True,
+        ),
+    )
+    monkeypatch.setattr(
+        cold_store_sync,
+        "derive_consolidated_summary_for_series",
+        lambda _backend, _target, _deps, *, options=None: None,
+    )
+    monkeypatch.setattr(
+        cold_store_sync,
+        "write_consolidated_summary_manifest",
+        lambda _backend, _freq, _patch: True,
+    )
+
+    def _epoch_lookup(iid: str, _freq: str) -> int:
+        if iid == "us_equity:ERR":
+            raise PostgresInfrastructureError("pg down")
+        return 3
+
+    deps = SimpleNamespace(stored_shard_epoch=_epoch_lookup)
+    with (
+        override_data_coverage_store_factory(lambda: store),
+        caplog.at_level(logging.WARNING),
+    ):
+        ok = cold_store_sync._refresh_frequency_group(
+            MagicMock(),
+            "1d",
+            (SeriesId("us_equity:NVDA", "1d"), SeriesId("us_equity:ERR", "1d")),
+            deps,
+            max_workers=1,
+        )
+
+    assert ok is True
+    assert store.rows[nvda_key].quarantine_reason == BASIS_RESYNC_PENDING_REASON
+    assert any(r.message == "data_coverage_dual_write_failed" for r in caplog.records)
+
+
+def test_catalog_writer_guards_get_definition_error_and_caches_within_batch(
+    env_vars: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_vars[DATA_COVERAGE_PG_WRITE_ENV] = "1"
+    store = _InMemoryCoverageStore()
+
+    class _CountingCatalog:
+        records_series_days = True
+
+        def __init__(self, *, fail_on: str | None = None) -> None:
+            self.calls = 0
+            self.fail_on = fail_on
+
+        def put_availability(self, _row: FieldClientAvailability) -> None:
+            return None
+
+        def get_definition(self, name: str) -> FieldDefinition | None:
+            self.calls += 1
+            if self.fail_on == name:
+                raise PostgresInfrastructureError("catalog read miss")
+            return FieldDefinition(
+                name=name,
+                cadence=FieldCadence.DAILY,
+                alignment_policy=AlignmentPolicy.FFILL,
+                carry=Carry(engine_max_gap_bars=None, eval_max_gap_bars=None),
+                description="test",
+            )
+
+    fake_source = SimpleNamespace(family=SimpleNamespace(value="sec_xbrl"))
+    monkeypatch.setattr(catalog_writer, "get_source", lambda _client: fake_source)
+    monkeypatch.setattr(catalog_writer, "record_field_days", lambda *a, **k: None)
+
+    catalog = _CountingCatalog(fail_on="broken_field")
+    with override_data_coverage_store_factory(lambda: store):
+        with batch_data_coverage_writes(source="batch_cadence_test"):
+            for sym in ("AAPL", "MSFT", "NVDA"):
+                catalog_writer.write_availability(
+                    catalog,
+                    catalog_writer.AvailabilityWrite(
+                        field_name="roe",
+                        instrument_id=f"us_equity:{sym}",
+                        client="sec_xbrl",
+                        earliest_obs=date(2024, 1, 2),
+                        latest_obs=date(2024, 12, 31),
+                        status=AvailabilityStatus.CACHED,
+                        fetch_field_id="sec_xbrl:roe",
+                    ),
+                )
+            catalog_writer.write_availability(
+                catalog,
+                catalog_writer.AvailabilityWrite(
+                    field_name="broken_field",
+                    instrument_id="us_equity:AAPL",
+                    client="sec_xbrl",
+                    earliest_obs=date(2024, 1, 2),
+                    latest_obs=date(2024, 12, 31),
+                    status=AvailabilityStatus.CACHED,
+                    fetch_field_id="sec_xbrl:broken_field",
+                ),
+            )
+
+    assert catalog.calls == 2
+    assert DataCoverageKey("sec_xbrl", "AAPL", FieldCadence.DAILY.value, "roe") in store.rows
+    assert DataCoverageKey("sec_xbrl", "AAPL", "", "broken_field") in store.rows
+
+
+def test_batch_closed_context_chunking_exception_flush_and_bug_propagation(
+    env_vars: dict[str, str],
+) -> None:
+    env_vars[DATA_COVERAGE_PG_WRITE_ENV] = "1"
+    store = _InMemoryCoverageStore()
+
+    def _rec(sym: str) -> DataCoverageRecord:
+        return DataCoverageRecord(
+            venue="us_equity",
+            instrument_id=sym,
+            freq="1d",
+            first_date=date(2024, 1, 2),
+            last_date=date(2024, 12, 31),
+            pct_covered=1.0,
+            nan_share=0.0,
+        )
+
+    copied_ctx: contextvars.Context | None = None
+    with override_data_coverage_store_factory(lambda: store):
+        with batch_data_coverage_writes(source="chunk_test", chunk_size=2):
+            copied_ctx = contextvars.copy_context()
+            dual_write_coverage_records([_rec(f"S{i}") for i in range(5)], source="chunk_test")
+        assert [len(batch) for batch in store.upsert_calls] == [2, 2, 1]
+
+        # Writing inside a detached copied context after outer batch closed flushes directly.
+        assert copied_ctx is not None
+        copied_ctx.run(dual_write_coverage_records, (_rec("LATE"),), source="late_worker")
+        assert DataCoverageKey("us_equity", "LATE", "1d") in store.rows
+
+        # Partial buffered records still flush when body raises, without swallowing the error.
+        with pytest.raises(KeyError, match="boom"):
+            with batch_data_coverage_writes(source="exc_test", chunk_size=10):
+                dual_write_coverage_records((_rec("PARTIAL"),), source="exc_test")
+                raise KeyError("boom")
+        assert DataCoverageKey("us_equity", "PARTIAL", "1d") in store.rows
+
+        # Quarantine inside an active batch drains earlier buffered records first.
+        with batch_data_coverage_writes(source="q_order", chunk_size=10):
+            dual_write_coverage_records((_rec("QSYM"),), source="q_order")
+            dual_write_bar_quarantines(
+                (DataCoverageQuarantine(DataCoverageKey("us_equity", "QSYM", "1d"), 0, "bad"),),
+                source="q_order",
+            )
+        assert store.rows[DataCoverageKey("us_equity", "QSYM", "1d")].quarantine_reason == "bad"
+
+    # Programming bugs (TypeError) must propagate, never be silently swallowed.
+    buggy = _InMemoryCoverageStore(fail_with=TypeError("unexpected bug"))
+    with override_data_coverage_store_factory(lambda: buggy):
+        with pytest.raises(TypeError, match="unexpected bug"):
+            dual_write_coverage_records((_rec("BUG"),), source="bug_test")
+
+
+def test_bar_resync_handles_non_finite_change_floats_without_crashing(
+    env_vars: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_vars[DATA_COVERAGE_PG_WRITE_ENV] = "1"
+    store = _InMemoryCoverageStore()
+    change = AdjustmentBasisChange(
+        instrument_id="us_equity:NAN1",
+        frequency="1d",
+        sample_date=date(2024, 6, 7),
+        cached_close=float("nan"),
+        fetched_close=float("inf"),
+        rel_diff=float("nan"),
+    )
+    monkeypatch.setattr(bar_resync, "basis_change", lambda *a, **k: change)
+    monkeypatch.setattr(bar_resync, "require_every_stored_month", lambda *a, **k: None)
+    monkeypatch.setattr(bar_resync, "_serving_vendor", lambda *a, **k: "tiingo_iex")
+    ledger = MagicMock()
+    ledger.bump_epoch.return_value = SeriesPin("tiingo_iex", 1, SeriesConvention.VERIFIED)
+    deps = SimpleNamespace(coverage_ledger=lambda: ledger)
+    with override_data_coverage_store_factory(lambda: store):
+        got = bar_resync.resync_on_adjustment_basis_change(
+            "us_equity:NAN1", "1d", Path("/tmp/bars"), [], deps
+        )
+    assert got == change
+    row = store.rows[DataCoverageKey("us_equity", "NAN1", "1d")]
+    assert row.quarantine_reason == BASIS_RESYNC_PENDING_REASON
+    assert row.quarantine_detail is not None
+    assert row.quarantine_detail["cached_close"] is None
+
+
 def test_batch_data_coverage_writes_coalesces_and_chunks(env_vars: dict[str, str]) -> None:
     env_vars[DATA_COVERAGE_PG_WRITE_ENV] = "1"
     store = _InMemoryCoverageStore()
@@ -387,7 +642,21 @@ def test_refresh_frequency_group_dual_writes_summary_and_removal(
         cold_store_sync,
         "read_consolidated_summary_manifest",
         lambda _backend, _freq: ConsolidatedSummaryManifest(
-            entries={}, absent=frozenset(), dirty={}, complete=False, exists=True
+            entries={
+                "us_equity_GONE_1d": ConsolidatedCoverageSummary(
+                    epoch=1,
+                    listing_digest="old",
+                    covered_months=((2025, 1),),
+                    bar_start=date(2025, 1, 2),
+                    bar_end=date(2025, 1, 31),
+                    first_bar=date(2025, 1, 2),
+                    last_bar=date(2025, 1, 31),
+                )
+            },
+            absent=frozenset(),
+            dirty={},
+            complete=False,
+            exists=True,
         ),
     )
     monkeypatch.setattr(

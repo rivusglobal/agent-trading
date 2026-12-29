@@ -22,7 +22,6 @@ import pyarrow.compute as pc
 import pyarrow.feather as pf
 
 from rivus.core.contracts.rivus_constant import POSTGRES_MAX_CONNECTIONS_PER_PROCESS
-from rivus.core.contracts.venue.descriptor import require_venue_descriptors
 from rivus.core.infra.storage.base import StorageBackend
 from rivus.core.infra.storage.io_errors import STORE_IO_ERRORS_BASE
 from rivus.core.market_data.bar_stream.trade_print_screen import safe_log_text
@@ -103,9 +102,6 @@ from rivus.core.market_data.bars.shard_index import (
     stored_shard_index,
     write_consolidated_summary_manifest,
 )
-from rivus.core.market_data.bars.sources.us_equity_bar_source import (
-    us_equity_instrument_prefixes,
-)
 from rivus.core.market_data.bars.timestamp_convention import (
     read_schema_series_epoch,
     read_series_epoch,
@@ -113,9 +109,11 @@ from rivus.core.market_data.bars.timestamp_convention import (
 from rivus.core.market_data.client import Bar as MarketDataBar
 from rivus.core.market_data.data_coverage_store import DataCoverageRecord
 from rivus.core.market_data.data_coverage_sync import (
+    _dual_write_caught_errors,
     data_coverage_pg_write_enabled,
-    dual_write_coverage_records,
+    dual_write_records_preserving_quarantine,
     empty_bar_record,
+    known_bar_venue_prefixes_longest_first,
     record_from_consolidated_summary,
 )
 from rivus.core.market_data.equity_adjustment_resync import DAILY_FREQUENCY
@@ -1482,56 +1480,13 @@ _SEED_SHARD_STEM_RE = re.compile(
     r"(?:_e(?P<epoch>\d+))?_(?:\d{6}_M|\d{4}_Y)$"
 )
 
-_KNOWN_MULTI_WORD_VENUE_PREFIXES: tuple[str, ...] = (
-    "twelve_data_equity",
-    "polymarket_sports",
-    "polymarket_tennis",
-    "databento_equity",
-    "hyperliquid_perp",
-    "yfinance_equity",
-    "polygon_equity",
-    "massive_equity",
-    "polymarket_nba",
-    "polymarket_mlb",
-    "alpaca_equity",
-    "ashare_equity",
-    "coinbase_spot",
-    "polymarket_us",
-    "binance_perp",
-    "binance_spot",
-    "deribit_perp",
-    "kalshi_event",
-    "lighter_perp",
-    "okx_futures",
-    "binance_um",
-    "bybit_perp",
-    "bybit_spot",
-    "tiingo_iex",
-    "gate_perp",
-    "us_equity",
-    "okx_perp",
-    "okx_spot",
-    "okx_swap",
-)
-
 _EXISTING_SUMMARY_FREQ_RE = re.compile(
     r"^bar/shard_index/v1/_summary_(?P<freq>[A-Za-z0-9]+)\.json$"
 )
 
 
 def _known_venue_prefixes_longest_first() -> tuple[str, ...]:
-    prefixes = set(_KNOWN_MULTI_WORD_VENUE_PREFIXES)
-    try:
-        registry = require_venue_descriptors()
-        prefixes.update(registry.instrument_prefixes())
-        prefixes.update(registry.bar_fetch_prefixes())
-    except RuntimeError:
-        logger.debug("venue_descriptor_registry_unavailable_during_seed_parse")
-    try:
-        prefixes.update(us_equity_instrument_prefixes())
-    except RuntimeError:
-        logger.debug("us_equity_prefixes_unavailable_during_seed_parse")
-    return tuple(sorted(prefixes, key=len, reverse=True))
+    return known_bar_venue_prefixes_longest_first()
 
 
 def _instrument_id_from_seed_slug(slug: str, venue_prefixes: Sequence[str]) -> str | None:
@@ -1728,6 +1683,7 @@ _SUMMARY_DERIVE_ERRORS: tuple[type[Exception], ...] = (
 
 def _dual_write_refreshed_summaries(
     results: Sequence[tuple[SeriesId, ConsolidatedCoverageSummary | None, bool]],
+    manifest_entries: Mapping[str, ConsolidatedCoverageSummary],
     deps: ColdStoreSyncDeps,
 ) -> None:
     if not data_coverage_pg_write_enabled():
@@ -1737,16 +1693,31 @@ def _dual_write_refreshed_summaries(
         if not ok:
             continue
         if summary is None:
-            epoch = deps.stored_shard_epoch(target.instrument_id, target.frequency)
+            if target.coverage_key not in manifest_entries:
+                continue
+            try:
+                epoch = deps.stored_shard_epoch(target.instrument_id, target.frequency)
+            except _dual_write_caught_errors() as exc:
+                logger.warning(
+                    "data_coverage_dual_write_failed",
+                    extra={
+                        "source": "cold_store_sync.refresh_consolidated_summary",
+                        "series": target.coverage_key,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
+                )
+                continue
             rec = empty_bar_record(target, epoch=0 if epoch is None else epoch)
         else:
             rec = record_from_consolidated_summary(target, summary)
         if rec is not None:
             records.append(rec)
     if records:
-        dual_write_coverage_records(
+        dual_write_records_preserving_quarantine(
             records,
             source="cold_store_sync.refresh_consolidated_summary",
+            clear_basis_resync_on_data=True,
         )
 
 
@@ -1814,7 +1785,7 @@ def _refresh_frequency_group(
         )
         if not committed:
             all_ok = False
-    _dual_write_refreshed_summaries(results, deps)
+    _dual_write_refreshed_summaries(results, manifest.entries, deps)
     return all_ok
 
 

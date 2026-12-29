@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections import defaultdict
@@ -664,15 +665,19 @@ def resync_on_adjustment_basis_change(
         _serving_vendor(instrument_id, bars) or bucket_for_instrument(instrument_id),
         SeriesConvention.VERIFIED,
     )
+
+    def _finite_float(val: float) -> float | None:
+        return val if math.isfinite(val) else None
+
     dual_write_bar_epoch_bump(
         series,
         epoch=pin.epoch,
         detail={
             "trigger": "adjustment_basis_change",
             "sample_date": change.sample_date.isoformat(),
-            "cached_close": change.cached_close,
-            "fetched_close": change.fetched_close,
-            "rel_diff": change.rel_diff,
+            "cached_close": _finite_float(change.cached_close),
+            "fetched_close": _finite_float(change.fetched_close),
+            "rel_diff": _finite_float(change.rel_diff),
         },
     )
     return change

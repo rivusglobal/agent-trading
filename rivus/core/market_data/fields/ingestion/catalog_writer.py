@@ -27,6 +27,8 @@ from rivus.core.market_data.coverage_ledger import field_check_key, field_series
 from rivus.core.market_data.coverage_ledger_hook import require_coverage_ledger
 from rivus.core.market_data.data_coverage_sync import (
     FieldCoverageWrite,
+    _dual_write_caught_errors,
+    active_batch_cadence_cache,
     batch_data_coverage_writes,
     data_coverage_pg_write_enabled,
     dual_write_field_availability,
@@ -121,6 +123,28 @@ class AvailabilityWrite:
     pit_exclusion: FieldPitExclusion | None = None
 
 
+def _resolve_field_cadence_guarded(catalog: FieldCatalogStore, field_name: str) -> str:
+    cache = active_batch_cadence_cache()
+    if cache is not None and field_name in cache:
+        return cache[field_name]
+    try:
+        definition = catalog.get_definition(field_name)
+    except _dual_write_caught_errors() as exc:
+        logger.debug(
+            "field_coverage_dual_write_definition_unavailable",
+            extra={
+                "field_name": field_name,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        return ""
+    cadence = definition.cadence.value if definition is not None else ""
+    if cache is not None:
+        cache[field_name] = cadence
+    return cadence
+
+
 def write_availability(catalog: FieldCatalogStore, write: AvailabilityWrite) -> None:
     """Write one availability row and record the days its series holds in the coverage ledger.
 
@@ -169,8 +193,7 @@ def write_availability(catalog: FieldCatalogStore, write: AvailabilityWrite) -> 
                     extra={"client": write.client, "field_name": write.field_name},
                 )
                 source_family = write.client
-        definition = catalog.get_definition(write.field_name)
-        freq = definition.cadence.value if definition is not None else ""
+        freq = _resolve_field_cadence_guarded(catalog, write.field_name)
         pit_exc = write.pit_exclusion
         has_obs = write.earliest_obs is not None and write.latest_obs is not None
         dual_write_field_availability(

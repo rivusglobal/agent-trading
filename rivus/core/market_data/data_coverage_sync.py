@@ -16,7 +16,7 @@ import re
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import TYPE_CHECKING, Final
 
@@ -58,13 +58,16 @@ _NON_BAR_SERIES_KEY_PREFIXES: Final[tuple[str, ...]] = (
 )
 _KNOWN_BAR_VENUES: Final[tuple[str, ...]] = (
     "twelve_data_equity",
-    "polymarket_sports",
     "polymarket_durable",
+    "polymarket_sports",
+    "polymarket_tennis",
+    "databento_equity",
     "hyperliquid_perp",
     "yfinance_equity",
     "massive_equity",
     "polygon_equity",
     "polymarket_nba",
+    "polymarket_mlb",
     "alpaca_equity",
     "ashare_equity",
     "coinbase_spot",
@@ -92,7 +95,9 @@ class _WriteBatchBuffer:
     depth: int
     chunk_size: int
     source: str
+    closed: bool = False
     records: list[DataCoverageRecord] = field(default_factory=list)
+    cadence_cache: dict[str, str] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -187,9 +192,13 @@ def parse_bar_series_key(
         slug, sep, freq = series_key.rpartition("_")
         if not sep or not slug or _VALID_FREQ_TOKEN_RE.fullmatch(freq) is None:
             return None
-    if not slug or not freq.strip():
+    if not slug or not freq.strip() or _VALID_FREQ_TOKEN_RE.fullmatch(freq) is None:
         return None
-    prefixes = tuple(venue_prefixes) if venue_prefixes else known_bar_venue_prefixes_longest_first()
+    prefixes = (
+        tuple(sorted(venue_prefixes, key=len, reverse=True))
+        if venue_prefixes
+        else known_bar_venue_prefixes_longest_first()
+    )
     for prefix in prefixes:
         marker = f"{prefix}_"
         if slug.startswith(marker) and len(slug) > len(marker):
@@ -213,8 +222,15 @@ def parse_bar_series_key(
     return None
 
 
+_DetailScalar = str | int | float | bool | None
+QuarantineDetailMap = Mapping[str, _DetailScalar]
+
+
 def missing_months_from_covered(covered: Sequence[tuple[int, int]]) -> tuple[str, ...]:
     """Return sorted interior ``YYYY-MM`` months absent between the first and last covered month."""
+    for year, month in covered:
+        if not (1 <= year <= 9999) or not (1 <= month <= 12):
+            raise ValueError(f"invalid covered (year, month) tuple: {(year, month)!r}")
     if len(covered) <= 1:
         return ()
     prev_y, prev_m = covered[0]
@@ -256,7 +272,8 @@ def bar_coverage_metrics(
     total_days = (last_date - first_date).days + 1
     if total_days <= 0:
         return (0.0, 1.0)
-    missing_days = sum(_month_overlap_days(m, first_date, last_date) for m in missing_months)
+    unique_months = dict.fromkeys(missing_months)
+    missing_days = sum(_month_overlap_days(m, first_date, last_date) for m in unique_months)
     covered_days = max(0, min(total_days, total_days - missing_days))
     pct_covered = covered_days / total_days
     nan_share = 1.0 - pct_covered
@@ -316,7 +333,7 @@ def empty_bar_record(
     *,
     epoch: int = 0,
     quarantine_reason: str | None = None,
-    quarantine_detail: Mapping[str, object] | None = None,
+    quarantine_detail: QuarantineDetailMap | None = None,
 ) -> DataCoverageRecord | None:
     """Build an empty/quarantined bar :class:`DataCoverageRecord` at ``epoch``."""
     key = bar_coverage_key_from_series(series)
@@ -369,6 +386,38 @@ def _flush_records_guarded(records: Sequence[DataCoverageRecord], *, source: str
         return 0
 
 
+def _flush_records_chunked(
+    records: Sequence[DataCoverageRecord], *, chunk_size: int, source: str
+) -> int:
+    if not records:
+        return 0
+    step = max(chunk_size, 1)
+    written = 0
+    for offset in range(0, len(records), step):
+        written += _flush_records_guarded(records[offset : offset + step], source=source)
+    return written
+
+
+def _drain_active_batch() -> tuple[list[DataCoverageRecord], int, str]:
+    buf = _ACTIVE_WRITE_BATCH.get()
+    if buf is None:
+        return [], DEFAULT_COVERAGE_WRITE_BATCH_SIZE, "batch"
+    with buf.lock:
+        if buf.closed or not buf.records:
+            return [], buf.chunk_size, buf.source
+        drained = list(buf.records)
+        buf.records.clear()
+        return drained, buf.chunk_size, buf.source
+
+
+def active_batch_cadence_cache() -> dict[str, str] | None:
+    """Return the active write batch's field-cadence cache, or ``None`` outside a batch."""
+    buf = _ACTIVE_WRITE_BATCH.get()
+    if buf is None or buf.closed:
+        return None
+    return buf.cadence_cache
+
+
 @contextmanager
 def batch_data_coverage_writes(
     *,
@@ -377,15 +426,18 @@ def batch_data_coverage_writes(
 ) -> Iterator[None]:
     """Coalesce dual-write upserts in this context into bounded ``upsert_many`` calls."""
     existing = _ACTIVE_WRITE_BATCH.get()
-    token: contextvars.Token[_WriteBatchBuffer | None] | None
-    if existing is None:
+    token: contextvars.Token[_WriteBatchBuffer | None] | None = None
+    reused = False
+    if existing is not None:
+        with existing.lock:
+            if not existing.closed:
+                existing.depth += 1
+                reused = True
+    if reused and existing is not None:
+        buf = existing
+    else:
         buf = _WriteBatchBuffer(depth=1, chunk_size=max(chunk_size, 1), source=source)
         token = _ACTIVE_WRITE_BATCH.set(buf)
-    else:
-        with existing.lock:
-            existing.depth += 1
-        buf = existing
-        token = None
     try:
         yield
     finally:
@@ -393,12 +445,13 @@ def batch_data_coverage_writes(
         with buf.lock:
             buf.depth -= 1
             if buf.depth == 0:
+                buf.closed = True
                 pending = list(buf.records)
                 buf.records.clear()
         if token is not None:
             _ACTIVE_WRITE_BATCH.reset(token)
         if pending and data_coverage_pg_write_enabled():
-            _flush_records_guarded(pending, source=buf.source)
+            _flush_records_chunked(pending, chunk_size=buf.chunk_size, source=buf.source)
 
 
 def dual_write_coverage_records(records: Sequence[DataCoverageRecord], *, source: str) -> int:
@@ -408,13 +461,19 @@ def dual_write_coverage_records(records: Sequence[DataCoverageRecord], *, source
     buf = _ACTIVE_WRITE_BATCH.get()
     if buf is not None:
         to_flush: list[DataCoverageRecord] = []
+        closed = False
         with buf.lock:
-            buf.records.extend(records)
-            if len(buf.records) >= buf.chunk_size:
-                to_flush = list(buf.records)
-                buf.records.clear()
+            if buf.closed:
+                closed = True
+            else:
+                buf.records.extend(records)
+                if len(buf.records) >= buf.chunk_size:
+                    to_flush = list(buf.records)
+                    buf.records.clear()
+        if closed:
+            return _flush_records_chunked(records, chunk_size=buf.chunk_size, source=source)
         if to_flush:
-            return _flush_records_guarded(to_flush, source=buf.source)
+            return _flush_records_chunked(to_flush, chunk_size=buf.chunk_size, source=buf.source)
         return 0
     return _flush_records_guarded(records, source=source)
 
@@ -423,18 +482,30 @@ def dual_write_bar_epoch_bump(
     series: SeriesId,
     *,
     epoch: int,
-    detail: Mapping[str, object] | None = None,
+    detail: QuarantineDetailMap | None = None,
     source: str = "bar_resync.resync_on_adjustment_basis_change",
 ) -> int:
     """Guarded dual-write marking ``series`` at ``epoch`` as ``basis_resync_pending``."""
     if not data_coverage_pg_write_enabled():
         return 0
-    record = empty_bar_record(
-        series,
-        epoch=epoch,
-        quarantine_reason=BASIS_RESYNC_PENDING_REASON,
-        quarantine_detail=detail,
-    )
+    try:
+        record = empty_bar_record(
+            series,
+            epoch=epoch,
+            quarantine_reason=BASIS_RESYNC_PENDING_REASON,
+            quarantine_detail=detail,
+        )
+    except _dual_write_caught_errors() as exc:
+        logger.warning(
+            "data_coverage_dual_write_failed",
+            extra={
+                "source": source,
+                "count": 1,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        return 0
     if record is None:
         return 0
     return dual_write_coverage_records((record,), source=source)
@@ -444,6 +515,9 @@ def dual_write_bar_quarantines(updates: Sequence[DataCoverageQuarantine], *, sou
     """Guarded non-fatal quarantine dual-write when ``RIVUS_DATA_COVERAGE_PG_WRITE=1``."""
     if not updates or not data_coverage_pg_write_enabled():
         return 0
+    pending, chunk_size, batch_source = _drain_active_batch()
+    if pending:
+        _flush_records_chunked(pending, chunk_size=chunk_size, source=batch_source)
     try:
         store = optional_data_coverage_store()
         if store is None:
@@ -462,6 +536,92 @@ def dual_write_bar_quarantines(updates: Sequence[DataCoverageQuarantine], *, sou
         return 0
 
 
+def preserve_existing_quarantines(
+    records: Sequence[DataCoverageRecord],
+    existing: Mapping[DataCoverageKey, DataCoverageRecord],
+    *,
+    clear_basis_resync_on_data: bool = False,
+) -> tuple[DataCoverageRecord, ...]:
+    """Merge ``records`` against ``existing`` without clearing active quarantines or live flags.
+
+    - Stale lower-epoch records are dropped.
+    - Empty records (``first_date is None``) never overwrite a quarantined row at the same epoch.
+    - At the same epoch, active quarantines are preserved (except ``basis_resync_pending`` when
+      ``clear_basis_resync_on_data=True`` and real coverage bounds have landed), and a verified
+      ``live_capable=True`` flag on an unquarantined row is never downgraded to ``False``.
+    """
+    merged: list[DataCoverageRecord] = []
+    for rec in records:
+        prior = existing.get(rec.key)
+        if prior is None:
+            merged.append(rec)
+            continue
+        if rec.epoch < prior.epoch:
+            continue
+        if rec.epoch > prior.epoch:
+            merged.append(rec)
+            continue
+        if prior.is_quarantined:
+            if rec.first_date is None:
+                continue
+            can_clear_resync = (
+                clear_basis_resync_on_data
+                and prior.quarantine_reason == BASIS_RESYNC_PENDING_REASON
+            )
+            if can_clear_resync:
+                merged.append(rec)
+            else:
+                merged.append(
+                    replace(
+                        rec,
+                        quarantine_reason=prior.quarantine_reason,
+                        quarantine_detail=prior.quarantine_detail,
+                        live_capable=False,
+                    )
+                )
+            continue
+        if prior.live_capable and not rec.live_capable and not rec.is_quarantined:
+            merged.append(replace(rec, live_capable=True))
+        else:
+            merged.append(rec)
+    return tuple(merged)
+
+
+def dual_write_records_preserving_quarantine(
+    records: Sequence[DataCoverageRecord],
+    *,
+    source: str,
+    clear_basis_resync_on_data: bool = False,
+) -> int:
+    """Guarded dual-write that preserves same-epoch server quarantines and ``live_capable``."""
+    if not records or not data_coverage_pg_write_enabled():
+        return 0
+    try:
+        store = optional_data_coverage_store()
+        if store is None:
+            return 0
+        existing = store.get_many([rec.key for rec in records])
+    except _dual_write_caught_errors() as exc:
+        logger.warning(
+            "data_coverage_dual_write_failed",
+            extra={
+                "source": source,
+                "count": len(records),
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        return 0
+    safe_records = preserve_existing_quarantines(
+        records,
+        existing,
+        clear_basis_resync_on_data=clear_basis_resync_on_data,
+    )
+    if not safe_records:
+        return 0
+    return dual_write_coverage_records(safe_records, source=source)
+
+
 @dataclass(frozen=True)
 class FieldCoverageWrite:
     """Typed payload for dual-writing one field availability record."""
@@ -475,7 +635,7 @@ class FieldCoverageWrite:
     live_capable: bool
     pit_safe: bool
     quarantine_reason: str | None = None
-    quarantine_detail: Mapping[str, object] | None = None
+    quarantine_detail: QuarantineDetailMap | None = None
 
 
 def record_from_field_coverage_write(write: FieldCoverageWrite) -> DataCoverageRecord:
