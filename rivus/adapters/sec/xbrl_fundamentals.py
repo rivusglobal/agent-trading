@@ -396,14 +396,18 @@ _GOODS_ONLY_REVENUE_TAG = "SalesRevenueGoodsNet"
 _SERVICES_ONLY_REVENUE_TAG = "SalesRevenueServicesNet"
 _FUNDAMENTAL_REVENUE_TAGS: tuple[str, ...] = (*_REVENUE_TAGS, _GOODS_ONLY_REVENUE_TAG)
 _OPERATING_PROFIT_TAGS: tuple[str, ...] = ("OperatingIncomeLoss",)
+_BASIC_EPS_TAG = "EarningsPerShareBasic"
+_BASIC_AND_DILUTED_EPS_TAG = "EarningsPerShareBasicAndDiluted"
+_DILUTED_EPS_ONLY_TAG = "EarningsPerShareDiluted"
 _DILUTED_EPS_TAGS: tuple[str, ...] = (
-    "EarningsPerShareDiluted",
-    "EarningsPerShareBasicAndDiluted",
+    _DILUTED_EPS_ONLY_TAG,
+    _BASIC_AND_DILUTED_EPS_TAG,
 )
 _DILUTED_SHARES_TAGS: tuple[str, ...] = (
     "WeightedAverageNumberOfDilutedSharesOutstanding",
     "WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
 )
+_BASIC_SHARES_FALLBACK_TAGS: tuple[str, ...] = ("WeightedAverageNumberOfSharesOutstandingBasic",)
 _INTEREST_COST_TAGS: tuple[str, ...] = (
     "InterestExpense",
     "InterestExpenseNonoperating",
@@ -507,7 +511,7 @@ _FLOW_USD_TAGS: tuple[str, ...] = tuple(
 )
 
 _FLOW_PER_SHARE_TAGS: tuple[str, ...] = tuple(
-    dict.fromkeys((*_DILUTED_EPS_TAGS, *_DIVIDENDS_PS_TAGS))
+    dict.fromkeys((*_DILUTED_EPS_TAGS, _BASIC_EPS_TAG, *_DIVIDENDS_PS_TAGS))
 )
 
 _DURATION_SHARE_TAGS: tuple[str, ...] = tuple(dict.fromkeys((*_DILUTED_SHARES_TAGS, *_SHARES_TAGS)))
@@ -578,6 +582,11 @@ _DIVIDEND_MIN_QUARTERS_FOR_RATE_CHECK = 2
 _QUARTERS_IN_YEAR = 4
 # Short-term debt sum tolerance when deciding whether DebtCurrent covers the components.
 _DEBT_CURRENT_COVERAGE_TOLERANCE = 0.98
+# Prior short-term investments below 5% of current cash are immaterial when discontinued.
+_UNREADABLE_INVESTMENTS_MIN_CASH_RATIO = 0.05
+# Basic shares stand in for diluted shares only when basic/diluted EPS match (1c and 1%).
+_BASIC_DILUTED_EPS_ABS_TOL = 0.01 + 1e-9
+_BASIC_DILUTED_EPS_REL_TOL = 0.01
 
 
 @dataclass(frozen=True)
@@ -1207,13 +1216,13 @@ def _earliest_flow_for_span(
     return best
 
 
-def _earliest_plausible_shares(
+def _ranked_share_entries(
     ctx: _ExtractionContext,
     tags: tuple[str, ...],
     period_end: str,
     span_filter: _SpanFilter = _DEFAULT_SPAN_FILTER,
-) -> _StampedValue | None:
-    ranked = sorted(
+) -> list[tuple[datetime, int, int, SecFactEntry]]:
+    return sorted(
         (
             (
                 _entry_accepted_at(entry, ctx.acceptance_by_accn),
@@ -1230,8 +1239,68 @@ def _earliest_plausible_shares(
         ),
         key=lambda row: row[:3],
     )
-    for acc, _, _, entry in ranked:
+
+
+def _earliest_plausible_shares(
+    ctx: _ExtractionContext,
+    tags: tuple[str, ...],
+    period_end: str,
+    span_filter: _SpanFilter = _DEFAULT_SPAN_FILTER,
+) -> _StampedValue | None:
+    for acc, _, _, entry in _ranked_share_entries(ctx, tags, period_end, span_filter):
         if _plausible_share_count(ctx.facts, entry, ctx.acceptance_by_accn):
+            return _StampedValue(float(entry["val"]), entry["filed"], acc)
+    return None
+
+
+def _basic_equals_diluted_eps_for_entry(
+    facts: dict[str, list[SecFactEntry]],
+    entry: SecFactEntry,
+) -> bool:
+    """True when the same filing and span report basic EPS equal to diluted EPS."""
+    if "start" not in entry:
+        return False
+    target = (_filing_key(entry), entry["start"], entry["end"])
+    for combined in facts.get(_BASIC_AND_DILUTED_EPS_TAG, []):
+        if (
+            "start" in combined
+            and (_filing_key(combined), combined["start"], combined["end"]) == target
+        ):
+            return True
+    basic_vals = [
+        float(e["val"])
+        for e in facts.get(_BASIC_EPS_TAG, [])
+        if "start" in e and (_filing_key(e), e["start"], e["end"]) == target
+    ]
+    diluted_vals = [
+        float(e["val"])
+        for e in facts.get(_DILUTED_EPS_ONLY_TAG, [])
+        if "start" in e and (_filing_key(e), e["start"], e["end"]) == target
+    ]
+    if not basic_vals or not diluted_vals:
+        return False
+    basic_eps = max(basic_vals, key=abs)
+    diluted_eps = max(diluted_vals, key=abs)
+    return abs(basic_eps - diluted_eps) <= _BASIC_DILUTED_EPS_ABS_TOL and math.isclose(
+        basic_eps, diluted_eps, rel_tol=_BASIC_DILUTED_EPS_REL_TOL, abs_tol=1e-9
+    )
+
+
+def _diluted_shares_for_period(
+    ctx: _ExtractionContext,
+    period_end: str,
+    span_filter: _SpanFilter = _DEFAULT_SPAN_FILTER,
+) -> _StampedValue | None:
+    """Diluted shares for ``period_end``, falling back to Basic shares when basic == diluted EPS."""
+    direct = _earliest_plausible_shares(ctx, _DILUTED_SHARES_TAGS, period_end, span_filter)
+    if direct is not None:
+        return direct
+    for acc, _, _, entry in _ranked_share_entries(
+        ctx, _BASIC_SHARES_FALLBACK_TAGS, period_end, span_filter
+    ):
+        if _plausible_share_count(
+            ctx.facts, entry, ctx.acceptance_by_accn
+        ) and _basic_equals_diluted_eps_for_entry(ctx.facts, entry):
             return _StampedValue(float(entry["val"]), entry["filed"], acc)
     return None
 
@@ -1415,16 +1484,15 @@ def _derive_long_term_debt(tag_map: Mapping[str, float]) -> float | None:
     return total_lt
 
 
-def _investments_unreadable(
+def _recent_prior_st_investments(
     facts: dict[str, list[SecFactEntry]],
     filing_key: str,
     period_end: str,
     as_of: datetime,
     acceptance_by_accn: Mapping[str, datetime],
-) -> bool:
-    """The filer held short-term investments at its most recent prior standard-tag balance
-    sheet within a year, but this filing uses no standard tag for them at any date, so it may
-    carry them under one of its own."""
+) -> float | None:
+    """Most recent prior standard-tag short-term investments within a year when this filing
+    uses no standard tag for them at any date; ``None`` otherwise."""
     stated = [
         entry
         for tag in _ST_INVESTMENTS_TAGS
@@ -1432,25 +1500,27 @@ def _investments_unreadable(
         if _entry_accepted_at(entry, acceptance_by_accn) <= as_of
     ]
     if any(_filing_key(e) == filing_key for e in stated):
-        return False
+        return None
     recent = [
         e
         for e in stated
         if 0 <= _days_between(e["end"], period_end) <= FUNDAMENTAL_FIELD_MAX_AGE_DAYS
     ]
     if not recent:
-        return False
+        return None
     latest_end = max(e["end"] for e in recent)
-    return any(e["val"] > 0 for e in recent if e["end"] == latest_end)
+    latest_max = max((float(e["val"]) for e in recent if e["end"] == latest_end), default=0.0)
+    return latest_max if latest_max > 0.0 else None
 
 
 def _derive_cash_and_st_investments(
-    tag_map: Mapping[str, float], *, investments_unreadable: bool
+    tag_map: Mapping[str, float], *, prior_st_investments: float | None
 ) -> float | None:
     """Resolve cash, cash equivalents, and short-term investments from one filing.
 
-    A holder whose filing puts the investments line under a tag of its own (NVIDIA FY26)
-    gets ``None``, not cash alone; a later filing's standard tag backfills it.
+    A holder whose filing puts material investments under a tag of its own (NVIDIA FY26)
+    gets ``None``, not cash alone; a later filing's standard tag backfills it. When prior
+    investments were immaterial (<5% of current cash) and discontinued (LLY), keep cash.
     """
     combined = _first_in_map(tag_map, _CASH_AND_ST_COMBINED_TAGS)
     if combined is not None:
@@ -1460,7 +1530,11 @@ def _derive_cash_and_st_investments(
         return None
     st_inv = _first_in_map(tag_map, _ST_INVESTMENTS_TAGS)
     if st_inv is None:
-        return None if investments_unreadable else cash
+        if prior_st_investments is not None and (
+            cash <= 0.0 or prior_st_investments >= cash * _UNREADABLE_INVESTMENTS_MIN_CASH_RATIO
+        ):
+            return None
+        return cash
     return cash + st_inv
 
 
@@ -1486,7 +1560,7 @@ def _balance_sheet_for_period(
             "long_term_debt": _derive_long_term_debt(tag_map),
             "cash_and_short_term_investments": _derive_cash_and_st_investments(
                 tag_map,
-                investments_unreadable=_investments_unreadable(
+                prior_st_investments=_recent_prior_st_investments(
                     facts, fkey, period_end, acc, acceptance_by_accn
                 ),
             ),
@@ -1648,7 +1722,7 @@ def _build_annual_periods(
         "operating_profit": _earliest_flow_for_span(ctx, _OPERATING_PROFIT_TAGS, period_end, yr),
         "net_profit": _earliest_flow_for_span(ctx, _NET_INCOME_TAGS, period_end, yr),
         "diluted_eps": _earliest_flow_for_span(ctx, _DILUTED_EPS_TAGS, period_end, yr),
-        "diluted_shares": _earliest_plausible_shares(ctx, _DILUTED_SHARES_TAGS, period_end, yr),
+        "diluted_shares": _diluted_shares_for_period(ctx, period_end, yr),
         "interest_cost": _earliest_flow_for_span(ctx, _INTEREST_COST_TAGS, period_end, yr),
         "operating_cash_flow": _earliest_flow_for_span(ctx, _CFO_TAGS, period_end, yr),
         "capital_spending": _earliest_flow_for_span(ctx, _CAPEX_TAGS, period_end, yr),
@@ -1687,8 +1761,8 @@ def _build_quarterly_periods(
         "diluted_eps": _quarterly_flow_for_period(
             ctx, _DILUTED_EPS_TAGS, period_end, form, per_share=True
         ),
-        "diluted_shares": _earliest_plausible_shares(
-            ctx, _DILUTED_SHARES_TAGS, period_end, _SpanFilter(_QUARTER_SPAN_DAYS, form)
+        "diluted_shares": _diluted_shares_for_period(
+            ctx, period_end, _SpanFilter(_QUARTER_SPAN_DAYS, form)
         ),
         "interest_cost": _quarterly_flow_for_period(ctx, _INTEREST_COST_TAGS, period_end, form),
         "operating_cash_flow": _quarterly_flow_for_period(ctx, _CFO_TAGS, period_end, form),
@@ -1727,7 +1801,7 @@ def _build_ttm_periods(
         div_total = _four_quarter_per_share_ttm(
             facts, _DIVIDENDS_PS_TAGS, period_end, acc, ctx.splits
         )
-    shares_val = _earliest_plausible_shares(ctx, _DILUTED_SHARES_TAGS, period_end)
+    shares_val = _diluted_shares_for_period(ctx, period_end)
     fields_map: dict[str, _StampedValue | None] = {
         **balance,
         "revenue": _to_stamped(rev_total),

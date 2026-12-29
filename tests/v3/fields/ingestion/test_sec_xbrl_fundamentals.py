@@ -1670,3 +1670,232 @@ def test_standard_capex_tag_takes_priority_over_other_ppe_when_both_exist() -> N
     assert by_key[(FundamentalPeriodType.TTM, date(2026, 3, 31))].capital_spending == (
         pytest.approx(4_200e6)
     )
+
+
+def test_discontinued_immaterial_short_term_investments_keeps_cash() -> None:
+    """Discontinuing an immaterial (<5% of cash) short-term investments line preserves cash,
+    while material (>=5% or zero-cash) prior holdings still blank cash until tagged."""
+    accn_q3_25 = "0000059478-25-000100"
+    accn_fy_25 = "0000059478-26-000020"
+    accn_q3_26 = "0000059478-26-000108"
+    accepted = {
+        accn_q3_25: _utc("2025-10-30T13:00:00"),
+        accn_fy_25: _utc("2026-02-18T13:00:00"),
+        accn_q3_26: _utc("2026-10-29T13:00:00"),
+    }
+    lly_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _qflow("2025-07-01", "2025-09-30", 14_000e6, "2025-10-30", accn=accn_q3_25),
+                    _flow("2025-01-01", "2025-12-31", 65_000e6, "2026-02-18", accn=accn_fy_25),
+                    _qflow("2026-07-01", "2026-09-30", 18_000e6, "2026-10-29", accn=accn_q3_26),
+                ],
+            ),
+            "CashAndCashEquivalentsAtCarryingValue": (
+                "USD",
+                [
+                    _inst("2025-09-30", 3_500e6, "2025-10-30", form="10-Q", accn=accn_q3_25),
+                    _inst("2025-12-31", 7_268e6, "2026-02-18", accn=accn_fy_25),
+                    _inst("2026-09-30", 4_885e6, "2026-10-29", form="10-Q", accn=accn_q3_26),
+                ],
+            ),
+            "ShortTermInvestments": (
+                "USD",
+                [_inst("2025-09-30", 121.6e6, "2025-10-30", form="10-Q", accn=accn_q3_25)],
+            ),
+        }
+    )
+    periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(lly_cf), "LLY", date(2025, 1, 1), date(2026, 12, 31), accepted
+    )
+    by_key = {(p.period_type, p.fiscal_period_end): p for p in periods}
+    assert by_key[
+        (FundamentalPeriodType.ANNUAL, date(2025, 12, 31))
+    ].cash_and_short_term_investments == pytest.approx(7_268e6)
+    assert by_key[
+        (FundamentalPeriodType.TTM, date(2025, 12, 31))
+    ].cash_and_short_term_investments == pytest.approx(7_268e6)
+    assert by_key[
+        (FundamentalPeriodType.QUARTERLY, date(2026, 9, 30))
+    ].cash_and_short_term_investments == pytest.approx(4_885e6)
+    assert by_key[
+        (FundamentalPeriodType.TTM, date(2026, 9, 30))
+    ].cash_and_short_term_investments == pytest.approx(4_885e6)
+
+    # Materiality boundary: 4.9% keeps cash; 5.1% and zero-cash with positive prior blank cash.
+    for prior_st, curr_cash, expected in (
+        (49e6, 1_000e6, 1_000e6),
+        (51e6, 1_000e6, None),
+        (10e6, 0.0, None),
+    ):
+        boundary_cf = _cf(
+            {
+                "Revenues": (
+                    "USD",
+                    [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-20", accn="k25")],
+                ),
+                "CashAndCashEquivalentsAtCarryingValue": (
+                    "USD",
+                    [_inst("2025-12-31", curr_cash, "2026-02-20", accn="k25")],
+                ),
+                "ShortTermInvestments": (
+                    "USD",
+                    [_inst("2025-09-30", prior_st, "2025-10-30", form="10-Q", accn="q3")],
+                ),
+            }
+        )
+        (ttm_row,) = _ttm_at(boundary_cf, date(2025, 12, 31))
+        assert ttm_row.cash_and_short_term_investments == expected
+
+
+def test_basic_shares_fallback_when_basic_equals_diluted_eps() -> None:
+    """When a filer omits diluted share counts because basic == diluted EPS (e.g. XOM),
+    Basic shares populate diluted_shares; real dilution and implausible counts stay None."""
+    accn_fy_25 = "0000034088-26-000010"
+    accn_q3_26 = "0002115436-26-000020"
+    accepted = {
+        accn_fy_25: _utc("2026-02-20T13:00:00"),
+        accn_q3_26: _utc("2026-11-02T13:00:00"),
+    }
+    xom_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _flow("2025-01-01", "2025-12-31", 349_585e6, "2026-02-20", accn=accn_fy_25),
+                    _qflow("2026-07-01", "2026-09-30", 105_000e6, "2026-11-02", accn=accn_q3_26),
+                    _qflow("2026-01-01", "2026-09-30", 314_319e6, "2026-11-02", accn=accn_q3_26),
+                    _qflow("2025-01-01", "2025-09-30", 267_274e6, "2026-11-02", accn=accn_q3_26),
+                ],
+            ),
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [
+                    _flow("2025-01-01", "2025-12-31", 7.84, "2026-02-20", accn=accn_fy_25),
+                    _qflow("2026-07-01", "2026-09-30", 3.72, "2026-11-02", accn=accn_q3_26),
+                    _qflow("2026-01-01", "2026-09-30", 8.18, "2026-11-02", accn=accn_q3_26),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [
+                    _flow("2025-01-01", "2025-12-31", 7.84, "2026-02-20", accn=accn_fy_25),
+                    _qflow("2026-07-01", "2026-09-30", 3.72, "2026-11-02", accn=accn_q3_26),
+                    _qflow("2026-01-01", "2026-09-30", 8.18, "2026-11-02", accn=accn_q3_26),
+                ],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [
+                    _flow("2025-01-01", "2025-12-31", 4_305e6, "2026-02-20", accn=accn_fy_25),
+                    _qflow("2026-07-01", "2026-09-30", 4_140e6, "2026-11-02", accn=accn_q3_26),
+                    _qflow("2026-01-01", "2026-09-30", 4_172e6, "2026-11-02", accn=accn_q3_26),
+                ],
+            ),
+        },
+        cover_shares=[
+            _inst("2026-01-31", 4_250e6, "2026-02-20", accn=accn_fy_25),
+            _inst("2026-09-30", 4_079_222_444.0, "2026-11-02", form="10-Q", accn=accn_q3_26),
+        ],
+    )
+    periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(xom_cf), "XOM", date(2025, 1, 1), date(2026, 12, 31), accepted
+    )
+    by_key = {(p.period_type, p.fiscal_period_end): p for p in periods}
+    assert by_key[(FundamentalPeriodType.ANNUAL, date(2025, 12, 31))].diluted_shares == (
+        pytest.approx(4_305e6)
+    )
+    assert by_key[(FundamentalPeriodType.QUARTERLY, date(2026, 9, 30))].diluted_shares == (
+        pytest.approx(4_140e6)
+    )
+    assert by_key[(FundamentalPeriodType.TTM, date(2026, 9, 30))].diluted_shares == (
+        pytest.approx(4_140e6)
+    )
+
+    # Combined EarningsPerShareBasicAndDiluted tag also authorizes Basic share fallback.
+    combined_cf = _cf(
+        {
+            "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
+            "EarningsPerShareBasicAndDiluted": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 4.50, "2026-02-20")],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 900e6, "2026-02-20")],
+            ),
+        }
+    )
+    (combined_ttm,) = _ttm_at(combined_cf, date(2025, 12, 31))
+    assert combined_ttm.diluted_shares == pytest.approx(900e6)
+
+    # Real dilution (including low-EPS 2x dilution within 1 cent) must keep diluted_shares None.
+    for basic_eps, diluted_eps in ((5.00, 4.85), (0.02, 0.01)):
+        diluted_cf = _cf(
+            {
+                "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
+                "EarningsPerShareBasic": (
+                    "USD/shares",
+                    [_flow("2025-01-01", "2025-12-31", basic_eps, "2026-02-20")],
+                ),
+                "EarningsPerShareDiluted": (
+                    "USD/shares",
+                    [_flow("2025-01-01", "2025-12-31", diluted_eps, "2026-02-20")],
+                ),
+                "WeightedAverageNumberOfSharesOutstandingBasic": (
+                    "shares",
+                    [_flow("2025-01-01", "2025-12-31", 900e6, "2026-02-20")],
+                ),
+            }
+        )
+        (diluted_ttm,) = _ttm_at(diluted_cf, date(2025, 12, 31))
+        assert diluted_ttm.diluted_shares is None
+
+    # Direct diluted shares tag wins over Basic shares when both are present.
+    both_cf = _cf(
+        {
+            "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20")],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 900e6, "2026-02-20")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 920e6, "2026-02-20")],
+            ),
+        }
+    )
+    (both_ttm,) = _ttm_at(both_cf, date(2025, 12, 31))
+    assert both_ttm.diluted_shares == pytest.approx(920e6)
+
+    # Implausible 1,000x unit-scale Basic share count is still rejected against cover shares.
+    bad_scale_cf = _cf(
+        {
+            "Revenues": ("USD", [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-20")]),
+            "EarningsPerShareBasic": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2025-01-01", "2025-12-31", 5.00, "2026-02-20")],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 900e3, "2026-02-20")],
+            ),
+        },
+        cover_shares=[_inst("2026-01-31", 900e6, "2026-02-20")],
+    )
+    (bad_scale_ttm,) = _ttm_at(bad_scale_cf, date(2025, 12, 31))
+    assert bad_scale_ttm.diluted_shares is None
