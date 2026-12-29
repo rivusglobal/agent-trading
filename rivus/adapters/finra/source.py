@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from rivus.adapters.finra.constant import REFRESH_SWEEP_FINRA_DAYS, SHORT_INTEREST_SHARES
+from rivus.adapters.finra.constant import (
+    FINRA_SHORT_INTEREST_HISTORY_FLOOR,
+    REFRESH_SWEEP_FINRA_DAYS,
+    SHORT_INTEREST_SHARES,
+)
 from rivus.core.market_data.catalog.field_definition import FieldDefinition
 from rivus.core.market_data.catalog.schema import AssetClass
 from rivus.core.market_data.fields.constant import UNBOUNDED_CARRY
@@ -62,6 +66,7 @@ SOURCE = IngestionSource(
     seed_lookback_days=_FINRA_SEED_LOOKBACK_DAYS,
     daily_max_window_days=_FINRA_DAILY_MAX_WINDOW_DAYS,
     cli_name="finra-short-interest",
+    history_floor=FINRA_SHORT_INTEREST_HISTORY_FLOOR,
     description=(
         "FINRA bi-monthly settlement short interest (short_interest_shares), from the "
         "free, no-auth FINRA consolidatedShortInterest Query API. NOT the daily Reg SHO "

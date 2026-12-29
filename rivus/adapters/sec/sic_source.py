@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from rivus.adapters.sec.constant import (
     SEC_REPAIR_MAX_WINDOW_DAYS,
-    SEC_SIC_FETCH_FIELD_ID,
     SEC_SIC_FIELD_NAMES,
     SIC_INDUSTRY,
     SIC_SECTOR,
@@ -101,5 +100,4 @@ SOURCE = IngestionSource(
         publication_dates=(),
         filing_forms=frozenset({SecFormType.QUARTERLY_REPORT, SecFormType.ANNUAL_REPORT}),
     ),
-    current_fetch_field_ids=tuple(SEC_SIC_FETCH_FIELD_ID.items()),
 )

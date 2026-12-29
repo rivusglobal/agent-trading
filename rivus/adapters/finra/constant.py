@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 SHORT_INTEREST_SHARES = "short_interest_shares"
+
+# FINRA's consolidatedShortInterest Query API serves listed US equities from the
+# 2017-12-29 settlement date; earlier settlement probes return HTTP 204.
+FINRA_SHORT_INTEREST_HISTORY_FLOOR = date(2017, 12, 29)
 
 # Documentation string (not a programmatic lookup key -- same convention as
 # TIINGO_FETCH_FIELD_ID / SEC_FILINGS_FETCH_FIELD_ID) naming the raw FINRA

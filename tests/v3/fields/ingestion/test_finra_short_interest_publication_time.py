@@ -12,7 +12,10 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from rivus.adapters.finra import short_interest_job, symbol_history
-from rivus.adapters.finra.constant import SHORT_INTEREST_SHARES
+from rivus.adapters.finra.constant import (
+    FINRA_SHORT_INTEREST_HISTORY_FLOOR,
+    SHORT_INTEREST_SHARES,
+)
 from rivus.adapters.finra.short_interest_client import (
     FinraShortInterestClient,
     FinraShortInterestRecord,
@@ -23,6 +26,7 @@ from rivus.adapters.finra.short_interest_job import (
     settlement_dates_in_window,
     settlement_timestamp,
 )
+from rivus.adapters.finra.source import SOURCE as FINRA_SOURCE
 from rivus.adapters.finra.source import finra_short_interest_field_definition
 from rivus.core.market_data.catalog.field_store import FieldCatalogStore
 from rivus.core.market_data.fields.field.store import (
@@ -229,3 +233,7 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
         ) == [1_500_000.0]
     finally:
         symbol_history._holds.cache_clear()
+
+
+def test_finra_source_declares_history_floor() -> None:
+    assert FINRA_SOURCE.history_floor == FINRA_SHORT_INTEREST_HISTORY_FLOOR == date(2017, 12, 29)

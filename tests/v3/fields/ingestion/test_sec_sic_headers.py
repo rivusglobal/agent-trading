@@ -11,6 +11,7 @@ import requests
 
 from rivus.adapters.sec.constant import (
     SEC_SIC_FETCH_FIELD_ID,
+    SEC_SIC_FIELD_NAMES,
     SIC_INDUSTRY,
     SIC_SECTOR,
     SIC_SUBINDUSTRY,
@@ -20,6 +21,7 @@ from rivus.adapters.sec.sic_job import (
     parse_filer_sic_from_header,
     run_sec_sic_job,
 )
+from rivus.adapters.sec.sic_source import SOURCE as SEC_SIC_SOURCE
 from rivus.adapters.sec.sic_source import sec_sic_field_definitions
 from rivus.adapters.sec.symbol_ledger import FilerWindow
 from rivus.adapters.sec.types import SecFilingArrays, SecSubmissions
@@ -563,3 +565,12 @@ def test_http_client_fetch_filing_header_url_latin1_missing_and_errors() -> None
         client.fetch_filing_header(0, "0000320193-26-000026")
     with pytest.raises(ValueError):
         client.fetch_filing_header(True, "0000320193-26-000026")
+
+
+def test_sec_sic_source_provenance_ids_and_non_blocking_cutover() -> None:
+    assert SEC_SIC_SOURCE.current_fetch_field_ids == ()
+    assert set(SEC_SIC_FETCH_FIELD_ID) == set(SEC_SIC_FIELD_NAMES)
+    for field_name in SEC_SIC_FIELD_NAMES:
+        fetch_id = SEC_SIC_FETCH_FIELD_ID[field_name]
+        assert fetch_id.startswith("hdr.sgml:ASSIGNED-SIC")
+        assert "submissions.sic" not in fetch_id
