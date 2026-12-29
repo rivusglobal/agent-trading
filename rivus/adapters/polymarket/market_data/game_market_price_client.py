@@ -25,37 +25,50 @@ Design invariants
 
 from __future__ import annotations
 
+import asyncio
 import collections.abc
 import itertools
 import logging
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
 from typing import Any, Sequence
 
+from rivus.adapters.polymarket.game_markets.bounded_json_get import (
+    bounded_json_get,
+    bounded_json_get_pairs,
+)
 from rivus.adapters.polymarket.game_markets.constant import (
     VENUE_ONLY_MAX_TRACKED_DAYS,
     VENUE_ONLY_STALE_AFTER_KICKOFF,
 )
 from rivus.adapters.polymarket.game_markets.errors import TrackedGameCapExceededError
+from rivus.adapters.polymarket.game_markets.fetch_gamma_event import fetch_gamma_events_batch
 from rivus.adapters.polymarket.game_markets.game_join_types import MatchedGame
 from rivus.adapters.polymarket.game_markets.game_market_feed_seams import (
     DEFAULT_GAME_MARKET_FEED_SEAMS,
     GameMarketFeedSeams,
 )
-from rivus.adapters.polymarket.game_markets.game_market_trade_tape import game_trade_event
+from rivus.adapters.polymarket.game_markets.game_market_trade_tape import (
+    fetch_game_trades,
+    game_trade_event,
+)
 from rivus.adapters.polymarket.game_markets.join_game_window import join_game_window
-from rivus.adapters.polymarket.game_markets.read_live_game import read_live_game
+from rivus.adapters.polymarket.game_markets.read_live_game import parse_live_game, read_live_game
 from rivus.adapters.polymarket.game_markets.read_polymarket_only_game import (
     fetch_polymarket_only_game,
     open_polymarket_only_events,
     read_polymarket_only_game,
 )
+from rivus.adapters.polymarket.market_data.client import PolymarketDataClient
+from rivus.adapters.polymarket.market_data.trade_types import PolymarketTrade
 from rivus.core.contracts.market_event import MarketEvent
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.bar_stream.shared.bar_producer_constant import MAX_TRADE_SIZE
@@ -65,16 +78,20 @@ from rivus.core.prediction_markets.contracts.types import DiscoveredMarket
 from rivus.core.prediction_markets.data.errors import DataApiRetriesExhaustedError
 from rivus.core.prediction_markets.game_market.constant import (
     GAME_MARKET_INSTRUMENT_PREFIX,
+    GAMMA_EVENTS_SLUG_BATCH_SIZE,
     LIVE_FEED_POLL_SECONDS,
+    LIVE_SLATE_FUTURE_RECHECK_SECONDS,
     LIVE_SLATE_LOOKAHEAD_DAYS,
     LIVE_SLATE_LOOKBACK_DAYS,
     LIVE_SLATE_REFRESH_SECONDS,
+    LIVE_TRADE_FETCH_MAX_WORKERS,
 )
 from rivus.core.prediction_markets.game_market.errors import GameMarketFetchError
 from rivus.core.prediction_markets.game_market.feed_types import GameMarketFeedState
-from rivus.core.prediction_markets.game_market.json_get import JsonGet
+from rivus.core.prediction_markets.game_market.json_get import JsonGet, JsonGetPairs
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 from rivus.core.prediction_markets.game_market.live_aux_fields import TrackedLiveGame
+from rivus.core.prediction_markets.game_market.types import LiveGame
 from rivus.core.prediction_markets.game_market.venue_only_league_spec import VenueOnlyLeagueSpec
 
 logger = logging.getLogger(__name__)
@@ -86,11 +103,70 @@ _MAX_CONSECUTIVE_FAILURES = 5
 _MAX_LIVE_TRADE_SIZE = Decimal(str(MAX_TRADE_SIZE))
 
 
+class _ClientDisconnectedError(RuntimeError):
+    """Raised when a live tape fetch attempts to lease a data client after ``disconnect()``."""
+
+
+@dataclass(frozen=True)
+class _PendingFutureGame:
+    """Cached kickoff of a matched future game outside its pre-game window."""
+
+    kickoff: datetime
+    recheck_at: datetime
+
+
 @dataclass(frozen=True)
 class _ScoreboardLiveMeta:
     state: str | None
     home_school: str
     away_school: str
+
+
+def _parse_venue_only_event(
+    league: VenueOnlyLeagueSpec, event: Mapping[str, JsonValue]
+) -> LiveGame:
+    return read_polymarket_only_game(event, league)
+
+
+def _fetch_gamma_events_chunked(
+    slugs: Sequence[str],
+    get_pairs: JsonGetPairs,
+) -> tuple[dict[str, dict[str, JsonValue]], dict[str, GameMarketFetchError]]:
+    """Fetch Gamma events for ``slugs`` in bounded batches, bisecting on ``body_size``.
+
+    Returns ``(events_by_slug, errors_by_slug)`` so callers handle per-slug skips and unreadable
+    statuses identically to single-slug fetches without aborting the whole slate refresh.
+    """
+    unique = list(dict.fromkeys(slugs))
+    pending: deque[list[str]] = deque(
+        unique[start : start + GAMMA_EVENTS_SLUG_BATCH_SIZE]
+        for start in range(0, len(unique), GAMMA_EVENTS_SLUG_BATCH_SIZE)
+    )
+    events_by_slug: dict[str, dict[str, JsonValue]] = {}
+    errors_by_slug: dict[str, GameMarketFetchError] = {}
+    while pending:
+        batch = pending.popleft()
+        try:
+            found = fetch_gamma_events_batch(batch, get_pairs)
+        except GameMarketFetchError as exc:
+            if exc.check == "body_size" and len(batch) > 1:
+                mid = len(batch) // 2
+                pending.appendleft(batch[mid:])
+                pending.appendleft(batch[:mid])
+                continue
+            for slug in batch:
+                errors_by_slug[slug] = exc
+            continue
+        for slug in batch:
+            event = found.get(slug)
+            if event is None:
+                errors_by_slug[slug] = GameMarketFetchError(
+                    f"gamma /events?slug={slug!r} is not exactly that one event",
+                    check="event_not_one",
+                )
+            else:
+                events_by_slug[slug] = event
+    return events_by_slug, errors_by_slug
 
 
 def _competitor_school(team: Mapping[str, JsonValue]) -> str:
@@ -188,6 +264,13 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         self._polymarket_only_leagues = tuple(polymarket_only_leagues)
         self._poll_interval_s = poll_interval_s
         self._get_json = seams.get_json
+        self._get_json_pairs: JsonGetPairs | None = (
+            seams.get_json_pairs
+            if seams.get_json_pairs is not None
+            else bounded_json_get_pairs
+            if seams.get_json is bounded_json_get
+            else None
+        )
         self._fetch_tape = seams.fetch_tape
         self._now = seams.now
         self._sleep = seams.sleep
@@ -195,10 +278,44 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         self._tracked_meta: dict[str, TrackedLiveGame] = {}
         self._games_lock = threading.Lock()
         self._retired: set[str] = set()
+        self._pending_kickoffs: dict[str, _PendingFutureGame] = {}
         self._sequence = itertools.count(1)
         self._connected = False
+        self._data_clients_lock = threading.Lock()
+        self._idle_data_clients: list[PolymarketDataClient] = []
+        self._connection_generation = 0
         self._last_refresh: float | None = None
         self._refresh_failures = 0
+
+    @contextmanager
+    def _borrow_data_client(self) -> collections.abc.Iterator[PolymarketDataClient]:
+        """Lease one connected ``PolymarketDataClient`` exclusively for one poll call.
+
+        ``PolymarketDataClient`` owns a ``requests.Session``, which is not safe to share
+        concurrently across worker threads. Pooling up to ``LIVE_TRADE_FETCH_MAX_WORKERS``
+        connected clients bounds session creation while keeping each in-flight fetch isolated;
+        ``disconnect()`` closes idle clients and any in-flight client closes on return.
+        """
+        with self._data_clients_lock:
+            if not self._connected:
+                raise _ClientDisconnectedError("PolymarketGameMarketPriceClient is not connected")
+            generation = self._connection_generation
+            if self._idle_data_clients:
+                client = self._idle_data_clients.pop()
+            else:
+                client = PolymarketDataClient()
+                asyncio.run(client.connect())
+        try:
+            yield client
+        finally:
+            should_close = False
+            with self._data_clients_lock:
+                if self._connected and self._connection_generation == generation:
+                    self._idle_data_clients.append(client)
+                else:
+                    should_close = True
+            if should_close:
+                asyncio.run(client.disconnect())
 
     # ------------------------------------------------------------------
     # MarketDataClient interface
@@ -206,7 +323,8 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
 
     def connect(self, instruments: list[str], **kwargs: object) -> None:
         """Mark connected; the instruments list is ignored (games are discovered each refresh)."""
-        self._connected = True
+        with self._data_clients_lock:
+            self._connected = True
         logger.info(
             "polymarket_game_market_price_client_connected",
             extra={
@@ -226,9 +344,11 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 self._last_refresh = time.monotonic()
             with self._games_lock:
                 tracked = list(self._games.values())
-            for state in tracked:
-                yield from self._emit_new_trades(state)
-            if self._poll_interval_s > 0:
+            if tracked:
+                now = self._now()
+                for state, tape, exc in self._fetch_tapes(tracked, now):
+                    yield from self._handle_fetched_tape(state, tape, exc, now)
+            if self._connected and self._poll_interval_s > 0:
                 self._sleep(self._poll_interval_s)
 
     def get_historical_bars(
@@ -244,10 +364,17 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         )
 
     def disconnect(self) -> None:
-        self._connected = False
+        with self._data_clients_lock:
+            self._connected = False
+            self._connection_generation += 1
+            idle = list(self._idle_data_clients)
+            self._idle_data_clients.clear()
+        for client in idle:
+            asyncio.run(client.disconnect())
         with self._games_lock:
             self._games.clear()
             self._tracked_meta.clear()
+        self._pending_kickoffs.clear()
 
     @property
     def is_connected(self) -> bool:
@@ -285,6 +412,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         today = now.astimezone(timezone.utc).date()
         meta_by_event: dict[str, _ScoreboardLiveMeta] = {}
         recording_get = _recording_scoreboard_get(self._get_json, meta_by_event)
+        just_admitted: set[str] = set()
         for league in self._leagues:
             try:
                 matches, excluded = join_game_window(
@@ -308,8 +436,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                         "reasons": dict(reasons),
                     },
                 )
-            for match in matches:
-                self._consider(league, match, now, meta_by_event)
+            self._consider_league_matches(league, matches, now, meta_by_event, just_admitted)
         if meta_by_event:
             self._update_tracked_scoreboard_meta(meta_by_event)
         for tennis in self._polymarket_only_leagues:
@@ -320,8 +447,9 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 continue
             self._refresh_failures = 0
             for event in events:
-                self._consider_polymarket_only(tennis, event, now)
-        self._retire_closed(now)
+                self._consider_polymarket_only(tennis, event, now, just_admitted)
+        self._retire_closed(now, skip_reread=frozenset(just_admitted))
+        self._prune_pending_kickoffs(now)
         self._check_tracked_cap()
 
     def _update_tracked_scoreboard_meta(
@@ -367,21 +495,64 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             tracked = instrument_id in self._games
         return tracked or instrument_id in self._retired
 
-    def _consider(
+    def _needs_consider_fetch(
         self,
-        league: LeagueSpec,
         match: MatchedGame,
         now: datetime,
         meta_by_event: Mapping[str, _ScoreboardLiveMeta],
+    ) -> bool:
+        instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
+        if self._is_known(instrument_id):
+            return False
+        pending = self._pending_kickoffs.get(instrument_id)
+        if pending is None:
+            return True
+        meta = meta_by_event.get(match.espn_event_id)
+        if meta is not None and meta.state is not None and meta.state != "pre":
+            return True
+        return now >= pending.recheck_at
+
+    def _consider_league_matches(
+        self,
+        league: LeagueSpec,
+        matches: Sequence[MatchedGame],
+        now: datetime,
+        meta_by_event: Mapping[str, _ScoreboardLiveMeta],
+        just_admitted: set[str],
     ) -> None:
-        """Track ``match`` once it is open and inside its pre-game window; skip it otherwise."""
-        if self._is_known(f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"):
+        candidates = [m for m in matches if self._needs_consider_fetch(m, now, meta_by_event)]
+        if not candidates:
             return
-        try:
-            game = read_live_game(match, self._get_json)
-        except GameMarketFetchError as exc:
-            self._log_skipped(match.slug, exc)
+        if self._get_json_pairs is None:
+            for match in candidates:
+                self._consider(league, match, now, meta_by_event, just_admitted)
             return
+        events_by_slug, errors_by_slug = _fetch_gamma_events_chunked(
+            [m.slug for m in candidates], self._get_json_pairs
+        )
+        for match in candidates:
+            instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
+            err = errors_by_slug.get(match.slug)
+            if err is not None:
+                self._pending_kickoffs.pop(instrument_id, None)
+                self._log_skipped(match.slug, err)
+                continue
+            try:
+                game = parse_live_game(match, events_by_slug[match.slug])
+            except GameMarketFetchError as exc:
+                self._pending_kickoffs.pop(instrument_id, None)
+                self._log_skipped(match.slug, exc)
+                continue
+            state, tracked = self._build_joined_game(league, match, game, meta_by_event)
+            self._admit(state, tracked, now, just_admitted)
+
+    @staticmethod
+    def _build_joined_game(
+        league: LeagueSpec,
+        match: MatchedGame,
+        game: LiveGame,
+        meta_by_event: Mapping[str, _ScoreboardLiveMeta],
+    ) -> tuple[GameMarketFeedState, TrackedLiveGame]:
         meta = meta_by_event.get(match.espn_event_id)
         tracked = TrackedLiveGame(
             instrument_id=game.instrument_id,
@@ -395,11 +566,40 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             away_school=meta.away_school if meta is not None else "",
             provider_state=meta.state if meta is not None else None,
         )
-        state = GameMarketFeedState(reread=partial(read_live_game, match), game=game)
-        self._admit(league.code, league.pre_game_window, state, tracked, now)
+        state = GameMarketFeedState(
+            reread=partial(read_live_game, match),
+            game=game,
+            parse_event=partial(parse_live_game, match),
+        )
+        return state, tracked
+
+    def _consider(
+        self,
+        league: LeagueSpec,
+        match: MatchedGame,
+        now: datetime,
+        meta_by_event: Mapping[str, _ScoreboardLiveMeta],
+        just_admitted: set[str] | None = None,
+    ) -> None:
+        """Track ``match`` once it is open and inside its pre-game window; skip it otherwise."""
+        instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
+        if self._is_known(instrument_id):
+            return
+        try:
+            game = read_live_game(match, self._get_json)
+        except GameMarketFetchError as exc:
+            self._pending_kickoffs.pop(instrument_id, None)
+            self._log_skipped(match.slug, exc)
+            return
+        state, tracked = self._build_joined_game(league, match, game, meta_by_event)
+        self._admit(state, tracked, now, just_admitted)
 
     def _consider_polymarket_only(
-        self, league: VenueOnlyLeagueSpec, event: dict[str, Any], now: datetime
+        self,
+        league: VenueOnlyLeagueSpec,
+        event: dict[str, Any],
+        now: datetime,
+        just_admitted: set[str] | None = None,
     ) -> None:
         """The Gamma-only twin of :meth:`_consider`: the listed event is the game's whole read."""
         try:
@@ -422,8 +622,9 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             reread=partial(fetch_polymarket_only_game, game.slug, league),
             game=game,
             stale_after=VENUE_ONLY_STALE_AFTER_KICKOFF,
+            parse_event=partial(_parse_venue_only_event, league),
         )
-        self._admit(league.code, league.pre_game_window, state, tracked, now)
+        self._admit(state, tracked, now, just_admitted)
 
     @staticmethod
     def _log_skipped(slug: str, exc: GameMarketFetchError) -> None:
@@ -434,30 +635,53 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
 
     def _admit(
         self,
-        league_code: str,
-        pre_game_window: timedelta,
         state: GameMarketFeedState,
         tracked: TrackedLiveGame,
         now: datetime,
+        just_admitted: set[str] | None = None,
     ) -> None:
         """Retire a closed game; track an open one once ``now`` is inside its pre-game window."""
         game = state.game
         if game.closed:
+            self._pending_kickoffs.pop(game.instrument_id, None)
             self._retired.add(game.instrument_id)
             return
-        if now < game.kickoff - pre_game_window:
+        admit_at = game.kickoff - tracked.league.pre_game_window
+        if now < admit_at:
+            if tracked.provider_event_id is not None:
+                recheck_at = min(
+                    admit_at,
+                    now + timedelta(seconds=LIVE_SLATE_FUTURE_RECHECK_SECONDS),
+                )
+                self._pending_kickoffs[game.instrument_id] = _PendingFutureGame(
+                    kickoff=game.kickoff,
+                    recheck_at=recheck_at,
+                )
             return
+        self._pending_kickoffs.pop(game.instrument_id, None)
         with self._games_lock:
             self._games[game.instrument_id] = state
             self._tracked_meta[game.instrument_id] = tracked
+        if just_admitted is not None:
+            just_admitted.add(game.instrument_id)
         logger.info(
             "game_market_game_added",
             extra={
                 "instrument": game.instrument_id,
-                "league": league_code,
+                "league": tracked.league.code,
                 "kickoff": str(game.kickoff),
             },
         )
+
+    def _prune_pending_kickoffs(self, now: datetime) -> None:
+        cutoff = now - timedelta(days=LIVE_SLATE_LOOKBACK_DAYS)
+        stale = [
+            instrument_id
+            for instrument_id, pending in self._pending_kickoffs.items()
+            if pending.kickoff < cutoff or self._is_known(instrument_id)
+        ]
+        for instrument_id in stale:
+            del self._pending_kickoffs[instrument_id]
 
     def _check_tracked_cap(self) -> None:
         """Raise when a Polymarket-only league tracks more games than its slate can hold."""
@@ -471,19 +695,30 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                     f"{league.code!r} tracks {tracked} games, over its cap of {cap}"
                 )
 
-    def _retire_closed(self, now: datetime) -> None:
+    def _retire_closed(self, now: datetime, skip_reread: frozenset[str] = frozenset()) -> None:
         """Stop tracking a game whose moneyline market reports ``closed`` or whose kickoff is past
         its ``stale_after``."""
         with self._games_lock:
             tracked = list(self._games.items())
-        for instrument_id, state in tracked:
-            try:
-                current = state.reread(self._get_json)
-            except GameMarketFetchError as exc:
-                logger.warning(
-                    "game_market_game_status_unreadable",
-                    extra={"slug": state.game.slug, "check": exc.check},
+        if not tracked:
+            return
+        batched_events: dict[str, dict[str, JsonValue]] = {}
+        batched_errors: dict[str, GameMarketFetchError] = {}
+        if self._get_json_pairs is not None:
+            batch_slugs = [
+                state.game.slug
+                for instrument_id, state in tracked
+                if instrument_id not in skip_reread and state.parse_event is not None
+            ]
+            if batch_slugs:
+                batched_events, batched_errors = _fetch_gamma_events_chunked(
+                    batch_slugs, self._get_json_pairs
                 )
+        for instrument_id, state in tracked:
+            current = self._reread_tracked_game(
+                instrument_id, state, skip_reread, batched_events, batched_errors
+            )
+            if current is None:
                 continue
             if current.closed or (
                 state.stale_after is not None and now > current.kickoff + state.stale_after
@@ -494,18 +729,83 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 self._retired.add(instrument_id)
                 logger.info("game_market_game_retired", extra={"instrument": instrument_id})
 
-    def _emit_new_trades(self, state: GameMarketFeedState) -> collections.abc.Iterator[MarketEvent]:
-        """One TRADE event per trade not yet emitted for ``state``; a failed read emits nothing."""
-        instrument_id = state.game.instrument_id
-        now = self._now()
-        now_unix = int(now.timestamp())
+    def _reread_tracked_game(
+        self,
+        instrument_id: str,
+        state: GameMarketFeedState,
+        skip_reread: frozenset[str],
+        batched_events: Mapping[str, dict[str, JsonValue]],
+        batched_errors: Mapping[str, GameMarketFetchError],
+    ) -> LiveGame | None:
+        if instrument_id in skip_reread:
+            return state.game
         try:
-            tape = self._fetch_tape(
-                state.game, now_unix - _LIVE_TRADE_LOOKBACK_SECONDS, now_unix + 1
+            if self._get_json_pairs is not None and state.parse_event is not None:
+                err = batched_errors.get(state.game.slug)
+                if err is not None:
+                    raise err
+                event = batched_events.get(state.game.slug)
+                if event is None:
+                    raise GameMarketFetchError(
+                        f"gamma /events?slug={state.game.slug!r} is not exactly that one event",
+                        check="event_not_one",
+                    )
+                return state.parse_event(event)
+            return state.reread(self._get_json)
+        except GameMarketFetchError as exc:
+            logger.warning(
+                "game_market_game_status_unreadable",
+                extra={"slug": state.game.slug, "check": exc.check},
             )
+            return None
+
+    def _fetch_one_tape(
+        self, state: GameMarketFeedState, now_unix: int
+    ) -> tuple[list[PolymarketTrade] | None, Exception | None]:
+        """Fetch one game's recent trade tape without mutating ``state``."""
+        start_ts = now_unix - _LIVE_TRADE_LOOKBACK_SECONDS
+        end_ts = now_unix + 1
+        try:
+            if self._fetch_tape is fetch_game_trades:
+                with self._borrow_data_client() as client:
+                    return fetch_game_trades(state.game, start_ts, end_ts, client=client), None
+            return self._fetch_tape(state.game, start_ts, end_ts), None
+        except _ClientDisconnectedError:
+            return None, None
         # The Data API's bounded-retry failure is a RuntimeError; uncaught it would end
         # stream_events (and the engine) for every game, so it is one skipped read like the rest.
         except (OSError, ValueError, DataApiRetriesExhaustedError) as exc:
+            return None, exc
+
+    def _fetch_tapes(
+        self,
+        tracked: Sequence[GameMarketFeedState],
+        now: datetime,
+    ) -> list[tuple[GameMarketFeedState, list[PolymarketTrade] | None, Exception | None]]:
+        """Fetch every tracked game's recent trade tape concurrently, returned in game order."""
+        now_unix = int(now.timestamp())
+        if len(tracked) <= 1:
+            return [(state, *self._fetch_one_tape(state, now_unix)) for state in tracked]
+        max_workers = min(len(tracked), LIVE_TRADE_FETCH_MAX_WORKERS)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fetched = list(pool.map(lambda state: self._fetch_one_tape(state, now_unix), tracked))
+        return [(state, tape, exc) for state, (tape, exc) in zip(tracked, fetched, strict=True)]
+
+    def _emit_new_trades(self, state: GameMarketFeedState) -> collections.abc.Iterator[MarketEvent]:
+        """One TRADE event per trade not yet emitted for ``state``; a failed read emits nothing."""
+        now = self._now()
+        tape, exc = self._fetch_one_tape(state, int(now.timestamp()))
+        yield from self._handle_fetched_tape(state, tape, exc, now)
+
+    def _handle_fetched_tape(
+        self,
+        state: GameMarketFeedState,
+        tape: list[PolymarketTrade] | None,
+        exc: Exception | None,
+        now: datetime,
+    ) -> collections.abc.Iterator[MarketEvent]:
+        instrument_id = state.game.instrument_id
+        if exc is not None:
             state.tape_failures += 1
             extra = {
                 "instrument": instrument_id,
@@ -516,6 +816,8 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 logger.exception("game_market_trade_fetch_failing", extra=extra, exc_info=None)
             else:
                 logger.warning("game_market_trade_fetch_failed", extra=extra)
+            return
+        if tape is None:
             return
         state.tape_failures = 0
         for trade in tape:

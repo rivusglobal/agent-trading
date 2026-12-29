@@ -98,9 +98,15 @@ COVERAGE_OTHER_REASON: Final[str] = "OTHER"
 # backtest only.
 LIVE_SLATE_LOOKBACK_DAYS: Final[int] = 1
 LIVE_SLATE_LOOKAHEAD_DAYS: Final[int] = 1
-# Seconds between slate refreshes (one Gamma/ESPN window fetch, then one event read per tracked
-# game).
+# Seconds between slate refreshes (one Gamma/ESPN window fetch, then batched event reads).
 LIVE_SLATE_REFRESH_SECONDS: Final[float] = 60.0
+# Seconds before a future game (outside its pre-game window) is re-read from Gamma to catch a
+# rescheduled kickoff; it is always re-read immediately once ``kickoff - pre_game_window`` arrives
+# or ESPN reports a non-pre state.
+LIVE_SLATE_FUTURE_RECHECK_SECONDS: Final[float] = 1800.0
+# Upper bound on concurrent tracked-game trade-tape fetches per live poll sweep (matches the NBA
+# feed's public Data API pacing).
+LIVE_TRADE_FETCH_MAX_WORKERS: Final[int] = 4
 # The feed's poll and the venue's trade-publication lag. A live game-market bucket stays open poll +
 # lag past its end, or the trades the venue publishes late are rejected and the bar volume is a
 # poll-phase-dependent fraction of the bucket volume (the same rule the NBA feed's hold follows).

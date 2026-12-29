@@ -16,18 +16,26 @@ from rivus.core.prediction_markets.game_market.types import LiveGame
 GAME_MARKET_PRICE_PROVIDER = "polymarket_game_market_price"
 
 
-def fetch_game_trades(game: LiveGame, start_ts: int, end_ts: int) -> list[PolymarketTrade]:
+def fetch_game_trades(
+    game: LiveGame,
+    start_ts: int,
+    end_ts: int,
+    client: PolymarketDataClient | None = None,
+) -> list[PolymarketTrade]:
     """Every public taker trade of both of the game's tokens in ``[start_ts, end_ts)``.
 
     Prices are YES-equivalent (a NO print becomes ``1 - price``) with the venue's real size, the
-    same source as the backtest bars.
+    same source as the backtest bars. When ``client`` is supplied, the caller owns its session
+    lifecycle so live polling reuses connected sessions instead of opening and closing one per
+    game.
     """
 
     async def _load() -> list[PolymarketTrade]:
-        client = PolymarketDataClient()
-        await client.connect()
+        active = PolymarketDataClient() if client is None else client
+        if client is None:
+            await active.connect()
         try:
-            return await client.get_trades_combined(
+            return await active.get_trades_combined(
                 condition_id=game.tokens.condition_id,
                 yes_token_id=game.tokens.yes_token_id,
                 no_token_id=game.tokens.no_token_id,
@@ -35,7 +43,8 @@ def fetch_game_trades(game: LiveGame, start_ts: int, end_ts: int) -> list[Polyma
                 end_ts=end_ts,
             )
         finally:
-            await client.disconnect()
+            if client is None:
+                await active.disconnect()
 
     return asyncio.run(_load())
 
