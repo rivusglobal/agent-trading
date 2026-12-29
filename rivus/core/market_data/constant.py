@@ -463,4 +463,5 @@ US_EQUITY_HISTORICAL_TICKERS: Final[dict[str, tuple[str, date]]] = {
     "ANSS-DELISTED": ("ANSS", date(2025, 7, 16)),
     "INFO-DELISTED": ("INFO", date(2022, 2, 28)),
     "NFX-DELISTED": ("NFX", date(2019, 2, 14)),
+    "NYX-DELISTED": ("NYX", date(2013, 11, 12)),
 }
