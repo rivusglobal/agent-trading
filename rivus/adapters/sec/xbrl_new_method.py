@@ -57,6 +57,7 @@ from rivus.adapters.sec.xbrl_job import (
     _PIT_REFUSAL_LOOKBACK_DAYS,
     _SHARES_TAGS,
     _TAX_INCLUSIVE_REVENUE_TAG,
+    _TEMPORARY_EQUITY_TAGS,
     _WEEK_53_DRIFT_DAYS,
     _WHOLLY_OWNED_BASES,
     _XBRL_FIELD_TO_RECORD_ATTR,
@@ -65,6 +66,7 @@ from rivus.adapters.sec.xbrl_job import (
     _differs,
     _entry_accepted_at,
     _entry_for_period,
+    _equity_for_roe_basis,
     _filing_key,
     _filings_disagree,
     _first_filed_spans,
@@ -79,6 +81,7 @@ from rivus.adapters.sec.xbrl_job import (
     _record,
     _record_timestamp,
     _resolve_acceptance_times,
+    _RoeBasisCandidate,
     _same_filing,
     _shares_for_period,
     _shown_equal,
@@ -123,6 +126,7 @@ _USD_TAGS: tuple[str, ...] = (
     *_CFO_TAGS,
     _EXCISE_TAG,
     "MinorityInterest",
+    *_TEMPORARY_EQUITY_TAGS,
     *_NCI_INCOME_TAGS,
 )
 
@@ -201,7 +205,7 @@ def _statement_facts(facts: dict[str, list[SecFactEntry]]) -> dict[str, list[Sec
     facts = _revenue_flows_only(facts)
     period_ends: dict[str, str] = {}
     for tag, entries in facts.items():
-        if tag == _COVER_SHARES_TAG:
+        if tag == _COVER_SHARES_TAG or tag in _TEMPORARY_EQUITY_TAGS:
             continue
         for entry in entries:
             key = _filing_key(entry)
@@ -641,23 +645,30 @@ def _roe_basis_candidates(
     facts: dict[str, list[SecFactEntry]],
     period_end: str,
     acceptance_by_accn: Mapping[str, datetime],
-) -> tuple[list[tuple[SecTrailingTotal, SecFactEntry]], list[tuple[str, datetime]]]:
-    same_candidates: list[tuple[SecTrailingTotal, SecFactEntry]] = []
+) -> tuple[list[_RoeBasisCandidate], list[tuple[str, datetime]]]:
+    same_candidates: list[_RoeBasisCandidate] = []
     same_refused: list[tuple[str, datetime]] = []
     equities: list[tuple[str, SecFactEntry, datetime]] = []
     # Judged per period/filing as of ``accepted_at`` (strictly PIT, never global across history).
     for income_tag, equity_tag in (*_EARNINGS_BASES, *_WHOLLY_OWNED_BASES):
-        equity_found = _entry_for_period(facts, (equity_tag,), period_end, acceptance_by_accn)
+        wholly_owned = (income_tag, equity_tag) in _WHOLLY_OWNED_BASES
+        equity_found, derived_equity = _equity_for_roe_basis(
+            facts,
+            equity_tag,
+            period_end,
+            acceptance_by_accn,
+            allow_derived_parent=not wholly_owned,
+        )
         if equity_found is None:
             continue
         equity_acc = _entry_accepted_at(equity_found, acceptance_by_accn)
-        equities.append((income_tag, equity_found, equity_acc))
-        wholly_owned = (income_tag, equity_tag) in _WHOLLY_OWNED_BASES
+        if not derived_equity:
+            equities.append((income_tag, equity_found, equity_acc))
         income_found, tag_refused = _ttm_outcome_for_period(
             facts, (income_tag,), period_end, acceptance_by_accn
         )
         if income_found is None:
-            if not tag_refused:
+            if not tag_refused or float(equity_found["val"]) == 0.0:
                 continue
             ref_asof = max(max(acc for _, acc in tag_refused), equity_acc)
             if not wholly_owned or not _has_noncontrolling_interest(
@@ -669,18 +680,18 @@ def _roe_basis_candidates(
         if not wholly_owned or not _has_noncontrolling_interest(
             facts, period_end, asof, acceptance_by_accn
         ):
-            same_candidates.append((income_found, equity_found))
+            same_candidates.append(_RoeBasisCandidate(income_found, equity_found, derived_equity))
 
     earliest_same = min(
         (
-            max(total.accepted_at, _entry_accepted_at(eq, acceptance_by_accn))
-            for total, eq in same_candidates
+            max(c.income.accepted_at, _entry_accepted_at(c.equity, acceptance_by_accn))
+            for c in same_candidates
         ),
         default=None,
     )
     earliest_same_refusal = min((acc for _, acc in same_refused), default=None)
 
-    bridged_candidates: list[tuple[SecTrailingTotal, SecFactEntry]] = []
+    bridged_candidates: list[_RoeBasisCandidate] = []
     bridged_refused: list[tuple[str, datetime]] = []
     for income_tag, equity_found, equity_acc in equities:
         income_found, tag_refused = _bridged_income_ttm_outcome(
@@ -692,8 +703,8 @@ def _roe_basis_candidates(
                 continue
             if earliest_same_refusal is not None and earliest_same_refusal <= asof:
                 continue
-            bridged_candidates.append((income_found, equity_found))
-        elif tag_refused:
+            bridged_candidates.append(_RoeBasisCandidate(income_found, equity_found))
+        elif tag_refused and float(equity_found["val"]) != 0.0:
             bridged_refused.extend(tag_refused)
     return [*same_candidates, *bridged_candidates], [*same_refused, *bridged_refused]
 
@@ -739,34 +750,42 @@ def _period_values_with_refusals(
     basis_candidates, roe_refused = _roe_basis_candidates(facts, period_end, acceptance_by_accn)
     basis = min(
         basis_candidates,
-        key=lambda pair: max(pair[0].accepted_at, _entry_accepted_at(pair[1], acceptance_by_accn)),
+        key=lambda c: (
+            max(c.income.accepted_at, _entry_accepted_at(c.equity, acceptance_by_accn)),
+            c.derived_equity,
+        ),
         default=None,
     )
-    equity_entry = (
-        basis[1]
-        if basis
+    bv_equity_entry = (
+        basis.equity
+        if basis is not None and not basis.derived_equity
         else _entry_for_period(facts, _EQUITY_TAGS, period_end, acceptance_by_accn)
     )
-    if equity_entry is not None and float(equity_entry["val"]) != 0:
-        equity = float(equity_entry["val"])
-        equity_acc = _entry_accepted_at(equity_entry, acceptance_by_accn)
-        if shares_entry is not None and shares_acc is not None:
-            filed = max(equity_entry["filed"], shares_entry["filed"])
-            values["book_value_ps"] = (
-                equity / float(shares_entry["val"]),
-                filed,
-                max(equity_acc, shares_acc),
-            )
-        if basis is not None:
-            filed = max(basis[0].filed, equity_entry["filed"])
+    if (
+        bv_equity_entry is not None
+        and float(bv_equity_entry["val"]) != 0
+        and shares_entry is not None
+        and shares_acc is not None
+    ):
+        bv_acc = _entry_accepted_at(bv_equity_entry, acceptance_by_accn)
+        filed = max(bv_equity_entry["filed"], shares_entry["filed"])
+        values["book_value_ps"] = (
+            float(bv_equity_entry["val"]) / float(shares_entry["val"]),
+            filed,
+            max(bv_acc, shares_acc),
+        )
+    if basis is not None:
+        if float(basis.equity["val"]) != 0:
+            roe_acc = _entry_accepted_at(basis.equity, acceptance_by_accn)
+            filed = max(basis.income.filed, basis.equity["filed"])
             values["roe"] = (
-                basis[0].value / equity,
+                basis.income.value / float(basis.equity["val"]),
                 filed,
-                max(basis[0].accepted_at, equity_acc),
+                max(basis.income.accepted_at, roe_acc),
             )
-        elif roe_refused:
-            ref_filed, ref_acc = max(roe_refused, key=lambda item: (item[1], item[0]))
-            pit_refusals["roe"] = (date.fromisoformat(ref_filed), ref_acc)
+    elif roe_refused:
+        ref_filed, ref_acc = max(roe_refused, key=lambda item: (item[1], item[0]))
+        pit_refusals["roe"] = (date.fromisoformat(ref_filed), ref_acc)
 
     if absent := sorted(set(_XBRL_FIELD_TO_RECORD_ATTR.values()) - values.keys()):
         logger.info(
