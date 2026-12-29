@@ -152,12 +152,9 @@ def _upcoming_tail_interval(
         raise ValueError("settlement timestamps must be timezone-aware")
     prev_utc = times[k - 1].astimezone(timezone.utc)
     curr_utc = times[k].astimezone(timezone.utc)
-    if (
-        (prev_utc - _EPOCH) % step > _STAMP_JITTER
-        or (curr_utc - _EPOCH) % step > _STAMP_JITTER
-        or (curr_utc - _EPOCH) // step - (prev_utc - _EPOCH) // step != 1
-        or curr_utc - prev_utc > step + _STAMP_JITTER
-    ):
+    if (prev_utc - _EPOCH) % step > _STAMP_JITTER or (curr_utc - _EPOCH) // step - (
+        prev_utc - _EPOCH
+    ) // step != 1:
         return None
     return step
 
@@ -190,7 +187,10 @@ def is_missing_settlement_gap(
     interval = max(sides)
     if (times[k] - _EPOCH) // interval - (times[k - 1] - _EPOCH) // interval > 1:
         return True
-    return min(sides) != interval and times[k] - times[k - 1] > interval + _STAMP_JITTER
+    return (
+        min(sides) != interval
+        and (times[k] - _EPOCH) - (times[k - 1] - _EPOCH) > interval + _STAMP_JITTER
+    )
 
 
 def covers_settlements_through(
@@ -218,14 +218,12 @@ def covers_settlements_through(
     if end < due + publication_grace:
         return True
     if k < len(times):
-        return not is_missing_settlement_gap(times, k)
+        return not is_missing_settlement_gap(times, k, upcoming_schedule=upcoming_schedule)
     matched = _matching_upcoming_schedule(times[k - 1], upcoming_schedule)
     if matched is None:
         return False
-    if end.tzinfo is None or end.utcoffset() is None:
-        raise ValueError("end must be timezone-aware")
     next_due, _ = matched
-    return end.astimezone(timezone.utc) < next_due + publication_grace
+    return end < next_due + publication_grace
 
 
 def settlements_covering(
@@ -237,15 +235,14 @@ def settlements_covering(
 ) -> int:
     """How many leading ``times`` a window ending at ``end`` needs, 0 when they do not cover it:
     those at or before ``end``, plus the next one when only it shows none was missed."""
-    k = bisect_right(times, end)
-    effective_schedule = upcoming_schedule if k == len(times) else None
     if not covers_settlements_through(
         times,
         end,
         publication_grace=publication_grace,
-        upcoming_schedule=effective_schedule,
+        upcoming_schedule=upcoming_schedule,
     ):
         return 0
+    k = bisect_right(times, end)
     return (
         k
         if k == len(times)
