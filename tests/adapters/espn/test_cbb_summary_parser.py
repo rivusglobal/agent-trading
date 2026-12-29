@@ -192,3 +192,444 @@ def test_cbb_minor_backwards_jitter_delays_causally_and_never_reads_injuries() -
     too_many = _cbb_summary([plays[0]] * (ESPN_NFL_MAX_PLAYS_PER_PAYLOAD + 1))
     with pytest.raises(ValueError, match=f"more than {ESPN_NFL_MAX_PLAYS_PER_PAYLOAD}"):
         summary_has_plays(too_many, GamestateParserKey.CBB_PLAYS)
+
+
+def _cbb_summary_with_teams(
+    plays: list[EspnPlay],
+    *,
+    home_id: str = "150",
+    away_id: str = "251",
+    completed: bool = True,
+) -> EspnSummary:
+    return cast(
+        EspnSummary,
+        {
+            "header": {
+                "competitions": [
+                    {
+                        "status": {
+                            "type": {
+                                "state": "post" if completed else "in",
+                                "completed": completed,
+                            }
+                        },
+                        "competitors": [
+                            {"homeAway": "home", "team": {"id": home_id}},
+                            {"homeAway": "away", "team": {"id": away_id}},
+                        ],
+                    }
+                ]
+            },
+            "plays": plays,
+        },
+    )
+
+
+def _box_play(
+    wallclock: str,
+    period_clock: tuple[int, str],
+    scores: tuple[int, int],
+    *,
+    team_id: str,
+    **extra: object,
+) -> EspnPlay:
+    period, clock = period_clock
+    home_score, away_score = scores
+    payload: dict[str, object] = {
+        "sequenceNumber": "1",
+        "wallclock": wallclock,
+        "period": {"number": period},
+        "clock": {"displayValue": clock},
+        "homeScore": home_score,
+        "awayScore": away_score,
+        "team": {"id": team_id},
+        "type": {"text": extra.get("type_text", "")},
+        "text": extra.get("text", ""),
+        "shootingPlay": extra.get("shooting", False),
+        "scoringPlay": extra.get("scoring", False),
+        "pointsAttempted": extra.get("points_attempted", 0),
+        "scoreValue": extra.get("score_value", 0),
+    }
+    if "participants" in extra and extra["participants"] is not None:
+        payload["participants"] = extra["participants"]
+    return cast(EspnPlay, payload)
+
+
+def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_tov() -> None:
+    """Verify causal CBB box-score reconstruction across both ESPN AST text formats, OT, live
+    team vs deadball rebounds, player + team turnovers, and strict zero-boxscore/injuries reads."""
+    plays = [
+        # Nov 2025 format ("Assisted by ...") with 2 participants -> home 3PM/3PA/FGM/FGA/AST +1.
+        _box_play(
+            "2025-11-04T23:01:00Z",
+            (1, "19:40"),
+            (3, 0),
+            team_id="150",
+            type_text="JumpShot",
+            text="Dame Sarr made Three Point Jumper. Assisted by Maliq Brown.",
+            shooting=True,
+            scoring=True,
+            points_attempted=3,
+            score_value=3,
+            participants=[{"athlete": {"id": "p1"}}, {"athlete": {"id": "p2"}}],
+        ),
+        # Jan-Dec 2026 format ("(X assists)") with 2 participants -> away FGM/FGA/AST +1.
+        _box_play(
+            "2025-11-04T23:01:30Z",
+            (1, "19:10"),
+            (3, 2),
+            team_id="251",
+            type_text="LayUpShot",
+            text="Denzel Aberdeen makes driving layup (Andrija Jelavic assists)",
+            shooting=True,
+            scoring=True,
+            points_attempted=2,
+            score_value=2,
+            participants=[{"athlete": {"id": "p3"}}, {"athlete": {"id": "p4"}}],
+        ),
+        # Missed 3PT (blocked, 2 participants on missed shot must NOT count as an assist!).
+        _box_play(
+            "2025-11-04T23:02:00Z",
+            (1, "18:45"),
+            (3, 2),
+            team_id="150",
+            type_text="JumpShot",
+            text="Shot blocked",
+            shooting=True,
+            scoring=False,
+            points_attempted=3,
+            score_value=0,
+            participants=[{"athlete": {"id": "p1"}}, {"athlete": {"id": "p9"}}],
+        ),
+        # Live team offensive rebound (participants == []) -> MUST be included in OREB & REB.
+        _box_play(
+            "2025-11-04T23:02:05Z",
+            (1, "18:40"),
+            (3, 2),
+            team_id="150",
+            type_text="Offensive Rebound",
+            text="Duke Offensive Rebound.",
+            participants=[],
+        ),
+        # Player defensive rebound -> away DREB & REB +1.
+        _box_play(
+            "2025-11-04T23:02:40Z",
+            (1, "18:05"),
+            (3, 2),
+            team_id="251",
+            type_text="Defensive Rebound",
+            text="Player Defensive Rebound.",
+            participants=[{"athlete": {"id": "p3"}}],
+        ),
+        # Dead ball rebound -> MUST be excluded from OREB/DREB/REB.
+        _box_play(
+            "2025-11-04T23:03:00Z",
+            (1, "17:45"),
+            (3, 2),
+            team_id="150",
+            type_text="Dead Ball Rebound",
+            text="Duke Deadball Team Rebound.",
+            participants=[],
+        ),
+        # Free throws: 1 made, 1 missed -> home FTM=1, FTA=2 (must NOT touch FGA/AST).
+        _box_play(
+            "2025-11-04T23:03:10Z",
+            (1, "17:45"),
+            (4, 2),
+            team_id="150",
+            type_text="MadeFreeThrow",
+            text="Free throw 1 of 2 made",
+            shooting=True,
+            scoring=True,
+            points_attempted=1,
+            score_value=1,
+            participants=[{"athlete": {"id": "p1"}}, {"athlete": {"id": "p2"}}],
+        ),
+        _box_play(
+            "2025-11-04T23:03:20Z",
+            (1, "17:45"),
+            (4, 2),
+            team_id="150",
+            type_text="MissedFreeThrow",
+            text="Free throw 2 of 2 missed",
+            shooting=True,
+            scoring=False,
+            points_attempted=1,
+            score_value=0,
+            participants=[{"athlete": {"id": "p1"}}],
+        ),
+        # Player turnover with embedded newline + team turnover with participants == [].
+        _box_play(
+            "2025-11-04T23:04:00Z",
+            (1, "17:00"),
+            (4, 2),
+            team_id="251",
+            type_text="Lost Ball\nTurnover",
+            text="Luke McEldon bad pass\nturnover",
+            participants=[{"athlete": {"id": "p3"}}],
+        ),
+        _box_play(
+            "2025-11-04T23:04:30Z",
+            (2, "10:00"),
+            (4, 2),
+            team_id="251",
+            type_text="Lost Ball Turnover",
+            text="Texas Turnover.",
+            participants=[],
+        ),
+        # OT period 3 unassisted made 2PT + live team defensive rebound.
+        _box_play(
+            "2025-11-05T00:55:00Z",
+            (3, "2:15"),
+            (6, 2),
+            team_id="150",
+            type_text="LayUpShot",
+            text="Unassisted layup",
+            shooting=True,
+            scoring=True,
+            points_attempted=2,
+            score_value=2,
+            participants=[{"athlete": {"id": "p1"}}],
+        ),
+        _box_play(
+            "2025-11-05T00:56:00Z",
+            (3, "0:00"),
+            (6, 2),
+            team_id="150",
+            type_text="Defensive Rebound",
+            text="Duke Defensive Rebound.",
+            participants=[],
+        ),
+    ]
+
+    class _StrictNoBoxscoreNoInjuries(dict[str, object]):
+        def __getitem__(self, key: str) -> object:
+            if key in ("injuries", "boxscore"):
+                raise AssertionError(f"CBB parser must never read summary[{key!r}]")
+            return super().__getitem__(key)
+
+        def get(self, key: str, default: object = None) -> object:
+            if key in ("injuries", "boxscore"):
+                raise AssertionError(f"CBB parser must never read summary[{key!r}]")
+            return super().get(key, default)
+
+    summary = cast(
+        EspnSummary, _StrictNoBoxscoreNoInjuries(_cbb_summary_with_teams(plays, completed=True))
+    )
+    rows = parse_nfl_summary(summary, GamestateParserKey.CBB_PLAYS)
+    assert len(rows) == len(plays)
+
+    # First row: home FG% is 1/1 = 1.0, away FGA is 0 -> away FG% is None (NaN in field values).
+    assert rows[0].home_fg_pct == pytest.approx(1.0)
+    assert rows[0].away_fg_pct is None
+    assert math.isnan(row_field_values(rows[0])[sg.SG_AWAY_FG_PCT])
+
+    # Final OT row totals.
+    last = rows[-1]
+    assert last.period == 3
+    assert last.ended is True
+    assert (last.home_fgm, last.home_fga) == (2, 3)
+    assert last.home_fg_pct == pytest.approx(2.0 / 3.0)
+    assert (last.home_3pm, last.home_3pa) == (1, 2)
+    assert (last.home_ftm, last.home_fta) == (1, 2)
+    assert (last.home_oreb, last.home_dreb, last.home_reb) == (1, 1, 2)
+    assert last.home_tov == 0
+    assert last.home_ast == 1
+
+    assert (last.away_fgm, last.away_fga) == (1, 1)
+    assert last.away_fg_pct == pytest.approx(1.0)
+    assert (last.away_3pm, last.away_3pa) == (0, 0)
+    assert (last.away_ftm, last.away_fta) == (0, 0)
+    assert (last.away_oreb, last.away_dreb, last.away_reb) == (0, 1, 1)
+    assert last.away_tov == 2
+    assert last.away_ast == 1
+
+    # Full parquet roundtrip preserves every box-score field exactly.
+    frame = rows_to_frame(rows)
+    roundtripped = frame_to_rows(pd.read_parquet(io.BytesIO(parquet_bytes(frame))))
+    assert roundtripped == rows
+    vals = row_field_values(roundtripped[-1])
+    assert vals[sg.SG_HOME_FG_PCT] == pytest.approx(2.0 / 3.0)
+    assert vals[sg.SG_HOME_REB] == 2.0
+    assert vals[sg.SG_AWAY_TOV] == 2.0
+    assert vals[sg.SG_HOME_AST] == 1.0
+    assert vals[sg.SG_AWAY_AST] == 1.0
+
+
+def test_cbb_retroactive_edit_preserves_non_substitution_stat_delta_causally() -> None:
+    """Retroactive Substitution edit is dropped cleanly; a retroactively edited shooting play
+    defers its stat delta until running-max wallclock reaches its edit stamp (zero lookahead,
+    zero silently lost stats)."""
+    t0 = datetime(2026, 1, 17, 19, 0, 0, tzinfo=_UTC)
+    plays: list[EspnPlay] = []
+    for idx in range(50):
+        wc = t0 + timedelta(seconds=idx * 30)
+        period = 1 if idx < 25 else 2
+        rem = 1200 - (idx % 25) * 30
+        clock = f"{rem // 60}:{rem % 60:02d}"
+        if idx == 5:
+            # Retroactive Substitution stamped +5m later: dropped, zero stat impact.
+            plays.append(
+                _box_play(
+                    (t0 + timedelta(seconds=5 * 30 + 300)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    (period, clock),
+                    (0, 0),
+                    team_id="150",
+                    type_text="Substitution",
+                    text="Player sub",
+                )
+            )
+        elif idx == 10:
+            # Retroactive made 3PT stamped at t0 + 600s (matches play idx=20's wallclock).
+            plays.append(
+                _box_play(
+                    (t0 + timedelta(seconds=600)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    (period, clock),
+                    (3, 0),
+                    team_id="150",
+                    type_text="JumpShot",
+                    text="Three point jumper (Teammate assists)",
+                    shooting=True,
+                    scoring=True,
+                    points_attempted=3,
+                    score_value=3,
+                    participants=[{"athlete": {"id": "p1"}}, {"athlete": {"id": "p2"}}],
+                )
+            )
+        else:
+            plays.append(
+                _box_play(
+                    wc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    (period, clock),
+                    (3 if idx >= 10 else 0, 0),
+                    team_id="150",
+                    type_text="Timeout",
+                    text="Official TV Timeout",
+                )
+            )
+
+    rows = parse_nfl_summary(
+        _cbb_summary_with_teams(plays, completed=True), GamestateParserKey.CBB_PLAYS
+    )
+    assert len(rows) == 48
+    # Strictly non-decreasing wallclocks.
+    for prev, nxt in zip(rows, rows[1:], strict=False):
+        assert nxt.wallclock >= prev.wallclock
+    # Before edit timestamp (t0 + 600s), deferred stat delta must NOT leak early (zero lookahead).
+    before_edit = [r for r in rows if r.wallclock < t0 + timedelta(seconds=600)]
+    at_or_after_edit = [r for r in rows if r.wallclock >= t0 + timedelta(seconds=600)]
+    assert before_edit and at_or_after_edit
+    assert all(r.home_fgm == 0 and r.home_3pm == 0 and r.home_ast == 0 for r in before_edit)
+    # Once running-max wallclock reaches t0 + 600s, the deferred delta is applied causally.
+    assert all(r.home_fgm == 1 and r.home_3pm == 1 and r.home_ast == 1 for r in at_or_after_edit)
+
+
+def test_legacy_sg_gamestate_parquet_without_boxscore_columns_loads_cleanly_as_none_nan() -> None:
+    """Stored 7-col or 16-col parquets without CBB box-score columns read cleanly as None on
+    EspnPlayRow and NaN in row_field_values."""
+    legacy_df = pd.DataFrame(
+        {
+            "sequence": [1, 2],
+            "timestamp": pd.to_datetime(["2026-01-17T19:01:00Z", "2026-01-17T20:55:00Z"], utc=True),
+            "home_score": [2, 70],
+            "away_score": [0, 64],
+            "period": [1, 2],
+            "period_seconds_remaining": [1150, 0],
+            "ended": [False, True],
+        }
+    )
+    rows = frame_to_rows(pd.read_parquet(io.BytesIO(parquet_bytes(legacy_df))))
+    assert len(rows) == 2
+    assert rows[-1].home_score == 70
+    assert rows[-1].home_fgm is None
+    assert rows[-1].home_fg_pct is None
+    assert rows[-1].home_ast is None
+    vals = row_field_values(rows[-1])
+    for name in sg.SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES:
+        assert math.isnan(vals[name])
+
+
+def test_nba_and_nfl_parsers_leave_cbb_boxscore_fields_none_and_nan() -> None:
+    """Non-regression: NBA and NFL parsers keep all CBB box-score fields None / NaN."""
+    nba_summary = cast(
+        EspnSummary,
+        {
+            "header": {
+                "competitions": [
+                    {
+                        "status": {"type": {"state": "post", "completed": True}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"id": "1"}},
+                            {"homeAway": "away", "team": {"id": "2"}},
+                        ],
+                    }
+                ]
+            },
+            "plays": [
+                _box_play(
+                    "2026-01-17T19:01:00Z",
+                    (1, "11:30"),
+                    (3, 0),
+                    team_id="1",
+                    type_text="JumpShot",
+                    shooting=True,
+                    scoring=True,
+                    points_attempted=3,
+                    score_value=3,
+                    participants=[{"athlete": {"id": "a"}}, {"athlete": {"id": "b"}}],
+                )
+            ],
+        },
+    )
+    nba_rows = parse_nfl_summary(nba_summary, GamestateParserKey.NBA_PLAYS)
+    assert len(nba_rows) == 1
+    assert nba_rows[0].home_fgm is None
+    for name in sg.SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES:
+        assert math.isnan(row_field_values(nba_rows[0])[name])
+
+    nfl_summary = cast(
+        EspnSummary,
+        {
+            "header": {
+                "competitions": [
+                    {
+                        "status": {"type": {"state": "post", "completed": True}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"id": "10"}},
+                            {"homeAway": "away", "team": {"id": "20"}},
+                        ],
+                    }
+                ]
+            },
+            "drives": {
+                "previous": [
+                    {
+                        "plays": [
+                            {
+                                "sequenceNumber": "100",
+                                "wallclock": "2026-01-17T18:05:00Z",
+                                "period": {"number": 1},
+                                "clock": {"displayValue": "14:50"},
+                                "homeScore": 7,
+                                "awayScore": 0,
+                                "isTurnover": False,
+                                "end": {
+                                    "down": 1,
+                                    "distance": 10,
+                                    "yardLine": 25,
+                                    "yardsToEndzone": 75,
+                                    "team": {"id": "20"},
+                                },
+                            }
+                        ]
+                    }
+                ]
+            },
+        },
+    )
+    nfl_rows = parse_nfl_summary(nfl_summary, GamestateParserKey.NFL_SUMMARY)
+    assert len(nfl_rows) == 1
+    assert nfl_rows[0].down == 1
+    assert nfl_rows[0].home_fgm is None
+    for name in sg.SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES:
+        assert math.isnan(row_field_values(nfl_rows[0])[name])

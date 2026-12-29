@@ -15,7 +15,12 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
+from rivus.adapters.espn.cbb_summary_cache import (
+    load_cached_cbb_summary,
+    store_cached_cbb_summary,
+)
 from rivus.adapters.espn.nfl_summary_parser import (
     espn_game_state,
     parse_nfl_summary,
@@ -48,8 +53,17 @@ logger = logging.getLogger(__name__)
 
 # ESPN's ``status.type.state`` of a finished game.
 _STATE_FINAL = "post"
+_CBB_LEAGUE_CODE = "cbb"
 
 FetchSummary = Callable[[LeagueSpec, str], EspnSummary]
+
+
+@dataclass(frozen=True)
+class _GamestateProduceContext:
+    league: LeagueSpec
+    fetch_summary: FetchSummary
+    backend: StorageBackend
+    tolerate_readonly_summary_cache: bool = False
 
 
 def run_sports_gamestate_ingest(
@@ -58,6 +72,7 @@ def run_sports_gamestate_ingest(
     get_json: JsonGet,
     fetch_summary: FetchSummary,
     backend: StorageBackend,
+    tolerate_readonly_summary_cache: bool = False,
 ) -> SportsBarIngestResult:
     """Produce the planned games' play-row objects; every game is produced or a typed drop.
 
@@ -77,10 +92,16 @@ def run_sports_gamestate_ingest(
         joined, _ = join_league_window(league, min(days), max(days), get_json)
         event_by_slug = {g.slug: g.espn_event_id for g in joined.matched}
         dropped.extend(unmatched_drops([p.slug for p in league_plans], joined))
+        ctx = _GamestateProduceContext(
+            league=league,
+            fetch_summary=fetch_summary,
+            backend=backend,
+            tolerate_readonly_summary_cache=tolerate_readonly_summary_cache,
+        )
         for plan in league_plans:
             if plan.slug not in event_by_slug:
                 continue
-            outcome = _produce_one(plan, league, event_by_slug[plan.slug], fetch_summary, backend)
+            outcome = _produce_one(plan, event_by_slug[plan.slug], ctx)
             if isinstance(outcome, SportsBarDrop):
                 dropped.append(outcome)
             else:
@@ -100,13 +121,21 @@ def run_sports_gamestate_ingest(
 
 def _produce_one(
     plan: SportsBarPlan,
-    league: LeagueSpec,
     event_id: str,
-    fetch_summary: FetchSummary,
-    backend: StorageBackend,
+    ctx: _GamestateProduceContext,
 ) -> SportsBarDrop | int:
     """The drop for one game, or the number of play rows written."""
-    summary = fetch_summary(league, event_id)
+    league = ctx.league
+    backend = ctx.backend
+    summary: EspnSummary | None = None
+    from_cache = False
+    if league.code == _CBB_LEAGUE_CODE:
+        cached = load_cached_cbb_summary(plan.slug, backend)
+        if cached is not None and espn_game_state(cached) == _STATE_FINAL:
+            summary = cached
+            from_cache = True
+    if summary is None:
+        summary = ctx.fetch_summary(league, event_id)
     state = espn_game_state(summary)
     if state != _STATE_FINAL:
         return SportsBarDrop(
@@ -136,5 +165,12 @@ def _produce_one(
     drop = conflicting_object_drop(plan, kind, key, backend)
     if drop is not None:
         return drop
+    if league.code == _CBB_LEAGUE_CODE and not from_cache:
+        store_cached_cbb_summary(
+            plan.slug,
+            summary,
+            backend,
+            tolerate_readonly=ctx.tolerate_readonly_summary_cache,
+        )
     backend.write_bytes(key, parquet_bytes(frame))
     return len(rows)

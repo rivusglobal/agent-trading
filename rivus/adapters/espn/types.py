@@ -218,6 +218,30 @@ class EspnPlayRow:
     home_skaters: int | None = None
     away_skaters: int | None = None
     is_empty_net: bool | None = None
+    home_fgm: int | None = None
+    away_fgm: int | None = None
+    home_fga: int | None = None
+    away_fga: int | None = None
+    home_fg_pct: float | None = None
+    away_fg_pct: float | None = None
+    home_3pm: int | None = None
+    away_3pm: int | None = None
+    home_3pa: int | None = None
+    away_3pa: int | None = None
+    home_ftm: int | None = None
+    away_ftm: int | None = None
+    home_fta: int | None = None
+    away_fta: int | None = None
+    home_oreb: int | None = None
+    away_oreb: int | None = None
+    home_dreb: int | None = None
+    away_dreb: int | None = None
+    home_reb: int | None = None
+    away_reb: int | None = None
+    home_tov: int | None = None
+    away_tov: int | None = None
+    home_ast: int | None = None
+    away_ast: int | None = None
 
 
 class EspnCoreOddsProvider(TypedDict, total=False):

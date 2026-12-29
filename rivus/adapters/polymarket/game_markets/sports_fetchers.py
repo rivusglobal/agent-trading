@@ -72,6 +72,7 @@ def production_sports_fetchers(
             get_json=get_json,
             fetch_summary=fetch_espn_nfl_summary,
             backend=backend,
+            tolerate_readonly_summary_cache=True,
         )
 
     return (
