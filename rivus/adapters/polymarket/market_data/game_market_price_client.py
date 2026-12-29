@@ -39,7 +39,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from typing import Any, Sequence
+from typing import Any, Sequence, TypeVar
 
 from rivus.adapters.polymarket.game_markets.bounded_json_get import (
     bounded_json_get,
@@ -101,10 +101,41 @@ logger = logging.getLogger(__name__)
 _LIVE_TRADE_LOOKBACK_SECONDS = 300
 _MAX_CONSECUTIVE_FAILURES = 5
 _MAX_LIVE_TRADE_SIZE = Decimal(str(MAX_TRADE_SIZE))
+_T = TypeVar("_T")
 
 
 class _ClientDisconnectedError(RuntimeError):
     """Raised when a live tape fetch attempts to lease a data client after ``disconnect()``."""
+
+
+@dataclass(frozen=True)
+class _TapeFetchOutcome:
+    """Result of one tracked-game tape fetch: trades, an error, or a shutdown abort."""
+
+    trades: list[PolymarketTrade] | None = None
+    error: Exception | None = None
+    disconnected: bool = False
+
+
+def _run_coroutine_sync(coro: collections.abc.Coroutine[object, object, _T]) -> _T:
+    """Run ``coro`` synchronously even when the calling thread already owns a running event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _close_data_client(client: PolymarketDataClient) -> None:
+    """Disconnect one pooled data client without letting one failure abort teardown."""
+    try:
+        _run_coroutine_sync(client.disconnect())
+    except (OSError, RuntimeError) as exc:
+        logger.warning(
+            "game_market_data_client_disconnect_failed",
+            extra={"error": transport_label(exc)},
+        )
 
 
 @dataclass(frozen=True)
@@ -294,28 +325,39 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         ``PolymarketDataClient`` owns a ``requests.Session``, which is not safe to share
         concurrently across worker threads. Pooling up to ``LIVE_TRADE_FETCH_MAX_WORKERS``
         connected clients bounds session creation while keeping each in-flight fetch isolated;
-        ``disconnect()`` closes idle clients and any in-flight client closes on return.
+        client connect/disconnect runs outside ``_data_clients_lock`` so a signal-handler
+        ``disconnect()`` cannot deadlock on the lock.
         """
         with self._data_clients_lock:
             if not self._connected:
                 raise _ClientDisconnectedError("PolymarketGameMarketPriceClient is not connected")
             generation = self._connection_generation
-            if self._idle_data_clients:
-                client = self._idle_data_clients.pop()
-            else:
-                client = PolymarketDataClient()
-                asyncio.run(client.connect())
+            client = self._idle_data_clients.pop() if self._idle_data_clients else None
+        if client is None:
+            client = PolymarketDataClient()
+            _run_coroutine_sync(client.connect())
+            stale = False
+            with self._data_clients_lock:
+                if not self._connected or self._connection_generation != generation:
+                    stale = True
+            if stale:
+                _close_data_client(client)
+                raise _ClientDisconnectedError("PolymarketGameMarketPriceClient is not connected")
         try:
             yield client
         finally:
             should_close = False
             with self._data_clients_lock:
-                if self._connected and self._connection_generation == generation:
+                if (
+                    self._connected
+                    and self._connection_generation == generation
+                    and len(self._idle_data_clients) < LIVE_TRADE_FETCH_MAX_WORKERS
+                ):
                     self._idle_data_clients.append(client)
                 else:
                     should_close = True
             if should_close:
-                asyncio.run(client.disconnect())
+                _close_data_client(client)
 
     # ------------------------------------------------------------------
     # MarketDataClient interface
@@ -346,8 +388,8 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 tracked = list(self._games.values())
             if tracked:
                 now = self._now()
-                for state, tape, exc in self._fetch_tapes(tracked, now):
-                    yield from self._handle_fetched_tape(state, tape, exc, now)
+                for state, outcome in self._fetch_tapes(tracked, now):
+                    yield from self._handle_fetched_tape(state, outcome, now)
             if self._connected and self._poll_interval_s > 0:
                 self._sleep(self._poll_interval_s)
 
@@ -369,12 +411,14 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             self._connection_generation += 1
             idle = list(self._idle_data_clients)
             self._idle_data_clients.clear()
-        for client in idle:
-            asyncio.run(client.disconnect())
-        with self._games_lock:
-            self._games.clear()
-            self._tracked_meta.clear()
-        self._pending_kickoffs.clear()
+        try:
+            for client in idle:
+                _close_data_client(client)
+        finally:
+            with self._games_lock:
+                self._games.clear()
+                self._tracked_meta.clear()
+                self._pending_kickoffs.clear()
 
     @property
     def is_connected(self) -> bool:
@@ -495,6 +539,10 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             tracked = instrument_id in self._games
         return tracked or instrument_id in self._retired
 
+    def _clear_pending_kickoff(self, instrument_id: str) -> None:
+        with self._games_lock:
+            self._pending_kickoffs.pop(instrument_id, None)
+
     def _needs_consider_fetch(
         self,
         match: MatchedGame,
@@ -502,9 +550,11 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         meta_by_event: Mapping[str, _ScoreboardLiveMeta],
     ) -> bool:
         instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
-        if self._is_known(instrument_id):
+        with self._games_lock:
+            tracked = instrument_id in self._games
+            pending = self._pending_kickoffs.get(instrument_id)
+        if tracked or instrument_id in self._retired:
             return False
-        pending = self._pending_kickoffs.get(instrument_id)
         if pending is None:
             return True
         meta = meta_by_event.get(match.espn_event_id)
@@ -534,13 +584,13 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
             err = errors_by_slug.get(match.slug)
             if err is not None:
-                self._pending_kickoffs.pop(instrument_id, None)
+                self._clear_pending_kickoff(instrument_id)
                 self._log_skipped(match.slug, err)
                 continue
             try:
                 game = parse_live_game(match, events_by_slug[match.slug])
             except GameMarketFetchError as exc:
-                self._pending_kickoffs.pop(instrument_id, None)
+                self._clear_pending_kickoff(instrument_id)
                 self._log_skipped(match.slug, exc)
                 continue
             state, tracked = self._build_joined_game(league, match, game, meta_by_event)
@@ -588,7 +638,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         try:
             game = read_live_game(match, self._get_json)
         except GameMarketFetchError as exc:
-            self._pending_kickoffs.pop(instrument_id, None)
+            self._clear_pending_kickoff(instrument_id)
             self._log_skipped(match.slug, exc)
             return
         state, tracked = self._build_joined_game(league, match, game, meta_by_event)
@@ -643,7 +693,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         """Retire a closed game; track an open one once ``now`` is inside its pre-game window."""
         game = state.game
         if game.closed:
-            self._pending_kickoffs.pop(game.instrument_id, None)
+            self._clear_pending_kickoff(game.instrument_id)
             self._retired.add(game.instrument_id)
             return
         admit_at = game.kickoff - tracked.league.pre_game_window
@@ -653,13 +703,14 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                     admit_at,
                     now + timedelta(seconds=LIVE_SLATE_FUTURE_RECHECK_SECONDS),
                 )
-                self._pending_kickoffs[game.instrument_id] = _PendingFutureGame(
-                    kickoff=game.kickoff,
-                    recheck_at=recheck_at,
-                )
+                with self._games_lock:
+                    self._pending_kickoffs[game.instrument_id] = _PendingFutureGame(
+                        kickoff=game.kickoff,
+                        recheck_at=recheck_at,
+                    )
             return
-        self._pending_kickoffs.pop(game.instrument_id, None)
         with self._games_lock:
+            self._pending_kickoffs.pop(game.instrument_id, None)
             self._games[game.instrument_id] = state
             self._tracked_meta[game.instrument_id] = tracked
         if just_admitted is not None:
@@ -675,13 +726,16 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
 
     def _prune_pending_kickoffs(self, now: datetime) -> None:
         cutoff = now - timedelta(days=LIVE_SLATE_LOOKBACK_DAYS)
-        stale = [
-            instrument_id
-            for instrument_id, pending in self._pending_kickoffs.items()
-            if pending.kickoff < cutoff or self._is_known(instrument_id)
-        ]
-        for instrument_id in stale:
-            del self._pending_kickoffs[instrument_id]
+        with self._games_lock:
+            stale = [
+                instrument_id
+                for instrument_id, pending in self._pending_kickoffs.items()
+                if pending.kickoff < cutoff
+                or instrument_id in self._games
+                or instrument_id in self._retired
+            ]
+            for instrument_id in stale:
+                self._pending_kickoffs.pop(instrument_id, None)
 
     def _check_tracked_cap(self) -> None:
         """Raise when a Polymarket-only league tracks more games than its slate can hold."""
@@ -759,57 +813,63 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             )
             return None
 
-    def _fetch_one_tape(
-        self, state: GameMarketFeedState, now_unix: int
-    ) -> tuple[list[PolymarketTrade] | None, Exception | None]:
+    def _fetch_one_tape(self, state: GameMarketFeedState, now_unix: int) -> _TapeFetchOutcome:
         """Fetch one game's recent trade tape without mutating ``state``."""
         start_ts = now_unix - _LIVE_TRADE_LOOKBACK_SECONDS
         end_ts = now_unix + 1
         try:
             if self._fetch_tape is fetch_game_trades:
                 with self._borrow_data_client() as client:
-                    return fetch_game_trades(state.game, start_ts, end_ts, client=client), None
-            return self._fetch_tape(state.game, start_ts, end_ts), None
+                    trades = fetch_game_trades(state.game, start_ts, end_ts, client=client)
+                    return _TapeFetchOutcome(trades=trades)
+            return _TapeFetchOutcome(trades=self._fetch_tape(state.game, start_ts, end_ts))
         except _ClientDisconnectedError:
-            return None, None
+            logger.debug(
+                "game_market_trade_fetch_aborted_disconnected",
+                extra={"instrument": state.game.instrument_id},
+            )
+            return _TapeFetchOutcome(disconnected=True)
         # The Data API's bounded-retry failure is a RuntimeError; uncaught it would end
         # stream_events (and the engine) for every game, so it is one skipped read like the rest.
         except (OSError, ValueError, DataApiRetriesExhaustedError) as exc:
-            return None, exc
+            return _TapeFetchOutcome(error=exc)
 
     def _fetch_tapes(
         self,
         tracked: Sequence[GameMarketFeedState],
         now: datetime,
-    ) -> list[tuple[GameMarketFeedState, list[PolymarketTrade] | None, Exception | None]]:
-        """Fetch every tracked game's recent trade tape concurrently, returned in game order."""
+    ) -> list[tuple[GameMarketFeedState, _TapeFetchOutcome]]:
+        """Fetch every tracked game's recent trade tape via a bounded worker pool, in game order.
+
+        Always uses the worker pool (even for one game) so ``asyncio.run()`` inside
+        ``fetch_game_trades`` never occupies the main thread's event-loop slot during teardown.
+        """
+        if not tracked:
+            return []
         now_unix = int(now.timestamp())
-        if len(tracked) <= 1:
-            return [(state, *self._fetch_one_tape(state, now_unix)) for state in tracked]
         max_workers = min(len(tracked), LIVE_TRADE_FETCH_MAX_WORKERS)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             fetched = list(pool.map(lambda state: self._fetch_one_tape(state, now_unix), tracked))
-        return [(state, tape, exc) for state, (tape, exc) in zip(tracked, fetched, strict=True)]
+        return list(zip(tracked, fetched, strict=True))
 
     def _emit_new_trades(self, state: GameMarketFeedState) -> collections.abc.Iterator[MarketEvent]:
         """One TRADE event per trade not yet emitted for ``state``; a failed read emits nothing."""
         now = self._now()
-        tape, exc = self._fetch_one_tape(state, int(now.timestamp()))
-        yield from self._handle_fetched_tape(state, tape, exc, now)
+        outcome = self._fetch_one_tape(state, int(now.timestamp()))
+        yield from self._handle_fetched_tape(state, outcome, now)
 
     def _handle_fetched_tape(
         self,
         state: GameMarketFeedState,
-        tape: list[PolymarketTrade] | None,
-        exc: Exception | None,
+        outcome: _TapeFetchOutcome,
         now: datetime,
     ) -> collections.abc.Iterator[MarketEvent]:
         instrument_id = state.game.instrument_id
-        if exc is not None:
+        if outcome.error is not None:
             state.tape_failures += 1
             extra = {
                 "instrument": instrument_id,
-                "error": transport_label(exc),
+                "error": transport_label(outcome.error),
                 "consecutive_failures": state.tape_failures,
             }
             if state.tape_failures >= _MAX_CONSECUTIVE_FAILURES:
@@ -817,10 +877,10 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             else:
                 logger.warning("game_market_trade_fetch_failed", extra=extra)
             return
-        if tape is None:
+        if outcome.disconnected or outcome.trades is None:
             return
         state.tape_failures = 0
-        for trade in tape:
+        for trade in outcome.trades:
             if trade.stable_identity in state.emitted_trades:
                 continue
             state.emitted_trades[trade.stable_identity] = trade.timestamp

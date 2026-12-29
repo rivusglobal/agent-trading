@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 
 import pytest
 
@@ -16,8 +19,10 @@ from rivus.adapters.polymarket.game_markets.bounded_json_get import bounded_json
 from rivus.adapters.polymarket.game_markets.game_market_feed_seams import GameMarketFeedSeams
 from rivus.adapters.polymarket.game_markets.game_market_trade_tape import fetch_game_trades
 from rivus.adapters.polymarket.market_data import game_market_price_client as price_mod
+from rivus.adapters.polymarket.market_data.client import PolymarketDataClient
 from rivus.adapters.polymarket.market_data.game_market_price_client import (
     PolymarketGameMarketPriceClient,
+    _PendingFutureGame,
 )
 from rivus.adapters.polymarket.market_data.trade_types import PolymarketTrade
 from rivus.core.infra.storage.json_value import JsonValue
@@ -153,7 +158,7 @@ def _espn_event(
 
 
 # ---------------------------------------------------------------------------
-# fetch_game_trades backward compatibility & lifecycle ownership
+# fetch_game_trades default 3-argument call & client lifecycle ownership
 # ---------------------------------------------------------------------------
 
 
@@ -165,21 +170,31 @@ def test_fetch_game_trades_closes_only_client_it_creates(
     expected_trade = _sample_trade(game, kickoff, 1)
     created: list[_FakeDataClient] = []
 
-    class _FakeDataClient:
+    class _FakeDataClient(PolymarketDataClient):
         def __init__(self) -> None:
+            super().__init__()
             self.connects = 0
             self.disconnects = 0
             self.calls = 0
             self.fail = False
             created.append(self)
 
-        async def connect(self) -> None:
+        async def connect(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
             self.connects += 1
 
         async def disconnect(self) -> None:
             self.disconnects += 1
 
-        async def get_trades_combined(self, **_kwargs: object) -> list[PolymarketTrade]:
+        async def get_trades_combined(
+            self,
+            condition_id: str,
+            yes_token_id: str,
+            no_token_id: str,
+            start_ts: int,
+            end_ts: int,
+        ) -> list[PolymarketTrade]:
+            del condition_id, yes_token_id, no_token_id, start_ts, end_ts
             self.calls += 1
             if self.fail:
                 raise OSError("boom")
@@ -187,7 +202,7 @@ def test_fetch_game_trades_closes_only_client_it_creates(
 
     monkeypatch.setattr(tape_mod, "PolymarketDataClient", _FakeDataClient)
 
-    # 1. Backward-compatible 3-arg call owns connect/disconnect.
+    # 1. Default 3-arg call creates, connects, and disconnects its own client.
     trades = fetch_game_trades(game, 100, 200)
     assert trades == [expected_trade]
     assert len(created) == 1
@@ -196,14 +211,14 @@ def test_fetch_game_trades_closes_only_client_it_creates(
     # 2. Caller-supplied client is reused without connect/disconnect on success or error.
     shared = _FakeDataClient()
     created.clear()
-    trades_shared = fetch_game_trades(game, 100, 200, client=shared)  # type: ignore[arg-type]
+    trades_shared = fetch_game_trades(game, 100, 200, client=shared)
     assert trades_shared == [expected_trade]
     assert created == []
     assert (shared.connects, shared.calls, shared.disconnects) == (0, 1, 0)
 
     shared.fail = True
     with pytest.raises(OSError, match="boom"):
-        fetch_game_trades(game, 100, 200, client=shared)  # type: ignore[arg-type]
+        fetch_game_trades(game, 100, 200, client=shared)
     assert (shared.connects, shared.calls, shared.disconnects) == (0, 2, 0)
 
 
@@ -318,10 +333,13 @@ def test_stream_events_reuses_bounded_clients_concurrently_and_closes_on_disconn
     feed.connect([])
     monkeypatch.setattr(feed, "_refresh_slate", lambda: None)
 
+    def _static_reread(target: LiveGame, _get: price_mod.JsonGet) -> LiveGame:
+        return target
+
     for idx in range(num_games):
         game = _live_game(idx, kickoff)
         feed._games[game.instrument_id] = GameMarketFeedState(
-            reread=lambda _get, g=game: g,
+            reread=partial(_static_reread, game),
             game=game,
         )
 
@@ -613,3 +631,117 @@ def test_refresh_slate_batches_gamma_events_and_bisects_on_body_size() -> None:
     assert closed_spec.slug not in tracked_slugs
     assert missing_slug in tracked_slugs
     assert len(tracked_slugs) == total_games - 1
+
+
+# ---------------------------------------------------------------------------
+# disconnect() running-loop safety, non-deadlocking connect, & pool return cap
+# ---------------------------------------------------------------------------
+
+
+def test_disconnect_succeeds_from_running_event_loop_and_isolates_client_errors() -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    disconnected: list[str] = []
+
+    class _PoolClient(PolymarketDataClient):
+        def __init__(self, label: str, *, fail_disconnect: bool = False) -> None:
+            super().__init__()
+            self._label = label
+            self._fail_disconnect = fail_disconnect
+
+        async def disconnect(self) -> None:
+            disconnected.append(self._label)
+            if self._fail_disconnect:
+                raise OSError(f"{self._label} close failed")
+
+    feed = PolymarketGameMarketPriceClient(leagues=(league_spec("cbb"),), poll_interval_s=0.0)
+    feed.connect([])
+    game = _live_game(0, kickoff)
+    feed._games[game.instrument_id] = GameMarketFeedState(reread=lambda _g: game, game=game)
+    feed._pending_kickoffs["polymarket_sports:cbb-future-2026-03-19"] = _PendingFutureGame(
+        kickoff=kickoff + timedelta(hours=6),
+        recheck_at=kickoff + timedelta(hours=1),
+    )
+    feed._idle_data_clients.extend(
+        [_PoolClient("failing", fail_disconnect=True), _PoolClient("healthy")]
+    )
+
+    async def _invoke_disconnect_while_loop_running() -> None:
+        feed.disconnect()
+
+    asyncio.run(_invoke_disconnect_while_loop_running())
+
+    assert disconnected == ["failing", "healthy"]
+    assert not feed.is_connected
+    assert feed._idle_data_clients == []
+    assert feed._games == {}
+    assert feed._tracked_meta == {}
+    assert feed._pending_kickoffs == {}
+
+
+def test_borrow_lock_free_connect_single_game_off_main_thread_and_pool_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    events_log: list[str] = []
+    fetch_threads: list[int] = []
+    trigger_reentrant_disconnect = [True]
+
+    class _LifecycleClient(PolymarketDataClient):
+        async def connect(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            events_log.append("connect")
+            if trigger_reentrant_disconnect[0]:
+                trigger_reentrant_disconnect[0] = False
+                # Simulates a signal handler invoking disconnect() on the same thread during
+                # connect(); would self-deadlock if _data_clients_lock were held here.
+                feed.disconnect()
+
+        async def disconnect(self) -> None:
+            events_log.append("disconnect")
+
+        async def get_trades_combined(
+            self,
+            condition_id: str,
+            yes_token_id: str,
+            no_token_id: str,
+            start_ts: int,
+            end_ts: int,
+        ) -> list[PolymarketTrade]:
+            del condition_id, yes_token_id, no_token_id, start_ts, end_ts
+            fetch_threads.append(threading.get_ident())
+            return []
+
+    monkeypatch.setattr(price_mod, "PolymarketDataClient", _LifecycleClient)
+
+    feed = PolymarketGameMarketPriceClient(leagues=(league_spec("cbb"),), poll_interval_s=0.0)
+    feed.connect([])
+
+    # 1. Re-entrant disconnect() during connect() neither deadlocks nor leaks the stale client.
+    with pytest.raises(RuntimeError, match="not connected"):
+        with feed._borrow_data_client():
+            pass
+    assert events_log == ["connect", "disconnect"]
+    assert feed._idle_data_clients == []
+
+    # 2. Single-game _fetch_tapes() still executes on a worker thread, not the caller thread.
+    events_log.clear()
+    feed.connect([])
+    game = _live_game(0, kickoff)
+    state = GameMarketFeedState(reread=lambda _g: game, game=game)
+    outcomes = feed._fetch_tapes([state], kickoff)
+    assert len(outcomes) == 1
+    assert outcomes[0][1].error is None
+    assert fetch_threads and fetch_threads[0] != threading.get_ident()
+
+    # 3. Returning more concurrent leases than LIVE_TRADE_FETCH_MAX_WORKERS caps the idle pool.
+    events_log.clear()
+    excess = 2
+    with ExitStack() as stack:
+        for _ in range(LIVE_TRADE_FETCH_MAX_WORKERS + excess):
+            stack.enter_context(feed._borrow_data_client())
+    assert len(feed._idle_data_clients) == LIVE_TRADE_FETCH_MAX_WORKERS
+    assert events_log.count("disconnect") == excess
+
+    feed.disconnect()
+    assert feed._idle_data_clients == []
+    assert events_log.count("disconnect") == LIVE_TRADE_FETCH_MAX_WORKERS + excess
