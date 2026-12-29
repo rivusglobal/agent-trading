@@ -83,6 +83,32 @@ def test_a_predecessor_belongs_to_its_successor_not_to_the_symbol(tmp_path: Path
     assert [w.predecessors for w in ledger.filers("SYY")] == [(96021,), ()]
 
 
+def test_departed_sp500_seed_resolves_dated_handoffs_predecessors_and_delisted_ids(
+    tmp_path: Path,
+) -> None:
+    ledger = _ledger(tmp_path)
+    # Allergan Inc (850693) -> Allergan plc (1578845, renamed from Actavis plc on 2015-06-15).
+    assert ledger.filers("AGN") == (
+        FilerWindow(850693, (), None, date(2015, 6, 15)),
+        FilerWindow(1578845, (), date(2015, 6, 15), None),
+    )
+    # Predecessor registrant chains merge into one FilerWindow with predecessor CIKs.
+    assert ledger.filers("ESRX") == (FilerWindow(1532063, (885721,), None, None),)
+    assert ledger.filers("EVHC") == (FilerWindow(1678531, (1578318,), None, None),)
+    assert ledger.filers("WBA") == (FilerWindow(1618921, (104207,), None, None),)
+    assert ledger.filers("WRK") == (FilerWindow(1732845, (1636023,), None, None),)
+    # Canonical -DELISTED IDs resolve directly without colliding with reused bare tickers.
+    assert ledger.filers("ANSS-DELISTED") == (FilerWindow(1013462, (), None, None),)
+    assert ledger.filers("INFO-DELISTED") == (FilerWindow(1598014, (), None, None),)
+    assert ledger.filers("NFX-DELISTED") == (FilerWindow(912750, (), None, None),)
+    assert ledger.filers("NYX-DELISTED") == (FilerWindow(1368007, (), None, None),)
+    # Dual-class shares share their parent registrant CIK; reused tickers keep historical CIKs.
+    assert ledger.filers("TFCF") == (FilerWindow(1308161, (), None, None),)
+    assert ledger.filers("TFCFA") == (FilerWindow(1308161, (), None, None),)
+    assert ledger.filers("XL") == (FilerWindow(875159, (), None, None),)
+    assert ledger.filers("FRX") == (FilerWindow(38074, (), None, None),)
+
+
 def _add_seed_row(root: Path, monkeypatch: pytest.MonkeyPatch, row: str) -> None:
     seed = root / "seed.csv"
     seed.write_text(f"{symbol_ledger.SEED_PATH.read_text()}{row}\n")
