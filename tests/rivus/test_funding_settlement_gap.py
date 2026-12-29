@@ -14,6 +14,7 @@ from rivus.core.market_data.funding_types import (
     FUNDING_SETTLEMENT_PUBLICATION_GRACE,
     FundingDataMissingError,
     FundingRate,
+    UpcomingFundingSchedule,
     covers_settlements_through,
     funding_publication_grace_for_window,
     is_missing_settlement_gap,
@@ -508,3 +509,371 @@ def test_covers_settlements_through_boundary_and_window_grace_invariants(
     assert covers_settlements_through(times, end_utc, publication_grace=window_grace) is (
         now_utc < due + grace
     )
+
+
+def test_upcoming_schedule_covers_live_widening_before_first_wider_settlement() -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+    times = [
+        datetime(2026, 12, 28, 22, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc),
+    ]
+    schedule = UpcomingFundingSchedule(
+        previous_settlement=datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc),
+        current_settlement=datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+        next_settlement=datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+    )
+    live_end = datetime(2026, 12, 29, 6, 5, tzinfo=timezone.utc)
+
+    assert covers_settlements_through(times, live_end, publication_grace=grace) is False
+    assert settlements_covering(times, live_end, publication_grace=grace) == 0
+
+    assert (
+        covers_settlements_through(
+            times, live_end, publication_grace=grace, upcoming_schedule=schedule
+        )
+        is True
+    )
+    assert settlements_covering(
+        times, live_end, publication_grace=grace, upcoming_schedule=schedule
+    ) == len(times)
+    assert not any(
+        is_missing_settlement_gap(times, k, upcoming_schedule=schedule)
+        for k in range(1, len(times))
+    )
+
+    within_next_grace = datetime(2026, 12, 29, 8, 4, 59, tzinfo=timezone.utc)
+    past_next_grace = datetime(2026, 12, 29, 8, 5, 0, tzinfo=timezone.utc)
+    assert (
+        covers_settlements_through(
+            times, within_next_grace, publication_grace=grace, upcoming_schedule=schedule
+        )
+        is True
+    )
+    assert (
+        covers_settlements_through(
+            times, past_next_grace, publication_grace=grace, upcoming_schedule=schedule
+        )
+        is False
+    )
+    assert (
+        settlements_covering(
+            times, past_next_grace, publication_grace=grace, upcoming_schedule=schedule
+        )
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("times", "schedule", "live_end"),
+    [
+        (
+            [
+                datetime(2026, 12, 28, 22, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+            ],
+            UpcomingFundingSchedule(
+                previous_settlement=datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+                current_settlement=datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+                next_settlement=datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc),
+            ),
+            datetime(2026, 12, 29, 8, 30, tzinfo=timezone.utc),
+        ),
+        (
+            [
+                datetime(2026, 12, 28, 22, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+            ],
+            UpcomingFundingSchedule(
+                previous_settlement=datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+                current_settlement=datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+                next_settlement=datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc),
+            ),
+            datetime(2026, 12, 29, 9, 5, tzinfo=timezone.utc),
+        ),
+        (
+            [
+                datetime(2026, 12, 29, 6, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 7, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+            ],
+            UpcomingFundingSchedule(
+                previous_settlement=datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+                current_settlement=datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc),
+                next_settlement=datetime(2026, 12, 30, 8, 0, tzinfo=timezone.utc),
+            ),
+            datetime(2026, 12, 29, 18, 0, tzinfo=timezone.utc),
+        ),
+        (
+            [at(2), at(3), at(4), at(8)],
+            UpcomingFundingSchedule(at(8), at(12), at(16)),
+            at(10),
+        ),
+    ],
+)
+def test_upcoming_schedule_confirms_single_widened_tail_step_before_second_settlement(
+    times: list[datetime],
+    schedule: UpcomingFundingSchedule,
+    live_end: datetime,
+) -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+
+    assert is_missing_settlement_gap(times, len(times) - 1) is True
+    assert (
+        covers_settlements_through(
+            times, live_end, publication_grace=grace, upcoming_schedule=schedule
+        )
+        is True
+    )
+    assert settlements_covering(
+        times, live_end, publication_grace=grace, upcoming_schedule=schedule
+    ) == len(times)
+    assert not any(
+        is_missing_settlement_gap(times, k, upcoming_schedule=schedule)
+        for k in range(1, len(times))
+    )
+
+
+def test_upcoming_schedule_never_masks_genuine_missing_hourly_or_boundary_settlements() -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+
+    # Genuine missing 01:00Z settlement on an active 1h cadence: live schedule has moved to 06:00Z.
+    hourly_stale = [at(22), at(23), at(24)]
+    active_hourly_schedule = UpcomingFundingSchedule(at(30), at(31), at(32))
+    assert (
+        covers_settlements_through(
+            hourly_stale,
+            at(30, 5 * 60),
+            publication_grace=grace,
+            upcoming_schedule=active_hourly_schedule,
+        )
+        is False
+    )
+
+    # Even a stuck 1h schedule (00:00Z -> 01:00Z -> 02:00Z) fails once end >= 01:05Z.
+    stuck_hourly_schedule = UpcomingFundingSchedule(at(24), at(25), at(26))
+    assert (
+        covers_settlements_through(
+            hourly_stale,
+            at(30, 5 * 60),
+            publication_grace=grace,
+            upcoming_schedule=stuck_hourly_schedule,
+        )
+        is False
+    )
+
+    # Missing 23:00Z right before an 8h widening must still be flagged as a gap.
+    missing_23z = [at(21), at(22), at(24)]
+    widening_at_24 = UpcomingFundingSchedule(at(24), at(32), at(40))
+    assert is_missing_settlement_gap(missing_23z, 2, upcoming_schedule=widening_at_24) is True
+
+    # Missing 00:00Z (23:00Z -> 08:00Z or 16:00Z -> 08:00Z) must still be flagged as a gap.
+    missing_00z_from_23 = [at(22), at(23), at(32)]
+    missing_00z_from_16 = [at(15), at(16), at(32)]
+    widening_at_32 = UpcomingFundingSchedule(at(32), at(40), at(48))
+    assert (
+        is_missing_settlement_gap(missing_00z_from_23, 2, upcoming_schedule=widening_at_32) is True
+    )
+    assert (
+        is_missing_settlement_gap(missing_00z_from_16, 2, upcoming_schedule=widening_at_32) is True
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_schedule",
+    [
+        # Stale previous_settlement (1h behind last settled).
+        UpcomingFundingSchedule(at(23), at(31), at(39)),
+        # Ahead previous_settlement (8h ahead of last settled).
+        UpcomingFundingSchedule(at(32), at(40), at(48)),
+        # Non-monotonic schedule.
+        UpcomingFundingSchedule(at(24), at(24), at(32)),
+        UpcomingFundingSchedule(at(24), at(32), at(32)),
+        UpcomingFundingSchedule(at(24), at(32), at(28)),
+        # Unsupported interval spacing (3h, 6h, 12h, and valid step + invalid next_step).
+        UpcomingFundingSchedule(at(24), at(27), at(30)),
+        UpcomingFundingSchedule(at(24), at(30), at(36)),
+        UpcomingFundingSchedule(at(24), at(36), at(48)),
+        UpcomingFundingSchedule(at(24), at(32), at(38)),
+        # Off-hour / off-grid boundaries (including mixed-step off-grid 00Z -> 04Z -> 12Z).
+        UpcomingFundingSchedule(at(24, 30 * 60), at(32, 30 * 60), at(40, 30 * 60)),
+        UpcomingFundingSchedule(at(24), at(32, 60), at(40, 60)),
+        UpcomingFundingSchedule(at(24), at(28), at(36)),
+    ],
+)
+def test_stale_mismatched_or_malformed_upcoming_schedule_is_ignored(
+    bad_schedule: UpcomingFundingSchedule,
+) -> None:
+    times = [at(22), at(23), at(24)]
+    live_end = at(30, 5 * 60)
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+    assert (
+        covers_settlements_through(
+            times, live_end, publication_grace=grace, upcoming_schedule=bad_schedule
+        )
+        is False
+    )
+    assert (
+        settlements_covering(
+            times, live_end, publication_grace=grace, upcoming_schedule=bad_schedule
+        )
+        == 0
+    )
+
+
+def test_whole_hour_off_grid_upcoming_schedule_matching_last_settled_is_ignored() -> None:
+    # 01:00Z -> 09:00Z -> 17:00Z has valid 8h/8h spacing and matches last=01:00Z,
+    # but is off the 00/08/16 UTC 8h grid and must be ignored.
+    times = [at(23), at(24), at(25)]
+    off_grid = UpcomingFundingSchedule(at(25), at(33), at(41))
+    assert (
+        covers_settlements_through(
+            times,
+            at(30),
+            publication_grace=FUNDING_SETTLEMENT_PUBLICATION_GRACE,
+            upcoming_schedule=off_grid,
+        )
+        is False
+    )
+
+
+def test_upcoming_schedule_keeps_witness_coverage_when_first_widened_settlement_just_landed() -> (
+    None
+):
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+    times = [
+        datetime(2026, 12, 28, 22, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 28, 23, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+    ]
+    schedule = UpcomingFundingSchedule(
+        previous_settlement=datetime(2026, 12, 29, 8, 0, tzinfo=timezone.utc),
+        current_settlement=datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+        next_settlement=datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc),
+    )
+    # end = 07:56Z (just before the newly-landed 08:00Z witness row, k == len(times) - 1).
+    end_before_witness = datetime(2026, 12, 29, 7, 56, tzinfo=timezone.utc)
+    assert (
+        covers_settlements_through(
+            times, end_before_witness, publication_grace=grace, upcoming_schedule=schedule
+        )
+        is True
+    )
+    assert (
+        settlements_covering(
+            times, end_before_witness, publication_grace=grace, upcoming_schedule=schedule
+        )
+        == 4
+    )
+
+
+@pytest.mark.parametrize(
+    ("anchor_day", "tz"),
+    [
+        (datetime(2026, 3, 7, tzinfo=timezone.utc), ZoneInfo("America/New_York")),
+        (datetime(2026, 10, 31, tzinfo=timezone.utc), ZoneInfo("America/New_York")),
+        (datetime(2026, 12, 28, tzinfo=timezone.utc), timezone(timedelta(hours=8))),
+    ],
+)
+def test_upcoming_schedule_is_utc_invariant_across_dst_and_non_utc_offsets(
+    anchor_day: datetime, tz: timezone | ZoneInfo
+) -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+    times_utc = [
+        anchor_day + timedelta(hours=22),
+        anchor_day + timedelta(hours=23),
+        anchor_day + timedelta(hours=24),
+        anchor_day + timedelta(hours=32),
+    ]
+    schedule_utc = UpcomingFundingSchedule(
+        previous_settlement=anchor_day + timedelta(hours=32),
+        current_settlement=anchor_day + timedelta(hours=40),
+        next_settlement=anchor_day + timedelta(hours=48),
+    )
+    end_utc = anchor_day + timedelta(hours=33, minutes=5)
+
+    times_tz = [t.astimezone(tz) for t in times_utc]
+    schedule_tz = UpcomingFundingSchedule(
+        previous_settlement=schedule_utc.previous_settlement.astimezone(tz),
+        current_settlement=schedule_utc.current_settlement.astimezone(tz),
+        next_settlement=schedule_utc.next_settlement.astimezone(tz),
+    )
+    end_tz = end_utc.astimezone(tz)
+
+    assert is_missing_settlement_gap(times_utc, 3, upcoming_schedule=schedule_utc) is False
+    assert is_missing_settlement_gap(times_tz, 3, upcoming_schedule=schedule_tz) is False
+    assert (
+        covers_settlements_through(
+            times_tz, end_tz, publication_grace=grace, upcoming_schedule=schedule_tz
+        )
+        is True
+    )
+    assert (
+        settlements_covering(
+            times_tz, end_tz, publication_grace=grace, upcoming_schedule=schedule_tz
+        )
+        == 4
+    )
+
+
+def test_upcoming_schedule_jitter_bounds_naive_rejection_and_historical_isolation() -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+    schedule = UpcomingFundingSchedule(at(24), at(32), at(40))
+
+    # Late execution within _STAMP_JITTER (5m) matches; early or past jitter is ignored.
+    assert (
+        covers_settlements_through(
+            [at(22), at(23), at(24, 120)],
+            at(30),
+            publication_grace=grace,
+            upcoming_schedule=schedule,
+        )
+        is True
+    )
+    assert (
+        covers_settlements_through(
+            [at(22), at(23), at(24, -1)],
+            at(30),
+            publication_grace=grace,
+            upcoming_schedule=schedule,
+        )
+        is False
+    )
+    assert (
+        covers_settlements_through(
+            [at(22), at(23), at(24, 301)],
+            at(30),
+            publication_grace=grace,
+            upcoming_schedule=schedule,
+        )
+        is False
+    )
+
+    # Historical window where a settled row exists after end ignores upcoming_schedule completely.
+    historical_with_gap = [at(22), at(23), at(24), at(40)]
+    assert (
+        covers_settlements_through(
+            historical_with_gap, at(30), publication_grace=grace, upcoming_schedule=schedule
+        )
+        is False
+    )
+    assert (
+        settlements_covering(
+            historical_with_gap, at(30), publication_grace=grace, upcoming_schedule=schedule
+        )
+        == 0
+    )
+
+    # Backtest ledger path (no upcoming schedule) stays strictly fail-closed.
+    ledger = _ledger([at(22), at(23), at(24)])
+    with pytest.raises(FundingDataMissingError, match="last funding settlement"):
+        ledger.charge(at(30), HELD, MARK)
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        UpcomingFundingSchedule(datetime(2026, 12, 29, 0, 0), at(32), at(40))

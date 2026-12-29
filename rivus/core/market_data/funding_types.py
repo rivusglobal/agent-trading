@@ -84,25 +84,113 @@ def _boundary_transition_interval(
     return interval if slots[1] - slots[0] == 1 and slots[2] - slots[1] == 1 else None
 
 
-def is_missing_settlement_gap(times: Sequence[datetime], k: int) -> bool:
+@dataclass(frozen=True)
+class UpcomingFundingSchedule:
+    """Venue-declared live settlement boundaries following the latest settled timestamp.
+
+    Read-only cadence evidence for live windows after a venue widens its funding interval
+    (e.g. 1h -> 8h) before two settlements at the wider interval have occurred. Never
+    persisted as settled rows and never supplied on historical or backtest windows.
+    """
+
+    previous_settlement: datetime
+    current_settlement: datetime
+    next_settlement: datetime
+
+    def __post_init__(self) -> None:
+        for stamp in (self.previous_settlement, self.current_settlement, self.next_settlement):
+            if stamp.tzinfo is None or stamp.utcoffset() is None:
+                raise ValueError("upcoming funding schedule timestamps must be timezone-aware")
+
+
+def _matching_upcoming_schedule(
+    last_settled: datetime,
+    schedule: UpcomingFundingSchedule | None,
+) -> tuple[datetime, timedelta] | None:
+    """Return ``(current_settlement_utc, step)`` when ``schedule`` continues ``last_settled``."""
+    if schedule is None:
+        return None
+    if last_settled.tzinfo is None or last_settled.utcoffset() is None:
+        raise ValueError("last_settled must be timezone-aware")
+    last_utc = last_settled.astimezone(timezone.utc)
+    prev_utc = schedule.previous_settlement.astimezone(timezone.utc)
+    cur_utc = schedule.current_settlement.astimezone(timezone.utc)
+    nxt_utc = schedule.next_settlement.astimezone(timezone.utc)
+    if not (prev_utc < cur_utc < nxt_utc):
+        return None
+    step = cur_utc - prev_utc
+    next_step = nxt_utc - cur_utc
+    if step not in _INTERVALS or next_step not in _INTERVALS:
+        return None
+    if any(
+        (stamp - _EPOCH) % interval != timedelta(0)
+        for stamp, interval in (
+            (prev_utc, step),
+            (cur_utc, step),
+            (cur_utc, next_step),
+            (nxt_utc, next_step),
+        )
+    ):
+        return None
+    lag = last_utc - prev_utc
+    if lag < timedelta(0) or lag > _STAMP_JITTER:
+        return None
+    return cur_utc, step
+
+
+def _upcoming_tail_interval(
+    times: Sequence[datetime],
+    k: int,
+    schedule: UpcomingFundingSchedule | None,
+) -> timedelta | None:
+    """Wider UTC-grid interval confirmed by ``schedule`` for the final settled pair."""
+    matched = _matching_upcoming_schedule(times[k], schedule)
+    if matched is None:
+        return None
+    _, step = matched
+    if times[k - 1].tzinfo is None or times[k - 1].utcoffset() is None:
+        raise ValueError("settlement timestamps must be timezone-aware")
+    prev_utc = times[k - 1].astimezone(timezone.utc)
+    curr_utc = times[k].astimezone(timezone.utc)
+    if (prev_utc - _EPOCH) % step > _STAMP_JITTER or (curr_utc - _EPOCH) // step - (
+        prev_utc - _EPOCH
+    ) // step != 1:
+        return None
+    return step
+
+
+def is_missing_settlement_gap(
+    times: Sequence[datetime],
+    k: int,
+    *,
+    upcoming_schedule: UpcomingFundingSchedule | None = None,
+) -> bool:
     """Whether a settlement is missing between ``times[k - 1]`` and ``times[k]``.
 
     Each side's interval comes from the narrower of its two nearest spacings, so one outage
     next to the gap cannot widen it. At a window edge where one side has no spacing, a
     confirmed transition to a narrower interval two steps away does not narrow a consecutive
-    UTC-grid pair at the edge. Stamps are snapped down to the wider side's UTC grid (OKX
-    executes some settlements late) and must be on consecutive grid points. Where the two
-    sides differ the interval is changing, and the gap may not exceed the wider one."""
+    UTC-grid pair at the edge. At the live tail (``k == len(times) - 1``), an optional
+    venue-declared ``upcoming_schedule`` matching ``times[k]`` may confirm a single widened
+    consecutive UTC-grid pair before the second widened settlement occurs. Stamps are snapped
+    down to the wider side's UTC grid (OKX executes some settlements late) and must be on
+    consecutive grid points. Where the two sides differ the interval is changing, and the gap
+    may not exceed the wider one."""
     before, after = _side_interval(times, (k - 2, k - 1)), _side_interval(times, (k + 1, k + 2))
     if before is None and after is not None:
         after = _boundary_transition_interval(times, k, 1) or after
     elif after is None and before is not None:
         before = _boundary_transition_interval(times, k, -1) or before
+        if k == len(times) - 1:
+            after = _upcoming_tail_interval(times, k, upcoming_schedule)
     sides = [side for side in (before, after) if side is not None] or [_INTERVALS[-1]]
     interval = max(sides)
     if (times[k] - _EPOCH) // interval - (times[k - 1] - _EPOCH) // interval > 1:
         return True
-    return min(sides) != interval and times[k] - times[k - 1] > interval + _STAMP_JITTER
+    return (
+        min(sides) != interval
+        and (times[k] - _EPOCH) - (times[k - 1] - _EPOCH) > interval + _STAMP_JITTER
+    )
 
 
 def covers_settlements_through(
@@ -110,12 +198,15 @@ def covers_settlements_through(
     end: datetime,
     *,
     publication_grace: timedelta = timedelta(0),
+    upcoming_schedule: UpcomingFundingSchedule | None = None,
 ) -> bool:
     """Whether ascending ``times`` leave no settlement missing up to ``end``.
 
     Either ``end`` is before the next point of the interval's UTC grid after the last
     settlement at or before it (extended by ``publication_grace`` for an unsettled live
-    boundary), or the next recorded settlement shows that none was missed."""
+    boundary), or the next recorded settlement shows that none was missed, or at the live
+    tail an optional venue-declared ``upcoming_schedule`` matching the last settled timestamp
+    places the next settlement past ``end - publication_grace``."""
     if publication_grace < timedelta(0):
         raise ValueError(f"publication_grace must be non-negative, got {publication_grace}")
     k = bisect_right(times, end)
@@ -124,9 +215,15 @@ def covers_settlements_through(
     shown = _side_interval(times[:k], (k - 2, k - 1))
     interval = _INTERVALS[-1] if shown is None else shown
     due = _EPOCH + ((times[k - 1] - _EPOCH) // interval + 1) * interval
-    return end < due + publication_grace or (
-        k < len(times) and not is_missing_settlement_gap(times, k)
-    )
+    if end < due + publication_grace:
+        return True
+    if k < len(times):
+        return not is_missing_settlement_gap(times, k, upcoming_schedule=upcoming_schedule)
+    matched = _matching_upcoming_schedule(times[k - 1], upcoming_schedule)
+    if matched is None:
+        return False
+    next_due, _ = matched
+    return end < next_due + publication_grace
 
 
 def settlements_covering(
@@ -134,15 +231,22 @@ def settlements_covering(
     end: datetime,
     *,
     publication_grace: timedelta = timedelta(0),
+    upcoming_schedule: UpcomingFundingSchedule | None = None,
 ) -> int:
     """How many leading ``times`` a window ending at ``end`` needs, 0 when they do not cover it:
     those at or before ``end``, plus the next one when only it shows none was missed."""
-    if not covers_settlements_through(times, end, publication_grace=publication_grace):
+    if not covers_settlements_through(
+        times,
+        end,
+        publication_grace=publication_grace,
+        upcoming_schedule=upcoming_schedule,
+    ):
         return 0
     k = bisect_right(times, end)
     return (
         k
-        if covers_settlements_through(times[:k], end, publication_grace=publication_grace)
+        if k == len(times)
+        or covers_settlements_through(times[:k], end, publication_grace=publication_grace)
         else k + 1
     )
 
