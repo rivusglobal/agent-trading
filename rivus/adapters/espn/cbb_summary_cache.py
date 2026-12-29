@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 CBB_SUMMARY_CACHE_PREFIX = "espn/cbb/summary/"
 _CBB_SUMMARY_SUFFIX = ".json.gz"
-_ALLOWED_CBB_SUMMARY_KEYS: frozenset[str] = frozenset({"header", "plays"})
+_ALLOWED_CBB_SUMMARY_KEYS: tuple[str, ...] = ("header", "plays")
 _THROTTLE_STATUSES: frozenset[int] = frozenset({403, 429})
 _IDENTITY_ENCODINGS: frozenset[str] = frozenset({"", "identity"})
 _SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,120}$")
@@ -80,7 +80,7 @@ def sanitize_cbb_summary(payload: Mapping[str, object]) -> EspnSummary:
 def encode_cbb_summary_gz(payload: Mapping[str, object]) -> bytes:
     """Sanitize ``payload`` to ``{"header", "plays"}`` and return deterministic gzipped JSON."""
     cleaned = sanitize_cbb_summary(payload)
-    encoded = json.dumps(cleaned, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(cleaned, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return gzip.compress(encoded, mtime=0)
 
 
@@ -95,6 +95,8 @@ def decode_cbb_summary_gz(raw: bytes) -> EspnSummary:
         raise ValueError(
             f"decompressed CBB summary cache payload exceeds {ESPN_NFL_MAX_BODY_BYTES} bytes"
         )
+    if not decompressor.eof or decompressor.unused_data:
+        raise ValueError("truncated or trailing-garbage gzip CBB summary cache payload")
     try:
         parsed = json.loads(decompressed)
     except (ValueError, RecursionError) as exc:

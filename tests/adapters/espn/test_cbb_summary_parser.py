@@ -331,7 +331,8 @@ def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_
             text="Duke Deadball Team Rebound.",
             participants=[],
         ),
-        # Free throws: 1 made, 1 missed -> home FTM=1, FTA=2 (must NOT touch FGA/AST).
+        # Free throws: 1 made (spaceless MadeFreeThrow without pointsAttempted), 1 missed ->
+        # home FTM=1, FTA=2 (must NOT touch FGA/AST).
         _box_play(
             "2025-11-04T23:03:10Z",
             (1, "17:45"),
@@ -341,7 +342,6 @@ def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_
             text="Free throw 1 of 2 made",
             shooting=True,
             scoring=True,
-            points_attempted=1,
             score_value=1,
             participants=[{"athlete": {"id": "p1"}}, {"athlete": {"id": "p2"}}],
         ),

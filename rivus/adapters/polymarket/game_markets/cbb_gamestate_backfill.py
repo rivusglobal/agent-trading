@@ -272,6 +272,7 @@ class _BackfillRuntime:
     backend: StorageBackend
     gs_keys_by_slug: dict[str, set[str]]
     cached_slugs: set[str]
+    seen_slugs: set[str]
     counters: _BackfillCounters
 
 
@@ -360,6 +361,7 @@ def _upgrade_one_cbb_game(
     if fetched_http or not has_cache:
         store_cached_cbb_summary(plan.slug, summary, backend)
     backend.write_bytes(key, parquet_bytes(frame))
+    runtime.gs_keys_by_slug.setdefault(plan.slug, set()).add(key)
     return (len(rows), used_cache, fetched_http)
 
 
@@ -375,7 +377,7 @@ def _process_backfill_chunk(
     matched = [
         game
         for game in sorted(joined.matched, key=lambda g: g.slug)
-        if config.start <= slug_day(game.slug) <= config.end
+        if c_start <= slug_day(game.slug) <= c_end and game.slug not in runtime.seen_slugs
     ]
     if not matched:
         return False
@@ -390,6 +392,7 @@ def _process_backfill_chunk(
     for game in matched:
         if config.limit is not None and counters.attempted >= config.limit:
             return True
+        runtime.seen_slugs.add(game.slug)
         counters.discovered += 1
         counters.attempted += 1
         has_cache = game.slug in runtime.cached_slugs
@@ -469,6 +472,7 @@ def run_cbb_gamestate_backfill(
         backend=backend,
         gs_keys_by_slug=gs_keys_by_slug,
         cached_slugs=cached_slugs,
+        seen_slugs=set(),
         counters=counters,
     )
     for chunk in _date_chunks(config.start, config.end, config.chunk_days):

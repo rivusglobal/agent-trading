@@ -175,6 +175,12 @@ def test_cbb_summary_sanitization_strips_injuries_and_boxscore_and_roundtrips_gz
     with pytest.raises(ValueError, match="corrupt gzip"):
         decode_cbb_summary_gz(b"not-gzip")
 
+    # Truncated gzip (missing CRC32/ISIZE trailer) or trailing garbage must fail loudly.
+    with pytest.raises(ValueError, match="truncated or trailing-garbage"):
+        decode_cbb_summary_gz(gz_bytes[:-8])
+    with pytest.raises(ValueError, match="truncated or trailing-garbage"):
+        decode_cbb_summary_gz(gz_bytes + b"extra")
+
 
 def test_polite_cbb_fetcher_paces_backs_off_sanitizes_and_trips_3_throttle_breaker() -> None:
     cbb = league_spec("cbb")
@@ -414,3 +420,89 @@ def test_cbb_gamestate_backfill_slice_isolation_dry_run_apply_resume_and_45s_fee
     assert summary_fetches == ["401817228"]
 
     _assert_45s_feed_delay_seeding(backend, legacy_is_key, tmp_path, monkeypatch)
+
+
+def test_cbb_gamestate_backfill_multi_chunk_boundary_day_not_double_processed(
+    tmp_path: Path,
+) -> None:
+    """A boundary-day game returned in adjacent 14-day discovery chunks is processed once."""
+    backend = LocalStorageBackend(tmp_path / "cold")
+    boundary_slug = "cbb-tx-duke-2025-11-14"
+
+    def get_json(url: str, params: Mapping[str, str]) -> dict[str, JsonValue] | list[JsonValue]:
+        if url.endswith("/sports"):
+            return [{"sport": "cbb", "series": "10470", "primaryTagId": 101178}]
+        if url.endswith("/events"):
+            if int(params.get("offset", "0")) > 0:
+                return []
+            if params["end_date_min"] <= "2025-11-21T23:00:00Z" <= params["end_date_max"]:
+                return [
+                    {
+                        "id": "99002",
+                        "slug": boundary_slug,
+                        "endDate": "2025-11-21T23:00:00Z",
+                        "closed": True,
+                        "teams": [
+                            {"name": "Texas Longhorns", "alias": None, "ordering": "away"},
+                            {"name": "Duke Blue Devils", "alias": None, "ordering": "home"},
+                        ],
+                        "markets": [],
+                    }
+                ]
+            return []
+        if url.endswith("/scoreboard"):
+            if params.get("dates") == "20251114":
+                return {
+                    "events": [
+                        {
+                            "id": "401817299",
+                            "date": "2025-11-14T23:00Z",
+                            "status": {"type": {"state": "post", "completed": True}},
+                            "competitions": [
+                                {
+                                    "competitors": [
+                                        {
+                                            "homeAway": "home",
+                                            "team": {"displayName": "Duke Blue Devils"},
+                                        },
+                                        {
+                                            "homeAway": "away",
+                                            "team": {"displayName": "Texas Longhorns"},
+                                        },
+                                    ]
+                                }
+                            ],
+                        }
+                    ]
+                }
+            return {"events": []}
+        raise AssertionError(f"unexpected URL {url}")
+
+    fetches: list[str] = []
+
+    def fetch_summary(_league: object, event_id: str) -> EspnSummary:
+        fetches.append(event_id)
+        return cast(EspnSummary, _raw_cbb_summary("2025-11-14T23:05:00Z", "2025-11-15T01:05:00Z"))
+
+    result = run_cbb_gamestate_backfill(
+        CbbGamestateBackfillConfig(
+            start=date(2025, 11, 1),
+            end=date(2025, 11, 28),
+            dry_run=False,
+            force_refresh=True,
+            chunk_days=14,
+        ),
+        ports=CbbGamestateBackfillPorts(
+            get_json=get_json,
+            backend=lambda: backend,
+            fetch_summary=fetch_summary,
+            sleep=lambda _s: None,
+        ),
+    )
+    assert (result.discovered, result.produced, result.http_fetched, result.cache_hits) == (
+        1,
+        1,
+        1,
+        0,
+    )
+    assert fetches == ["401817299"]

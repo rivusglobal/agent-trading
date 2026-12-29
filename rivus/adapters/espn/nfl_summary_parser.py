@@ -989,7 +989,7 @@ def _cbb_shooting_delta(
     score_value = _cbb_opt_points(
         play["scoreValue"] if "scoreValue" in play else None, "scoreValue"
     )
-    if points_attempted == 1 or "free throw" in norm_type:
+    if points_attempted == 1 or "free throw" in norm_type or "freethrow" in norm_type:
         return _CbbBoxscoreDelta(side=side, ftm=1 if made else 0, fta=1)
     is_three = (
         points_attempted == 3
