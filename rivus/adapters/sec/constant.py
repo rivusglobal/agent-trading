@@ -146,12 +146,13 @@ SEC_SIC_FIELD_NAMES: tuple[str, ...] = (
 )
 
 # Provenance strings for FieldClientAvailability rows. Values are sourced point-in-time from
-# each periodic filing's .hdr.sgml header (<ASSIGNED-SIC>); these identifiers stay at their
-# original values until stored series are rebuilt in place.
+# each periodic filing's .hdr.sgml header (<ASSIGNED-SIC>).
 SEC_SIC_FETCH_FIELD_ID: dict[str, str] = {
-    SIC_SECTOR: "submissions.sic // 100 (2-digit SIC major group, stamped on periodic filings)",
-    SIC_INDUSTRY: "submissions.sic // 10 (3-digit SIC industry group, stamped on periodic filings)",
-    SIC_SUBINDUSTRY: "submissions.sic (4-digit SIC code, stamped on periodic filings)",
+    SIC_SECTOR: "hdr.sgml:ASSIGNED-SIC // 100 (2-digit PIT SIC major group, periodic filings)",
+    SIC_INDUSTRY: (
+        "hdr.sgml:ASSIGNED-SIC // 10 (3-digit PIT SIC industry group, periodic filings)"
+    ),
+    SIC_SUBINDUSTRY: "hdr.sgml:ASSIGNED-SIC (4-digit PIT SIC code, periodic filings)",
 }
 
 SEC_FORM4_NET_INSIDER_NOTIONAL = "sec_form4_net_insider_notional"
