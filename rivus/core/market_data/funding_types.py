@@ -84,20 +84,90 @@ def _boundary_transition_interval(
     return interval if slots[1] - slots[0] == 1 and slots[2] - slots[1] == 1 else None
 
 
-def is_missing_settlement_gap(times: Sequence[datetime], k: int) -> bool:
+@dataclass(frozen=True)
+class LiveFundingSchedule:
+    """Live venue settlement schedule: latest settled instant and next scheduled instant."""
+
+    prev_settlement: datetime
+    next_settlement: datetime
+
+
+def _validate_live_schedule(
+    live_schedule: LiveFundingSchedule,
+) -> tuple[datetime, datetime, timedelta] | None:
+    prev, nxt = live_schedule.prev_settlement, live_schedule.next_settlement
+    if (
+        prev.tzinfo is None
+        or prev.utcoffset() is None
+        or nxt.tzinfo is None
+        or nxt.utcoffset() is None
+    ):
+        raise ValueError("live_schedule timestamps must be timezone-aware")
+    prev_utc = prev.astimezone(timezone.utc)
+    next_utc = nxt.astimezone(timezone.utc)
+    if next_utc <= prev_utc:
+        return None
+    interval = _classify_interval(next_utc - prev_utc)
+    if (
+        (prev_utc - _EPOCH) % interval > _STAMP_JITTER
+        or (next_utc - _EPOCH) % interval > _STAMP_JITTER
+        or (next_utc - _EPOCH) // interval - (prev_utc - _EPOCH) // interval != 1
+    ):
+        return None
+    prev_grid = _EPOCH + ((prev_utc - _EPOCH) // interval) * interval
+    return prev_grid, prev_grid + interval, interval
+
+
+def _live_trailing_interval(
+    times: Sequence[datetime],
+    k: int,
+    live_schedule: LiveFundingSchedule,
+) -> timedelta | None:
+    validated = _validate_live_schedule(live_schedule)
+    if validated is None:
+        return None
+    prev_grid, _, interval = validated
+    prev_utc = times[k - 1].astimezone(timezone.utc)
+    curr_utc = times[k].astimezone(timezone.utc)
+    anchored = (
+        timedelta(0) <= curr_utc - prev_grid <= _STAMP_JITTER
+        or timedelta(0) <= curr_utc - (prev_grid - interval) <= _STAMP_JITTER
+    )
+    if not anchored:
+        return None
+    if (
+        _classify_interval(curr_utc - prev_utc) != interval
+        or (prev_utc - _EPOCH) % interval > _STAMP_JITTER
+        or (curr_utc - _EPOCH) % interval > _STAMP_JITTER
+        or (curr_utc - _EPOCH) // interval - (prev_utc - _EPOCH) // interval != 1
+    ):
+        return None
+    return interval
+
+
+def is_missing_settlement_gap(
+    times: Sequence[datetime],
+    k: int,
+    *,
+    live_schedule: LiveFundingSchedule | None = None,
+) -> bool:
     """Whether a settlement is missing between ``times[k - 1]`` and ``times[k]``.
 
     Each side's interval comes from the narrower of its two nearest spacings, so one outage
     next to the gap cannot widen it. At a window edge where one side has no spacing, a
     confirmed transition to a narrower interval two steps away does not narrow a consecutive
-    UTC-grid pair at the edge. Stamps are snapped down to the wider side's UTC grid (OKX
-    executes some settlements late) and must be on consecutive grid points. Where the two
+    UTC-grid pair at the edge, and an anchored ``live_schedule`` may witness a single trailing
+    step on the live interval's UTC grid. Stamps are snapped down to the wider side's UTC grid
+    (OKX executes some settlements late) and must be on consecutive grid points. Where the two
     sides differ the interval is changing, and the gap may not exceed the wider one."""
     before, after = _side_interval(times, (k - 2, k - 1)), _side_interval(times, (k + 1, k + 2))
     if before is None and after is not None:
         after = _boundary_transition_interval(times, k, 1) or after
-    elif after is None and before is not None:
-        before = _boundary_transition_interval(times, k, -1) or before
+    elif after is None:
+        if before is not None:
+            before = _boundary_transition_interval(times, k, -1) or before
+        if live_schedule is not None:
+            after = _live_trailing_interval(times, k, live_schedule)
     sides = [side for side in (before, after) if side is not None] or [_INTERVALS[-1]]
     interval = max(sides)
     if (times[k] - _EPOCH) // interval - (times[k - 1] - _EPOCH) // interval > 1:
@@ -110,12 +180,14 @@ def covers_settlements_through(
     end: datetime,
     *,
     publication_grace: timedelta = timedelta(0),
+    live_schedule: LiveFundingSchedule | None = None,
 ) -> bool:
     """Whether ascending ``times`` leave no settlement missing up to ``end``.
 
     Either ``end`` is before the next point of the interval's UTC grid after the last
     settlement at or before it (extended by ``publication_grace`` for an unsettled live
-    boundary), or the next recorded settlement shows that none was missed."""
+    boundary, or anchored to ``live_schedule`` when the venue just changed interval), or the
+    next recorded settlement shows that none was missed."""
     if publication_grace < timedelta(0):
         raise ValueError(f"publication_grace must be non-negative, got {publication_grace}")
     k = bisect_right(times, end)
@@ -124,8 +196,24 @@ def covers_settlements_through(
     shown = _side_interval(times[:k], (k - 2, k - 1))
     interval = _INTERVALS[-1] if shown is None else shown
     due = _EPOCH + ((times[k - 1] - _EPOCH) // interval + 1) * interval
+    if live_schedule is not None:
+        validated = _validate_live_schedule(live_schedule)
+        if validated is not None:
+            prev_grid, next_grid, live_interval = validated
+            last_utc = times[k - 1].astimezone(timezone.utc)
+            end_utc = end.astimezone(timezone.utc)
+            if timedelta(0) <= last_utc - prev_grid <= _STAMP_JITTER:
+                due = next_grid
+            elif (
+                publication_grace > timedelta(0)
+                and prev_grid <= end_utc < prev_grid + publication_grace
+                and timedelta(0) <= last_utc - (prev_grid - live_interval) <= _STAMP_JITTER
+            ):
+                due = prev_grid
+            elif last_utc < prev_grid and prev_grid <= end_utc:
+                due = min(due, prev_grid)
     return end < due + publication_grace or (
-        k < len(times) and not is_missing_settlement_gap(times, k)
+        k < len(times) and not is_missing_settlement_gap(times, k, live_schedule=live_schedule)
     )
 
 
@@ -134,15 +222,20 @@ def settlements_covering(
     end: datetime,
     *,
     publication_grace: timedelta = timedelta(0),
+    live_schedule: LiveFundingSchedule | None = None,
 ) -> int:
     """How many leading ``times`` a window ending at ``end`` needs, 0 when they do not cover it:
     those at or before ``end``, plus the next one when only it shows none was missed."""
-    if not covers_settlements_through(times, end, publication_grace=publication_grace):
+    if not covers_settlements_through(
+        times, end, publication_grace=publication_grace, live_schedule=live_schedule
+    ):
         return 0
     k = bisect_right(times, end)
     return (
         k
-        if covers_settlements_through(times[:k], end, publication_grace=publication_grace)
+        if covers_settlements_through(
+            times[:k], end, publication_grace=publication_grace, live_schedule=live_schedule
+        )
         else k + 1
     )
 

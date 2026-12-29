@@ -14,6 +14,7 @@ from rivus.core.market_data.funding_types import (
     FUNDING_SETTLEMENT_PUBLICATION_GRACE,
     FundingDataMissingError,
     FundingRate,
+    LiveFundingSchedule,
     covers_settlements_through,
     funding_publication_grace_for_window,
     is_missing_settlement_gap,
@@ -508,3 +509,134 @@ def test_covers_settlements_through_boundary_and_window_grace_invariants(
     assert covers_settlements_through(times, end_utc, publication_grace=window_grace) is (
         now_utc < due + grace
     )
+
+
+def test_live_schedule_covers_1h_to_8h_widening_before_and_after_first_8h_settlement() -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+
+    koru_before_first_8h = [at(5), at(6), at(7), at(8)]
+    sched_08_16 = LiveFundingSchedule(prev_settlement=at(8), next_settlement=at(16))
+    assert (
+        covers_settlements_through(koru_before_first_8h, at(9.1), live_schedule=sched_08_16) is True
+    )
+    assert (
+        covers_settlements_through(koru_before_first_8h, at(15.99), live_schedule=sched_08_16)
+        is True
+    )
+    assert settlements_covering(koru_before_first_8h, at(15.99), live_schedule=sched_08_16) == 4
+    assert covers_settlements_through(koru_before_first_8h, at(16), live_schedule=sched_08_16) is (
+        False
+    )
+    assert (
+        covers_settlements_through(
+            koru_before_first_8h, at(16, 10), publication_grace=grace, live_schedule=sched_08_16
+        )
+        is True
+    )
+    assert (
+        covers_settlements_through(
+            koru_before_first_8h, at(16) + grace, publication_grace=grace, live_schedule=sched_08_16
+        )
+        is False
+    )
+
+    sched_16_24 = LiveFundingSchedule(prev_settlement=at(16), next_settlement=at(24))
+    assert (
+        covers_settlements_through(
+            koru_before_first_8h, at(16, 10), publication_grace=grace, live_schedule=sched_16_24
+        )
+        is True
+    )
+    assert (
+        covers_settlements_through(
+            koru_before_first_8h, at(16) + grace, publication_grace=grace, live_schedule=sched_16_24
+        )
+        is False
+    )
+    assert covers_settlements_through(
+        koru_before_first_8h, at(15.5), live_schedule=sched_16_24
+    ) is (False)
+
+    samsung_after_first_8h = [at(-2), at(-1), at(0), at(8)]
+    assert not any(
+        is_missing_settlement_gap(samsung_after_first_8h, k, live_schedule=sched_08_16)
+        for k in range(1, len(samsung_after_first_8h))
+    )
+    assert (
+        covers_settlements_through(samsung_after_first_8h, at(9.1), live_schedule=sched_08_16)
+        is True
+    )
+    assert settlements_covering(samsung_after_first_8h, at(15.99), live_schedule=sched_08_16) == 4
+
+    koru_after_first_8h = [at(6), at(7), at(8), at(16)]
+    assert not any(
+        is_missing_settlement_gap(koru_after_first_8h, k, live_schedule=sched_16_24)
+        for k in range(1, len(koru_after_first_8h))
+    )
+    assert (
+        covers_settlements_through(koru_after_first_8h, at(18.1), live_schedule=sched_16_24) is True
+    )
+    assert settlements_covering(koru_after_first_8h, at(18.1), live_schedule=sched_16_24) == 4
+
+    assert not is_missing_settlement_gap(
+        [at(2), at(3), at(4), at(8)],
+        3,
+        live_schedule=LiveFundingSchedule(prev_settlement=at(8), next_settlement=at(12)),
+    )
+    assert not is_missing_settlement_gap(
+        [at(0), at(4), at(8), at(16, 300)],
+        3,
+        live_schedule=sched_16_24,
+    )
+
+
+def test_live_schedule_negative_controls_fail_loudly() -> None:
+    grace = FUNDING_SETTLEMENT_PUBLICATION_GRACE
+    sched_08_16 = LiveFundingSchedule(prev_settlement=at(8), next_settlement=at(16))
+    sched_16_24 = LiveFundingSchedule(prev_settlement=at(16), next_settlement=at(24))
+    sched_08_09 = LiveFundingSchedule(prev_settlement=at(8), next_settlement=at(9))
+
+    assert is_missing_settlement_gap([at(5), at(6), at(8)], 2, live_schedule=sched_08_09)
+    assert is_missing_settlement_gap([at(5), at(6), at(8)], 2, live_schedule=sched_08_16)
+    assert is_missing_settlement_gap([at(-2), at(-1), at(0), at(16)], 3, live_schedule=sched_16_24)
+    assert is_missing_settlement_gap([at(0), at(16)], 1, live_schedule=sched_16_24)
+    assert is_missing_settlement_gap([at(-2), at(-1), at(8)], 2, live_schedule=sched_08_16)
+    assert is_missing_settlement_gap(
+        [at(-2), at(-1), at(0), at(8, 301)], 3, live_schedule=sched_08_16
+    )
+    assert is_missing_settlement_gap(
+        [at(-2), at(-1), at(0), at(8, -1)], 3, live_schedule=sched_08_16
+    )
+
+    stale_00_08 = LiveFundingSchedule(prev_settlement=at(0), next_settlement=at(8))
+    assert is_missing_settlement_gap([at(-2), at(-1), at(0), at(8)], 3, live_schedule=stale_00_08)
+    assert (
+        covers_settlements_through([at(6), at(7), at(8)], at(9.1), live_schedule=stale_00_08)
+        is False
+    )
+
+    sched_09_10 = LiveFundingSchedule(prev_settlement=at(9), next_settlement=at(10))
+    assert (
+        covers_settlements_through(
+            [at(0), at(8)], at(9.5), publication_grace=grace, live_schedule=sched_09_10
+        )
+        is False
+    )
+
+    for bad in (
+        LiveFundingSchedule(prev_settlement=at(8), next_settlement=at(24)),
+        LiveFundingSchedule(prev_settlement=at(7), next_settlement=at(15)),
+        LiveFundingSchedule(prev_settlement=at(8), next_settlement=at(14)),
+        LiveFundingSchedule(prev_settlement=at(16), next_settlement=at(8)),
+    ):
+        assert covers_settlements_through([at(6), at(7), at(8)], at(10), live_schedule=bad) is False
+        assert is_missing_settlement_gap([at(-2), at(-1), at(0), at(8)], 3, live_schedule=bad)
+
+    naive = LiveFundingSchedule(
+        prev_settlement=datetime(2024, 1, 1, 8, 0),
+        next_settlement=datetime(2024, 1, 1, 16, 0),
+    )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        covers_settlements_through([at(6), at(7), at(8)], at(9), live_schedule=naive)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        is_missing_settlement_gap([at(-2), at(-1), at(0), at(8)], 3, live_schedule=naive)
