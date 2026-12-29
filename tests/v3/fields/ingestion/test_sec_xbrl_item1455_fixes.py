@@ -756,14 +756,26 @@ def test_ppl_wholly_owned_net_income_over_total_equity_builds_when_nci_absent_or
 
 
 def test_wholly_owned_roe_refused_when_current_or_comparative_filing_shows_nonzero_nci() -> None:
-    # Non-zero MinorityInterest on the period refuses (NetIncomeLoss, SE_NCI).
+    # Non-zero MinorityInterest on the period refuses unadjusted (NetIncomeLoss, SE_NCI)
+    # and instead derives exact same-filing parent equity (SE_NCI - MinorityInterest).
     facts_current_nci: dict[str, list[SecFactEntry]] = {
         _NI: [_cf_entry(900e6, "2025-12-31", "2026-02-16", start="2025-01-01", form="10-K")],
         _SE_NCI: [_cf_entry(14_000e6, "2025-12-31", "2026-02-16", form="10-K")],
         _NCI: [_cf_entry(250e6, "2025-12-31", "2026-02-16", form="10-K")],
     }
     rec = xbrl_job.build_period_record(facts_current_nci, "us_equity:MIX", "2025-12-31")
-    assert rec is None or rec.roe is None
+    assert rec is not None
+    assert rec.roe == pytest.approx(900e6 / (14_000e6 - 250e6))
+
+    # Comparative-only non-zero MinorityInterest still refuses wholly-owned (NetIncomeLoss, SE_NCI)
+    # without inventing a current-period MinorityInterest figure.
+    facts_comparative_nci: dict[str, list[SecFactEntry]] = {
+        _NI: [_cf_entry(900e6, "2025-12-31", "2026-02-16", start="2025-01-01", form="10-K")],
+        _SE_NCI: [_cf_entry(14_000e6, "2025-12-31", "2026-02-16", form="10-K")],
+        _NCI: [_cf_entry(250e6, "2024-12-31", "2026-02-16", form="10-K")],
+    }
+    comp_rec = xbrl_job.build_period_record(facts_comparative_nci, "us_equity:COMP", "2025-12-31")
+    assert comp_rec is None or comp_rec.roe is None
 
     # Non-zero MinorityInterest filed AFTER the period's filing date must NOT cause lookahead.
     facts_future_nci: dict[str, list[SecFactEntry]] = {
