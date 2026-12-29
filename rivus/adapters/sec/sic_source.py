@@ -38,17 +38,17 @@ _SEC_SIC_DAILY_MAX_WINDOW_DAYS = 120
 
 _SEC_SIC_FIELD_DESCRIPTIONS: dict[str, str] = {
     SIC_SECTOR: (
-        "Two-digit SIC major group (35 for SIC 3571) from SEC EDGAR periodic filing "
-        "(.hdr.sgml) headers (3571 is Electronic Computers), for grouping or neutralizing by "
-        "industry. Updated with each 10-Q, 10-K or 20-F filing and carried forward."
+        "Two-digit SIC major group (35 for SIC 3571) from SEC EDGAR periodic filing headers "
+        "(3571 is Electronic Computers), for grouping or neutralizing by industry. Updated with "
+        "each 10-Q, 10-K or 20-F filing and carried forward."
     ),
     SIC_INDUSTRY: (
-        "Three-digit SIC industry group (357 for SIC 3571) from SEC EDGAR periodic filing "
-        "(.hdr.sgml) headers (3571 is Electronic Computers), for grouping or neutralizing by "
-        "industry. Updated with each 10-Q, 10-K or 20-F filing and carried forward."
+        "Three-digit SIC industry group (357 for SIC 3571) from SEC EDGAR periodic filing headers "
+        "(3571 is Electronic Computers), for grouping or neutralizing by industry. Updated with "
+        "each 10-Q, 10-K or 20-F filing and carried forward."
     ),
     SIC_SUBINDUSTRY: (
-        "Four-digit SIC industry code from SEC EDGAR periodic filing (.hdr.sgml) headers "
+        "Four-digit SIC industry code from SEC EDGAR periodic filing headers "
         "(3571 is Electronic Computers), for grouping or neutralizing by industry. Updated with "
         "each 10-Q, 10-K or 20-F filing and carried forward."
     ),
