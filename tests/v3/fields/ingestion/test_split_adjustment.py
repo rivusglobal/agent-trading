@@ -19,6 +19,7 @@ from rivus.adapters.polygon.fundamentals_source import polygon_field_definitions
 from rivus.adapters.sec.sec_13f_source import sec_13f_field_definitions
 from rivus.adapters.sec.xbrl_source import xbrl_field_definitions
 from rivus.adapters.tiingo.adapter import _split_adjusted_daily_bars
+from rivus.core.contracts.portfolio import Portfolio
 from rivus.core.market_data.bars import provider
 from rivus.core.market_data.bars.bar_builder import Bar, Frequency
 from rivus.core.market_data.bars.provider import (
@@ -31,7 +32,12 @@ from rivus.core.market_data.bars.sources.us_equity_bar_source import (
     YFINANCE_EQUITY,
 )
 from rivus.core.market_data.client import Bar as MarketDataBar
-from rivus.core.market_data.fields.data_context import DataContext
+from rivus.core.market_data.fields.constant import FIELD_CACHE_ROOT_ENV
+from rivus.core.market_data.fields.data_context import (
+    DataContext,
+    read_field_or_none,
+    read_raw_field_or_empty,
+)
 from rivus.core.market_data.fields.field.store import (
     FieldSeriesPolicy,
     FieldStore,
@@ -54,6 +60,11 @@ from rivus.core.market_data.hooks.live_fetch_hook import BAR_NO_BACKFILL_ENV
 from rivus.core.market_data.series.identity import SeriesId
 from rivus.core.market_data.trading_calendar import MarketCalendar
 from rivus.core.research.features.bar.grid import BarGrid
+from rivus.core.strategies.pipeline.trading_intent import TradingIntent
+from rivus.core.trading.engine.config import EngineConfig
+from rivus.core.trading.engine.execution.adapter import SimulatedAdapter
+from rivus.core.trading.engine.run_spec import RunSpec
+from rivus.core.trading.engine.trading_engine import EngineAttachments, TradingEngine
 
 _ID = "tiingo_iex:NVDA"
 _UNFACTORED = "alpaca_equity:NVDA"
@@ -667,4 +678,280 @@ def test_weekend_bar_end_instant_and_holiday_session_do_not_false_flag_tail(tmp_
     assert math.isnan(ctx_missing_tue.get_field(_ID, _FIELD, 1)[0])
     assert {(e["instrument_id"], e["reason"]) for e in ctx_missing_tue.field_coverage_events()} == {
         (_ID, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+
+def test_intraday_1h_grid_with_staged_1d_reference_bars_serves_all_split_xbrl_fields(
+    tmp_path: Path,
+) -> None:
+    staged_store, universe = _stage_pre_bar_split_fixture(tmp_path)
+    amt, _agilent, _aapl, nvda = universe.full_instruments
+    hourly_grid = BarGrid(Frequency.H_1, MarketCalendar.CONTINUOUS)
+    ctx = DataContext(
+        timestamp=datetime(2024, 7, 15, 20, tzinfo=timezone.utc),
+        universe=universe,
+        _store=staged_store,
+        bar_grid=hourly_grid,
+        _served_bar_grids=frozenset({"1h", "1d"}),
+    )
+
+    for fname in ("xbrl_book_value_ps", "xbrl_cfo_ps", "xbrl_sales_ps"):
+        assert [o.value for o in ctx.get_raw_field(nvda, fname, window=1)] == pytest.approx([10.0])
+        assert [o.value for o in read_raw_field_or_empty(ctx, nvda, fname, window=1)] == (
+            pytest.approx([10.0])
+        )
+        assert ctx.get_field(nvda, fname, 3) == pytest.approx([10.0, 10.0, 10.0])
+        assert read_field_or_none(ctx, nvda, fname, 3) == pytest.approx([10.0, 10.0, 10.0])
+
+    assert [o.value for o in ctx.get_raw_field(nvda, "xbrl_shares_outstanding", window=1)] == (
+        pytest.approx([1000.0])
+    )
+    assert ctx.get_field(nvda, "xbrl_shares_outstanding", 3) == pytest.approx(
+        [1000.0, 1000.0, 1000.0]
+    )
+    assert [o.value for o in ctx.get_raw_field(amt, "xbrl_cfo_ps", window=2)] == pytest.approx(
+        [80.0, 120.0]
+    )
+    assert ctx.field_coverage_events() == []
+
+    # An unfactored prefix or instrument absent from split_factors.json still fails closed.
+    missing_id = "us_equity:NVDA"
+    for bad_id in (_UNFACTORED, missing_id):
+        assert ctx.get_raw_field(bad_id, "xbrl_cfo_ps", window=1) == []
+        assert math.isnan(ctx.get_field(bad_id, "xbrl_cfo_ps", 1)[0])
+    assert {(e["instrument_id"], e["reason"]) for e in ctx.field_coverage_events()} == {
+        (_UNFACTORED, "SPLIT_FACTOR_UNKNOWN"),
+        (missing_id, "SPLIT_FACTOR_UNKNOWN"),
+    }
+
+
+def test_intraday_1h_grid_without_1d_reference_bars_preserves_unknown_semantics(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path, _FULL)
+    write_field_series(store, "NVDA", "xbrl_cfo_ps", [FieldObservation(_at(5, 29), 50.0)])
+    write_field_series(store, "NVDA", "xbrl_sales_ps", [FieldObservation(_at(5, 29), 200.0)])
+    write_field_series(
+        store, "NVDA", "xbrl_shares_outstanding", [FieldObservation(_at(5, 29), 2_400_000_000.0)]
+    )
+    write_field_series(store, "NVDA", "xbrl_roe", [FieldObservation(_at(5, 29), 0.45)])
+    ctx = DataContext(
+        timestamp=_at(9, 1),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=BarGrid(Frequency.H_1, MarketCalendar.CONTINUOUS),
+        _served_bar_grids=frozenset({"1h"}),
+    )
+
+    for fname in _XBRL_SPLIT_FIELDS:
+        assert ctx.get_raw_field(_ID, fname) == []
+        assert read_raw_field_or_empty(ctx, _ID, fname) == []
+        assert [math.isnan(v) for v in ctx.get_field(_ID, fname, 2)] == [True, True]
+        aligned = read_field_or_none(ctx, _ID, fname, 2)
+        assert aligned is not None and [math.isnan(v) for v in aligned] == [True, True]
+
+    assert [o.value for o in ctx.get_raw_field(_ID, "xbrl_roe")] == pytest.approx([0.45])
+    assert ctx.get_field(_ID, "xbrl_roe", 2) == pytest.approx([0.45, 0.45])
+    assert {
+        (e["instrument_id"], e["field_name"], e["reason"]) for e in ctx.field_coverage_events()
+    } == {(_ID, fname, "SPLIT_FACTOR_UNKNOWN") for fname in _XBRL_SPLIT_FIELDS}
+
+
+def test_intraday_1h_ex_split_boundary_is_strictly_causal_with_no_lookahead(
+    tmp_path: Path,
+) -> None:
+    hourly_grid = BarGrid(Frequency.H_1, MarketCalendar.CONTINUOUS)
+    served = frozenset({"1h", "1d"})
+    nvda_id = "us_equity:NVDA"
+    pre_filing = datetime(2024, 5, 29, 20, tzinfo=timezone.utc)
+    ex_split_filing = datetime(2024, 6, 10, 16, tzinfo=timezone.utc)
+    history = _DatedFactorHistory(
+        {
+            nvda_id: _daily_range(
+                date(2024, 5, 1),
+                date(2024, 6, 20),
+                lambda d: 10.0 if d < _SPLIT else 1.0,
+            )
+        }
+    )
+    store = FieldStore(
+        {d.name: d for d in xbrl_field_definitions()},
+        location=FieldStoreLocation(root=tmp_path / "full"),
+        policy=FieldSeriesPolicy(
+            bar_provider=history, frozen_history=True, carry_route=CarryRoute.ENGINE
+        ),
+    )
+    write_field_series(
+        store,
+        "NVDA",
+        "xbrl_cfo_ps",
+        [FieldObservation(pre_filing, 50.0), FieldObservation(ex_split_filing, 5.5)],
+    )
+    write_field_series(
+        store,
+        "NVDA",
+        "xbrl_shares_outstanding",
+        [
+            FieldObservation(pre_filing, 2_400_000_000.0),
+            FieldObservation(ex_split_filing, 24_200_000_000.0),
+        ],
+    )
+
+    # Pre-split Friday: ratio matches split-adjusted 1h close ($1100 / 10 = $110).
+    pre_ctx = DataContext(
+        timestamp=datetime(2024, 6, 7, 19, tzinfo=timezone.utc),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=hourly_grid,
+        _served_bar_grids=served,
+    )
+    (pre_cfo,) = [o.value for o in pre_ctx.get_raw_field(nvda_id, "xbrl_cfo_ps")]
+    assert pre_cfo / 110.0 == pytest.approx(50.0 / 1100.0)
+    assert [o.value for o in pre_ctx.get_raw_field(nvda_id, "xbrl_shares_outstanding")] == (
+        pytest.approx([24_000_000_000.0])
+    )
+    assert pre_ctx.field_coverage_events() == []
+
+    # Ex-split Monday 15:00 UTC (1h before the 16:00 filing): zero filing lookahead.
+    before_filing_ctx = DataContext(
+        timestamp=datetime(2024, 6, 10, 15, tzinfo=timezone.utc),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=hourly_grid,
+        _served_bar_grids=served,
+    )
+    assert [o.value for o in before_filing_ctx.get_raw_field(nvda_id, "xbrl_cfo_ps")] == (
+        pytest.approx([5.0])
+    )
+    assert before_filing_ctx.get_field(nvda_id, "xbrl_cfo_ps", 2) == pytest.approx([5.0, 5.0])
+    assert before_filing_ctx.field_coverage_events() == []
+
+    # At 16:00 UTC: post-split filing arrives on its exact slot; share ratio across split is causal.
+    at_filing_ctx = DataContext(
+        timestamp=ex_split_filing,
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=hourly_grid,
+        _served_bar_grids=served,
+    )
+    assert [o.value for o in at_filing_ctx.get_raw_field(nvda_id, "xbrl_cfo_ps")] == (
+        pytest.approx([5.0, 5.5])
+    )
+    assert at_filing_ctx.get_field(nvda_id, "xbrl_cfo_ps", 2) == pytest.approx([5.0, 5.5])
+    shares = [o.value for o in at_filing_ctx.get_raw_field(nvda_id, "xbrl_shares_outstanding")]
+    assert shares == pytest.approx([24_000_000_000.0, 24_200_000_000.0])
+    assert shares[1] / shares[0] == pytest.approx(24.2 / 24.0)
+    assert at_filing_ctx.field_coverage_events() == []
+
+    # A split-factor NaN starting on the ex-split session must not leak backward
+    # to Friday or Monday midnight, and must fail closed once Monday's session begins.
+    truncated_history = _DatedFactorHistory(
+        {
+            nvda_id: _daily_range(
+                date(2024, 5, 1),
+                date(2024, 6, 20),
+                lambda d: 10.0 if d < _SPLIT else math.nan,
+            )
+        }
+    )
+    truncated_store = FieldStore(
+        {d.name: d for d in xbrl_field_definitions()},
+        location=FieldStoreLocation(root=tmp_path / "truncated"),
+        policy=FieldSeriesPolicy(
+            bar_provider=truncated_history, frozen_history=True, carry_route=CarryRoute.ENGINE
+        ),
+    )
+    write_field_series(truncated_store, "NVDA", "xbrl_cfo_ps", [FieldObservation(pre_filing, 50.0)])
+
+    for pre_session_ts in (
+        datetime(2024, 6, 7, 19, tzinfo=timezone.utc),
+        datetime(2024, 6, 10, 0, tzinfo=timezone.utc),
+    ):
+        ok_ctx = DataContext(
+            timestamp=pre_session_ts,
+            universe=cast(ResolvedUniverse, None),
+            _store=truncated_store,
+            bar_grid=hourly_grid,
+            _served_bar_grids=served,
+        )
+        assert [o.value for o in ok_ctx.get_raw_field(nvda_id, "xbrl_cfo_ps")] == pytest.approx(
+            [5.0]
+        )
+        assert ok_ctx.get_field(nvda_id, "xbrl_cfo_ps", 2) == pytest.approx([5.0, 5.0])
+        assert ok_ctx.field_coverage_events() == []
+
+    ex_session_ctx = DataContext(
+        timestamp=datetime(2024, 6, 10, 14, tzinfo=timezone.utc),
+        universe=cast(ResolvedUniverse, None),
+        _store=truncated_store,
+        bar_grid=hourly_grid,
+        _served_bar_grids=served,
+    )
+    assert ex_session_ctx.get_raw_field(nvda_id, "xbrl_cfo_ps") == []
+    assert [math.isnan(v) for v in ex_session_ctx.get_field(nvda_id, "xbrl_cfo_ps", 2)] == [
+        True,
+        True,
+    ]
+    assert {(e["instrument_id"], e["reason"]) for e in ex_session_ctx.field_coverage_events()} == {
+        (nvda_id, "SPLIT_FACTOR_UNKNOWN")
+    }
+
+
+def test_trading_engine_1h_with_staged_1d_bars_builds_daily_basis_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staged_root = tmp_path / "field_cache"
+    nvda_id = "us_equity:NVDA"
+    defs = {d.name: d for d in xbrl_field_definitions()}
+    seed_store = FieldStore(defs, location=FieldStoreLocation(root=staged_root))
+    write_field_series(seed_store, "NVDA", "xbrl_cfo_ps", [FieldObservation(_at(5, 29), 50.0)])
+    write_field_series(
+        seed_store,
+        "NVDA",
+        "xbrl_shares_outstanding",
+        [FieldObservation(_at(5, 29), 2_400_000_000.0)],
+    )
+    history = _DatedFactorHistory(
+        {
+            nvda_id: _daily_range(
+                date(2024, 5, 1),
+                date(2024, 9, 1),
+                lambda d: 10.0 if d < _SPLIT else 1.0,
+            )
+        }
+    )
+    write_split_factors(staged_root, history, [nvda_id])
+    monkeypatch.setenv(FIELD_CACHE_ROOT_ENV, str(staged_root))
+
+    class _NoopStrategy:
+        def target_intents(self, ctx: DataContext, portfolio: Portfolio) -> list[TradingIntent]:
+            return []
+
+    engine_with_1d = TradingEngine(
+        strategy=_NoopStrategy(),
+        execution_adapter=SimulatedAdapter(),
+        config=EngineConfig(primary_frequency="1h", frequencies=["1h", "1d"]),
+        attachments=EngineAttachments(run_spec=RunSpec(effective_fields=defs)),
+    )
+    ctx_with_1d = engine_with_1d._build_data_context(datetime(2024, 7, 15, 20, tzinfo=timezone.utc))
+    assert [o.value for o in ctx_with_1d.get_raw_field(nvda_id, "xbrl_cfo_ps")] == pytest.approx(
+        [5.0]
+    )
+    assert [
+        o.value for o in ctx_with_1d.get_raw_field(nvda_id, "xbrl_shares_outstanding")
+    ] == pytest.approx([24_000_000_000.0])
+    assert ctx_with_1d.get_field(nvda_id, "xbrl_cfo_ps", 2) == pytest.approx([5.0, 5.0])
+    assert ctx_with_1d.field_coverage_events() == []
+
+    engine_1h_only = TradingEngine(
+        strategy=_NoopStrategy(),
+        execution_adapter=SimulatedAdapter(),
+        config=EngineConfig(primary_frequency="1h", frequencies=["1h"]),
+        attachments=EngineAttachments(run_spec=RunSpec(effective_fields=defs)),
+    )
+    ctx_1h_only = engine_1h_only._build_data_context(datetime(2024, 7, 15, 20, tzinfo=timezone.utc))
+    assert ctx_1h_only.get_raw_field(nvda_id, "xbrl_cfo_ps") == []
+    assert [math.isnan(v) for v in ctx_1h_only.get_field(nvda_id, "xbrl_cfo_ps", 2)] == [True, True]
+    assert {(e["instrument_id"], e["reason"]) for e in ctx_1h_only.field_coverage_events()} == {
+        (nvda_id, "SPLIT_FACTOR_UNKNOWN")
     }

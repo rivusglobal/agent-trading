@@ -54,7 +54,10 @@ from rivus.core.market_data.fields.ingestion.informational_wallet_positions impo
 from rivus.core.market_data.fields.ingestion.wallet.positions_baseline import (
     activation_relative_snapshot,
 )
-from rivus.core.market_data.fields.split_adjustment import off_share_basis
+from rivus.core.market_data.fields.split_adjustment import (
+    off_share_basis,
+    share_basis_frequency,
+)
 from rivus.core.market_data.fields.types import ResolvedUniverse
 from rivus.core.market_data.fields.unserved_bar_grid_error import UnservedBarGridError
 from rivus.core.market_data.trading_calendar import (
@@ -318,10 +321,22 @@ class DataContext:
                 exc.name, instrument_id, self._reference_instrument_ids
             ) from exc
 
+    def _share_basis_frequency(self) -> str:
+        return share_basis_frequency(self.bar_grid.bar_frequency.value, self._served_bar_grids)
+
+    def _read_aligned(self, instrument_id: str, name: str, lookback: int) -> list[float]:
+        if self._share_basis_frequency() != self.bar_grid.bar_frequency.value:
+            return self._store.read_aligned_on_daily_basis(
+                instrument_id, name, lookback, self.bar_grid, asof=self.timestamp
+            )
+        return self._store.read_aligned(
+            instrument_id, name, lookback, self.bar_grid, asof=self.timestamp
+        )
+
     def _record_split_factor_skip_if_unknown(
         self, instrument_id: str, name: str, shape: FieldReadShape
     ) -> None:
-        frequency = self.bar_grid.bar_frequency.value
+        frequency = self._share_basis_frequency()
         if self._store.split_factor_unknown(instrument_id, name, self.timestamp, frequency):
             self._record_skip(
                 name,
@@ -405,9 +420,7 @@ class DataContext:
             instrument_id,
             name,
             shape,
-            lambda: self._store.read_aligned(
-                instrument_id, name, lookback, self.bar_grid, asof=self.timestamp
-            ),
+            lambda: self._read_aligned(instrument_id, name, lookback),
         )
 
     def lookback_window(self, instrument_id: str, asof: datetime) -> tuple[BarGrid, datetime]:
@@ -437,7 +450,7 @@ class DataContext:
         As-of ``self.timestamp``; ``window`` bounds the number of trailing
         observations returned (``None`` = all as-of observations).
         """
-        off_basis = off_share_basis(name, self.bar_grid.bar_frequency.value)
+        off_basis = off_share_basis(name, self._share_basis_frequency())
         return self._guarded_read(
             instrument_id,
             name,
@@ -603,9 +616,7 @@ def read_field_or_none(
         instrument_id,
         name,
         shape,
-        lambda: ctx._store.read_aligned(
-            instrument_id, name, lookback, ctx.bar_grid, asof=ctx.timestamp
-        ),
+        lambda: ctx._read_aligned(instrument_id, name, lookback),
     )
 
 
@@ -613,7 +624,7 @@ def read_raw_field_or_empty(
     ctx: DataContext, instrument_id: str, name: str, window: int | None = None
 ) -> list[FieldObservation]:
     """Internal non-raising twin of :meth:`DataContext.get_raw_field`."""
-    off_basis = off_share_basis(name, ctx.bar_grid.bar_frequency.value)
+    off_basis = off_share_basis(name, ctx._share_basis_frequency())
     result = ctx._guarded_read_or_none(
         instrument_id,
         name,
