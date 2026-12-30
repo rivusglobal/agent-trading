@@ -16,7 +16,16 @@ import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import (
+    ROUND_CEILING,
+    ROUND_FLOOR,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    Underflow,
+    localcontext,
+)
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NoReturn, Optional
 from urllib.parse import urlencode
@@ -317,10 +326,54 @@ def _base_coin(instrument_id: str) -> str:
     return parse_instrument_id(instrument_id)[2].split("-")[0]
 
 
+def _parse_positive_venue_decimal(raw: object, okx_inst_id: str, field: str) -> Decimal:
+    if not isinstance(raw, str):
+        raise OKXApiError(f"instrument {okx_inst_id} has non-string {field}={raw!r}")
+    text = raw.strip()
+    if not text or "_" in text:
+        raise OKXApiError(f"instrument {okx_inst_id} has invalid {field}={raw!r}")
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise OKXApiError(f"instrument {okx_inst_id} has unparseable {field}={raw!r}") from exc
+    if not value.is_finite() or value <= 0:
+        raise OKXApiError(
+            f"instrument {okx_inst_id} has non-positive or non-finite {field}={raw!r}"
+        )
+    return value
+
+
+def _require_decimal(value: object, name: str, *, allow_zero: bool) -> Decimal:
+    if not isinstance(value, Decimal):
+        raise TypeError(f"{name} must be a Decimal, got {type(value).__name__}")
+    if not value.is_finite():
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if value < 0 or (not allow_zero and value == 0):
+        bound = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be {bound}, got {value!r}")
+    return value
+
+
 def _floor_to_lot(quantity: Decimal, lot_sz: Decimal) -> Decimal:
     """Whole lots, never rounded up, so an order is never larger than intended. ``//`` would send
     0.5 as ``0.5000``."""
-    return (quantity / lot_sz).to_integral_value(rounding=ROUND_FLOOR) * lot_sz
+    qty = _require_decimal(quantity, "quantity", allow_zero=True)
+    lot = _require_decimal(lot_sz, "lot_sz", allow_zero=False)
+    prec = max(28, len(qty.as_tuple().digits), len(lot.as_tuple().digits)) + 16
+    try:
+        with localcontext() as ctx:
+            ctx.prec = prec
+            ctx.rounding = ROUND_FLOOR
+            lots = (qty / lot).to_integral_value(rounding=ROUND_FLOOR)
+            ctx.prec = max(prec, len(lots.as_tuple().digits) + len(lot.as_tuple().digits) + 8)
+            result = lots * lot
+    except (InvalidOperation, Overflow, Underflow, DivisionByZero) as exc:
+        raise ValueError(
+            f"Cannot floor quantity={qty} to lot_sz={lot}: arithmetic failure"
+        ) from exc
+    if not result.is_finite() or result < 0 or result > qty:
+        raise ValueError(f"Floored quantity {result} violates bounds for quantity={qty}")
+    return result
 
 
 def _signed_contracts(row: Mapping[str, str]) -> Decimal:
@@ -1272,22 +1325,23 @@ class OKXExchangeAdapter:
                     f"{okx_inst_id} is a {info['ctType']} contract; only linear (coin-sized) "
                     "contracts are supported"
                 )
-            raw_ct_val = info["ctVal"]
-            raw_ct_mult = info["ctMult"] if "ctMult" in info else "1"
+            if "ctVal" not in info or "ctMult" not in info:
+                raise OKXApiError(f"instrument {okx_inst_id} is missing required ctVal or ctMult")
+            ct_val = _parse_positive_venue_decimal(info["ctVal"], okx_inst_id, "ctVal")
+            ct_mult = _parse_positive_venue_decimal(info["ctMult"], okx_inst_id, "ctMult")
             try:
-                ct_val = Decimal(raw_ct_val)
-                ct_mult = Decimal(raw_ct_mult)
-            except InvalidOperation as exc:
+                product = ct_val * ct_mult
+            except (InvalidOperation, Overflow, Underflow) as exc:
                 raise OKXApiError(
-                    f"instrument {okx_inst_id} has unparseable ctVal={raw_ct_val!r} "
-                    f"or ctMult={raw_ct_mult!r}"
+                    f"instrument {okx_inst_id} ctVal*ctMult failed "
+                    f"(ctVal={ct_val}, ctMult={ct_mult})"
                 ) from exc
-            if not ct_val.is_finite() or ct_val <= 0 or not ct_mult.is_finite() or ct_mult <= 0:
+            if not product.is_finite() or product <= 0:
                 raise OKXApiError(
-                    f"instrument {okx_inst_id} has non-positive or non-finite "
-                    f"ctVal={ct_val} / ctMult={ct_mult}"
+                    f"instrument {okx_inst_id} ctVal*ctMult underflowed or is non-finite "
+                    f"(ctVal={ct_val}, ctMult={ct_mult}, product={product})"
                 )
-            normalised["ctVal"] = ct_val * ct_mult
+            normalised["ctVal"] = product
         return normalised
 
     def _get_instrument_info(self, okx_inst_id: str, inst_type: str) -> Dict[str, Decimal]:
@@ -1307,7 +1361,40 @@ class OKXExchangeAdapter:
         """Convert a base-currency quantity to OKX SWAP contracts (``sz``), FLOORED to ``lot_sz``
         (never rounded up into a larger order). ``ct_val`` is base units per contract.
         """
-        return _floor_to_lot(base_qty / ct_val, lot_sz)
+        qty = _require_decimal(base_qty, "base_qty", allow_zero=True)
+        ct = _require_decimal(ct_val, "ct_val", allow_zero=False)
+        lot = _require_decimal(lot_sz, "lot_sz", allow_zero=False)
+        step_digits = len(ct.as_tuple().digits) + len(lot.as_tuple().digits)
+        prec = max(28, len(qty.as_tuple().digits), step_digits) + 16
+        try:
+            with localcontext() as ctx:
+                ctx.prec = prec
+                ctx.rounding = ROUND_FLOOR
+                step_base = ct * lot
+                if not step_base.is_finite() or step_base <= 0:
+                    raise ValueError(
+                        f"Contract lot step ct_val*lot_sz underflowed or is non-finite "
+                        f"(ct_val={ct}, lot_sz={lot})"
+                    )
+                lots = (qty / step_base).to_integral_value(rounding=ROUND_FLOOR)
+                ctx.prec = max(prec, len(lots.as_tuple().digits) + len(lot.as_tuple().digits) + 8)
+                result = lots * lot
+            with localcontext() as verify_ctx:
+                verify_ctx.prec = (
+                    max(28, len(result.as_tuple().digits) + len(ct.as_tuple().digits)) + 8
+                )
+                verify_ctx.rounding = ROUND_CEILING
+                executed_base = result * ct
+        except (InvalidOperation, Overflow, Underflow, DivisionByZero) as exc:
+            raise ValueError(
+                f"Cannot convert base_qty={qty} to contracts (ct_val={ct}, lot_sz={lot})"
+            ) from exc
+        if not result.is_finite() or result < 0 or executed_base > qty:
+            raise ValueError(
+                f"Converted contracts {result} violates bounds for base_qty={qty} "
+                f"(ct_val={ct}, lot_sz={lot})"
+            )
+        return result
 
     def _spot_size(self, order: Order, inst_id: str) -> Decimal:
         """The size to send: a reduce-only sell takes at most the coins no other open order locks,

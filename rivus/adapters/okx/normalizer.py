@@ -100,10 +100,10 @@ class OKXNormalizer:
         """Register OKX instId -> base units per contract (``ctVal * ctMult``)."""
         validated: Dict[str, Decimal] = {}
         for inst_id, size in contract_sizes.items():
-            if not size.is_finite() or size <= 0:
+            if not isinstance(size, Decimal) or not size.is_finite() or size <= 0:
                 raise OkxVolumeUnitError(
                     f"Invalid contract size {size!r} for OKX instId {inst_id!r}: "
-                    "must be finite and positive"
+                    "must be a finite positive Decimal"
                 )
             validated[inst_id] = size
         with self._trade_lock:

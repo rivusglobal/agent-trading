@@ -7,6 +7,7 @@ import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -225,10 +226,42 @@ def test_okx_swap_contract_size_from_instrument_multiplies_ctval_and_ctmult_and_
             "ctVal": "abc",
             "ctMult": "1",
         },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "settleCcy": "USDT",
+            "ctVal": "1_000",
+            "ctMult": "1",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "settleCcy": "USDT",
+            "ctVal": "1e-999999999",
+            "ctMult": "1e-999999999",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "settleCcy": "USDT",
+            "ctVal": "1e999999999",
+            "ctMult": "1e999999999",
+        },
     ]
     for row in bad_rows:
         with pytest.raises(OkxVolumeUnitError):
             okx_swap_contract_size_from_instrument(row)
+
+    for bad_runtime_size in (True, 1.5, "1"):
+        with pytest.raises(OkxVolumeUnitError):
+            okx_trade_base_size(
+                "okx_perp:INTC-USDT-SWAP",
+                Decimal("5"),
+                contract_size=cast(Any, bad_runtime_size),
+            )
+        normalizer = OKXNormalizer()
+        with pytest.raises(OkxVolumeUnitError):
+            normalizer.update_contract_sizes({"INTC-USDT-SWAP": cast(Any, bad_runtime_size)})
 
 
 def test_okx_client_resolves_unmapped_swap_contract_size_and_skips_rest_for_static_symbols(
@@ -390,3 +423,169 @@ def test_exchange_adapter_applies_ctmult_and_fractional_stock_perp_lot_tick_prec
     )
     with pytest.raises(OKXApiError, match="ctMult"):
         bad_mult_adapter._get_instrument_info("BAD-USDT-SWAP", "SWAP")
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1",
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1",
+            "ctMult": None,
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": True,
+            "ctMult": "1",
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1",
+            "ctMult": True,
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1",
+            "ctMult": 1.5,
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1_000",
+            "ctMult": "1",
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1e-999999999",
+            "ctMult": "1e-999999999",
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+        {
+            "instId": "BAD-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1e999999999",
+            "ctMult": "1e999999999",
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        },
+    ],
+)
+def test_exchange_adapter_rejects_malformed_ctval_ctmult_without_caching(
+    bad_row: Mapping[str, object],
+) -> None:
+    adapter = OKXExchangeAdapter(
+        api_key="k",
+        api_secret="s",
+        passphrase="p",
+        connection=OkxConnection(OKX_BASE_URL, 1000),
+        http_client=_StubExchangeSession(bad_row),
+    )
+
+    with pytest.raises(OKXApiError):
+        adapter._get_instrument_info("BAD-USDT-SWAP", "SWAP")
+
+    assert "BAD-USDT-SWAP" not in adapter._instrument_info_cache
+
+
+def test_exchange_adapter_to_contracts_rejects_non_finite_bool_and_never_rounds_up() -> None:
+    session = _StubExchangeSession(
+        {
+            "instId": "INTC-USDT-SWAP",
+            "ctType": "linear",
+            "ctVal": "1",
+            "ctMult": "1",
+            "lotSz": "0.1",
+            "minSz": "0.1",
+            "tickSz": "0.01",
+        }
+    )
+    adapter = OKXExchangeAdapter(
+        api_key="k",
+        api_secret="s",
+        passphrase="p",
+        connection=OkxConnection(OKX_BASE_URL, 1000),
+        http_client=session,
+    )
+
+    for bad_qty in (
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        Decimal("NaN"),
+        Decimal("-1"),
+    ):
+        with pytest.raises(ValueError):
+            adapter._to_contracts(bad_qty, Decimal("1"), Decimal("0.1"))
+
+    for bad_type_qty in (cast(Any, True), cast(Any, 1.5)):
+        with pytest.raises(TypeError):
+            adapter._to_contracts(bad_type_qty, Decimal("1"), Decimal("0.1"))
+
+    with pytest.raises(ValueError):
+        adapter._build_order_payload(
+            Order(
+                order_id="ord-inf",
+                instrument_id="okx_perp:INTC-USDT-SWAP",
+                side="buy",
+                order_type=SignalOrderType.MARKET,
+                quantity=Decimal("Infinity"),
+            ),
+            "INTC-USDT-SWAP",
+        )
+
+    assert adapter._to_contracts(
+        Decimal("0.99999999999999999999999999999"), Decimal("1"), Decimal("1")
+    ) == Decimal("0")
+    assert adapter._to_contracts(
+        Decimal("2"), Decimal("3"), Decimal("0.6666666666666666666666666667")
+    ) == Decimal("0")
+    exact_below = Decimal("0.6666666666666666666666666666")
+    assert adapter._to_contracts(Decimal("2"), Decimal("3"), exact_below) == exact_below
+
+
+@pytest.mark.parametrize("malformed_body", [b"[]", b'{"code": "0", "msg": "", "data": null}'])
+def test_okx_client_rejects_malformed_public_instruments_json_shape(
+    monkeypatch: pytest.MonkeyPatch, malformed_body: bytes
+) -> None:
+    def fake_rest_get(url: str, *, params: dict[str, str], timeout: float) -> requests.Response:
+        response = requests.Response()
+        response.status_code = 200
+        response._content = malformed_body
+        return response
+
+    client = OKXClient()
+    monkeypatch.setattr(client, "_rest_get", fake_rest_get)
+    monkeypatch.setattr(client, "_open_connection", lambda: None)
+
+    with pytest.raises(OkxVolumeUnitError):
+        client.connect(["okx_perp:FUTUREEQ-USDT-SWAP"])

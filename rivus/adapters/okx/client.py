@@ -920,9 +920,17 @@ class OKXClient(MarketDataClient):
                 _parse_retry_after_seconds(response.headers.get("Retry-After")),
             )
         data = response.json()
+        if not isinstance(data, dict):
+            raise OkxVolumeUnitError(
+                f"OKX public instruments returned non-object JSON for {okx_inst_id!r}"
+            )
         if data.get("code") != OKX_CODE_SUCCESS:
             _raise_okx_body_error(data.get("code"), data.get("msg", "unknown error"))
-        rows = data.get("data", [])
+        rows = data.get("data")
+        if not isinstance(rows, list):
+            raise OkxVolumeUnitError(
+                f"OKX public instruments returned non-list data for {okx_inst_id!r}"
+            )
         matching = [
             row for row in rows if isinstance(row, dict) and row.get("instId") == okx_inst_id
         ]

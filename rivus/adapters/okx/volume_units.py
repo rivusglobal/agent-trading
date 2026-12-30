@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow, Underflow
 from typing import Any, Final
 
 import numpy as np
@@ -98,10 +98,13 @@ class OkxVolumeUnitError(BarVolumeUnitError):
 
 
 def _parse_positive_contract_decimal(raw: object, label: str, field: str) -> Decimal:
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
         raise OkxVolumeUnitError(f"OKX instrument {label!r} is missing positive {field}: {raw!r}")
+    text = raw.strip()
+    if not text or "_" in text:
+        raise OkxVolumeUnitError(f"OKX instrument {label!r} has invalid {field}={raw!r}")
     try:
-        value = Decimal(raw.strip())
+        value = Decimal(text)
     except InvalidOperation as exc:
         raise OkxVolumeUnitError(
             f"OKX instrument {label!r} has unparseable {field}={raw!r}"
@@ -136,7 +139,18 @@ def okx_swap_contract_size_from_instrument(instrument_row: Mapping[str, object])
         )
     ct_val = _parse_positive_contract_decimal(instrument_row.get("ctVal"), label, "ctVal")
     ct_mult = _parse_positive_contract_decimal(instrument_row.get("ctMult"), label, "ctMult")
-    return ct_val * ct_mult
+    try:
+        product = ct_val * ct_mult
+    except (InvalidOperation, Overflow, Underflow) as exc:
+        raise OkxVolumeUnitError(
+            f"OKX instrument {label!r} ctVal*ctMult failed (ctVal={ct_val}, ctMult={ct_mult})"
+        ) from exc
+    if not product.is_finite() or product <= 0:
+        raise OkxVolumeUnitError(
+            f"OKX instrument {label!r} ctVal*ctMult underflowed or is non-finite "
+            f"(ctVal={ct_val}, ctMult={ct_mult}, product={product})"
+        )
+    return product
 
 
 def okx_trade_base_size(
@@ -175,10 +189,14 @@ def okx_trade_base_size(
             "USDT-margined coins only; add a measured row before trading this instrument"
         )
     if contract_size is not None:
-        if not contract_size.is_finite() or contract_size <= 0:
+        if (
+            not isinstance(contract_size, Decimal)
+            or not contract_size.is_finite()
+            or contract_size <= 0
+        ):
             raise OkxVolumeUnitError(
-                f"Invalid contract size {contract_size!r} for {instrument_id!r}: must be finite "
-                "and positive"
+                f"Invalid contract size {contract_size!r} for {instrument_id!r}: must be a "
+                "finite positive Decimal"
             )
         return venue_size * contract_size
     if coin not in OKX_CONTRACT_SIZE_BY_SYMBOL:
