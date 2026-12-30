@@ -2440,6 +2440,10 @@ class TradingEngine(
         self._field_health_instruments = tuple(
             sorted({canonicalize_source_id_if_needed(i) for i in spec.field_health_instruments})
         )
+        self._field_health_instruments_by_field = tuple(
+            (name, tuple(sorted({canonicalize_source_id_if_needed(i) for i in scoped})))
+            for name, scoped in spec.field_health_instruments_by_field
+        )
         # Backtest-only: fills the freshly built store with the run's declared gamestate series
         # once, when the store is first built. The seed reads only staged files, never engine
         # state. Stateful checkpoints are unsupported for such a run: ``export_checkpoint_state``
