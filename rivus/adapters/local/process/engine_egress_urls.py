@@ -6,6 +6,9 @@ market-data clients. ``rivus.entry.compose`` installs :data:`ENGINE_EGRESS_URL_S
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
+
 from rivus.adapters.alpaca.constant import (
     ALPACA_LIVE_TRADING_URL,
     ALPACA_PAPER_TRADING_URL,
@@ -27,7 +30,13 @@ from rivus.adapters.databento.constant import VENUE_TIMESERIES_URL
 from rivus.adapters.espn.constant import ESPN_CORE_ODDS_HOST
 from rivus.adapters.espn.descriptor import ESPN_VENUE_ID
 from rivus.adapters.espn.market_data.constant import ESPN_NBA_SCOREBOARD_URL, ESPN_NBA_SUMMARY_URL
+from rivus.adapters.gate.constant import GATE_FUTURES_USDT_BASE_URL
+from rivus.adapters.gate.descriptor import GATE_VENUE_ID
+from rivus.adapters.hyperliquid.constant import HYPERLIQUID_INFO_URL
+from rivus.adapters.hyperliquid.descriptor import HYPERLIQUID_VENUE_ID
 from rivus.adapters.kalshi.descriptor import KALSHI_VENUE_ID
+from rivus.adapters.lighter.constant import LIGHTER_API_BASE_URL
+from rivus.adapters.lighter.descriptor import LIGHTER_VENUE_ID
 from rivus.adapters.massive.constant import MASSIVE_API_BASE_URL
 from rivus.adapters.okx.constant import OKX_REGION_ENDPOINTS
 from rivus.adapters.okx.descriptor import OKX_VENUE_ID
@@ -51,48 +60,54 @@ from rivus.core.contracts.venue.constant import VenueId
 from rivus.core.market_data.hooks.egress_urls_hook import EngineEgressUrlSource
 from rivus.core.trading.live.constant import KALSHI_PRODUCTION_URL
 
-
-def venue_urls(venue: VenueId) -> tuple[str, ...]:
-    """Market-data and, for venues an engine can place live orders through, execution URLs."""
-    if venue == OKX_VENUE_ID:
-        return tuple(
+_VENUE_URLS: Mapping[VenueId, tuple[str, ...]] = MappingProxyType(
+    {
+        OKX_VENUE_ID: tuple(
             url
             for endpoints in OKX_REGION_ENDPOINTS.values()
             for url in (endpoints.websocket_url, endpoints.rest_base_url)
-        )
-    elif venue == BINANCE_VENUE_ID:
-        return (
+        ),
+        BINANCE_VENUE_ID: (
             BINANCE_WEBSOCKET_URL,
             BINANCE_REST_BASE_URL,
             BINANCE_FUTURES_REST_BASE_URL,
-        )
-    elif venue == COINBASE_VENUE_ID:
-        return (
+        ),
+        COINBASE_VENUE_ID: (
             COINBASE_WEBSOCKET_URL,
             COINBASE_REST_API_URL,
-        )
-    elif venue == KALSHI_VENUE_ID:
-        return (KALSHI_PRODUCTION_URL,)
-    elif venue == POLYMARKET_US_VENUE_ID:
-        return (
+        ),
+        KALSHI_VENUE_ID: (KALSHI_PRODUCTION_URL,),
+        POLYMARKET_US_VENUE_ID: (
             POLYMARKET_US_GATEWAY_BASE_URL,
             POLYMARKET_US_API_BASE_URL,
             POLYMARKET_US_WEBSOCKET_URL,
-        )
-    elif venue == POLYMARKET_VENUE_ID:
-        return (_CLOB_API, _GAMMA_API, POLYMARKET_DATA_API_URL, POLYMARKET_MARKET_WS_URL)
-    elif venue == ALPACA_PAPER_VENUE_ID:
-        return (ALPACA_PAPER_TRADING_URL,)
-    elif venue == ALPACA_LIVE_VENUE_ID:
-        return (ALPACA_LIVE_TRADING_URL,)
-    elif venue == ESPN_VENUE_ID:
-        return (
+        ),
+        POLYMARKET_VENUE_ID: (
+            _CLOB_API,
+            _GAMMA_API,
+            POLYMARKET_DATA_API_URL,
+            POLYMARKET_MARKET_WS_URL,
+        ),
+        ALPACA_PAPER_VENUE_ID: (ALPACA_PAPER_TRADING_URL,),
+        ALPACA_LIVE_VENUE_ID: (ALPACA_LIVE_TRADING_URL,),
+        ESPN_VENUE_ID: (
             ESPN_NBA_SCOREBOARD_URL,
             ESPN_NBA_SUMMARY_URL,
             f"https://{ESPN_CORE_ODDS_HOST}",
-        )
-    else:
+        ),
+        HYPERLIQUID_VENUE_ID: (HYPERLIQUID_INFO_URL,),
+        GATE_VENUE_ID: (GATE_FUTURES_USDT_BASE_URL,),
+        LIGHTER_VENUE_ID: (LIGHTER_API_BASE_URL,),
+    }
+)
+
+
+def venue_urls(venue: VenueId) -> tuple[str, ...]:
+    """Market-data and, for venues an engine can place live orders through, execution URLs."""
+    urls = _VENUE_URLS.get(venue)
+    if urls is None:
         raise ValueError(f"no egress hosts declared for engine venue {venue!r}")
+    return urls
 
 
 def public_market_data_urls(venue: VenueId) -> tuple[str, ...]:

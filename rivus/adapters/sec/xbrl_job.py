@@ -81,6 +81,27 @@ from rivus.adapters.sec.types import (
     SecTrailingTotal,
 )
 from rivus.adapters.sec.xbrl_client import SecXbrlClient, shared_sec_edgar_client
+from rivus.adapters.sec.xbrl_equity import (
+    EQUITY_PARENT_TAG as _EQUITY_PARENT_TAG,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    EQUITY_TOTAL_TAG as _EQUITY_TOTAL_TAG,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    MINORITY_INTEREST_TAG as _MINORITY_INTEREST_TAG,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    TEMPORARY_EQUITY_TAGS as _TEMPORARY_EQUITY_TAGS,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    book_value_equity_for_period,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    equity_for_roe_basis as _equity_for_roe_basis,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    has_noncontrolling_interest as _has_noncontrolling_interest,
+)
 from rivus.adapters.sec.xbrl_filing_facts import (
     FilingTagSpec,
     OmittedFilingRequest,
@@ -159,16 +180,6 @@ _EMPTY_ACCEPTANCE: Mapping[str, datetime] = {}
 # ROE pairs a net-income tag with the equity tag of the SAME basis, so one record never mixes
 # bases: parent income over parent equity, else total income over total (noncontrolling-
 # interest-inclusive) equity, which is what filers such as XOM, PG and UNH report.
-_EQUITY_PARENT_TAG = "StockholdersEquity"
-_EQUITY_TOTAL_TAG = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
-# Mezzanine/temporary equity sits outside permanent SE_NCI (ASC 480-10-S99); tracked only to
-# refuse subtraction if a filer duplicates a mezzanine amount into MinorityInterest.
-_TEMPORARY_EQUITY_TAGS: tuple[str, ...] = (
-    "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
-    "TemporaryEquityCarryingAmountAttributableToParent",
-    "RedeemableNoncontrollingInterestEquityCarryingAmount",
-    "RedeemableNoncontrollingInterestEquityCommonCarryingAmount",
-)
 _EARNINGS_BASES: tuple[tuple[str, str], ...] = (
     ("NetIncomeLoss", _EQUITY_PARENT_TAG),
     ("ProfitLoss", _EQUITY_TOTAL_TAG),
@@ -181,7 +192,7 @@ _WHOLLY_OWNED_BASES: tuple[tuple[str, str], ...] = (
 _NET_INCOME_TAGS: tuple[str, ...] = tuple(income for income, _ in _EARNINGS_BASES)
 _EQUITY_TAGS: tuple[str, ...] = tuple(equity for _, equity in _EARNINGS_BASES)
 _INSTANT_TAGS: frozenset[str] = frozenset(
-    {*_EQUITY_TAGS, "MinorityInterest", *_TEMPORARY_EQUITY_TAGS}
+    {*_EQUITY_TAGS, _MINORITY_INTEREST_TAG, *_TEMPORARY_EQUITY_TAGS}
 )
 # Names the periods only: some filers reported no other income tag for years. Never a value.
 _PERIOD_ONLY_INCOME_TAG = "NetIncomeLossAvailableToCommonStockholdersBasic"
@@ -1046,191 +1057,13 @@ def _revenue_ttm_outcome_for_period(
     return best, refused
 
 
-def _latest_values_by_end(
-    entries: list[SecFactEntry],
-    period_end: str,
-    as_of: datetime,
-    acceptance_by_accn: Mapping[str, datetime] = _EMPTY_ACCEPTANCE,
-) -> dict[str, tuple[datetime, float]]:
-    latest: dict[str, tuple[datetime, float]] = {}
-    for entry in entries:
-        entry_acc = _entry_accepted_at(entry, acceptance_by_accn)
-        if entry_acc > as_of or (entry["end"] != period_end and entry_acc != as_of):
-            continue
-        prev = latest.get(entry["end"])
-        if prev is None or entry_acc > prev[0]:
-            latest[entry["end"]] = (entry_acc, float(entry["val"]))
-    return latest
-
-
-def _latest_values_by_span(
-    entries: list[SecFactEntry],
-    period_end: str,
-    as_of: datetime,
-    acceptance_by_accn: Mapping[str, datetime] = _EMPTY_ACCEPTANCE,
-) -> dict[tuple[str, str], tuple[datetime, float]]:
-    latest: dict[tuple[str, str], tuple[datetime, float]] = {}
-    for entry in entries:
-        entry_acc = _entry_accepted_at(entry, acceptance_by_accn)
-        if (
-            "start" not in entry
-            or entry_acc > as_of
-            or (entry["end"] != period_end and entry_acc != as_of)
-        ):
-            continue
-        key = (entry["start"], entry["end"])
-        prev = latest.get(key)
-        if prev is None or entry_acc > prev[0]:
-            latest[key] = (entry_acc, float(entry["val"]))
-    return latest
-
-
-def _has_noncontrolling_interest(
-    facts: dict[str, list[SecFactEntry]],
-    period_end: str,
-    as_of: datetime,
-    acceptance_by_accn: Mapping[str, datetime] = _EMPTY_ACCEPTANCE,
-) -> bool:
-    """Whether filings accepted up to ``as_of`` show noncontrolling interest."""
-    nci_values = _latest_values_by_end(
-        facts.get("MinorityInterest", []), period_end, as_of, acceptance_by_accn
-    )
-    if any(val != 0.0 for _, val in nci_values.values()):
-        return True
-    parent_eq = _latest_values_by_end(
-        facts.get("StockholdersEquity", []), period_end, as_of, acceptance_by_accn
-    )
-    total_eq = _latest_values_by_end(
-        facts.get("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", []),
-        period_end,
-        as_of,
-        acceptance_by_accn,
-    )
-    if any(parent_eq[end][1] != total_eq[end][1] for end in parent_eq.keys() & total_eq.keys()):
-        return True
-    parent_inc = _latest_values_by_span(
-        facts.get("NetIncomeLoss", []), period_end, as_of, acceptance_by_accn
-    )
-    total_inc = _latest_values_by_span(
-        facts.get("ProfitLoss", []), period_end, as_of, acceptance_by_accn
-    )
-    return any(
-        parent_inc[span][1] != total_inc[span][1] for span in parent_inc.keys() & total_inc.keys()
-    )
-
-
 @dataclass(frozen=True)
 class _RoeBasisCandidate:
-    """One same-basis (income TTM, equity) pair for ROE; derived equity keeps BVPS unchanged."""
+    """One same-basis (income TTM, equity) pair for ROE; direct equity wins ties over derived."""
 
     income: SecTrailingTotal
     equity: SecFactEntry
     derived_equity: bool = False
-
-
-def _same_filing_unambiguous_instants(
-    entries: list[SecFactEntry],
-    period_end: str,
-) -> dict[str, tuple[SecFactEntry, float]]:
-    """Map ``_filing_key`` -> ``(entry, value)`` when a filing reports one unambiguous instant."""
-    by_filing: dict[str, list[SecFactEntry]] = {}
-    for entry in entries:
-        if entry.get("end") == period_end and "start" not in entry:
-            by_filing.setdefault(_filing_key(entry), []).append(entry)
-    unambiguous: dict[str, tuple[SecFactEntry, float]] = {}
-    for fkey, group in by_filing.items():
-        vals = {float(e["val"]) for e in group}
-        if len(vals) == 1:
-            unambiguous[fkey] = (group[0], next(iter(vals)))
-    return unambiguous
-
-
-def _matches_temporary_equity(
-    facts: dict[str, list[SecFactEntry]],
-    period_end: str,
-    minority_val: float,
-    as_of: datetime,
-    acceptance_by_accn: Mapping[str, datetime] = _EMPTY_ACCEPTANCE,
-) -> bool:
-    """Whether any PIT temporary/mezzanine equity at ``period_end`` equals ``minority_val``.
-
-    Temporary equity sits outside permanent ``SE_NCI`` (ASC 480-10-S99); refusing subtraction
-    when a filing accepted on or before ``as_of`` reports that same mezzanine amount prevents
-    double subtraction even if a later comparative omits the mezzanine tag.
-    """
-    if minority_val == 0.0:
-        return False
-    return any(
-        entry.get("end") == period_end
-        and "start" not in entry
-        and _entry_accepted_at(entry, acceptance_by_accn) <= as_of
-        and float(entry["val"]) == minority_val
-        for tag in _TEMPORARY_EQUITY_TAGS
-        for entry in facts.get(tag, [])
-    )
-
-
-def _derived_parent_equity_for_period(
-    facts: dict[str, list[SecFactEntry]],
-    period_end: str,
-    acceptance_by_accn: Mapping[str, datetime] = _EMPTY_ACCEPTANCE,
-) -> SecFactEntry | None:
-    """Derive parent equity ``SE_NCI - MinorityInterest`` from the earliest unambiguous filing.
-
-    Both tags carry US-GAAP credit-balance sign convention (ASC 810-10-45-16), so subtraction
-    recovers exact parent equity for both positive NCI balances and negative NCI deficits
-    (ASC 810-10-45-21) without cross-filing mixing.
-    """
-    se_by_filing = _same_filing_unambiguous_instants(facts.get(_EQUITY_TOTAL_TAG, []), period_end)
-    mi_by_filing = _same_filing_unambiguous_instants(facts.get("MinorityInterest", []), period_end)
-    derived: list[tuple[datetime, SecFactEntry]] = []
-    for fkey in sorted(se_by_filing.keys() & mi_by_filing.keys()):
-        se_entry, se_val = se_by_filing[fkey]
-        mi_entry, mi_val = mi_by_filing[fkey]
-        parent_val = se_val - mi_val
-        if parent_val == 0.0:
-            continue
-        entry: SecFactEntry = {
-            "end": period_end,
-            "val": parent_val,
-            "filed": max(se_entry["filed"], mi_entry["filed"]),
-            "form": se_entry["form"],
-        }
-        accn = se_entry.get("accn") or mi_entry.get("accn")
-        if accn:
-            entry["accn"] = accn
-        candidate_acc = _entry_accepted_at(entry, acceptance_by_accn)
-        if _matches_temporary_equity(facts, period_end, mi_val, candidate_acc, acceptance_by_accn):
-            continue
-        derived.append((candidate_acc, entry))
-    if not derived:
-        return None
-    _, earliest = min(
-        derived, key=lambda item: (item[0], item[1]["filed"], item[1].get("accn", ""))
-    )
-    return earliest
-
-
-def _equity_for_roe_basis(
-    facts: dict[str, list[SecFactEntry]],
-    equity_tag: str,
-    period_end: str,
-    acceptance_by_accn: Mapping[str, datetime],
-    *,
-    allow_derived_parent: bool,
-) -> tuple[SecFactEntry | None, bool]:
-    """Resolve ROE equity for ``equity_tag``; direct ``StockholdersEquity`` wins on ties/earlier."""
-    direct = _entry_for_period(facts, (equity_tag,), period_end, acceptance_by_accn)
-    if not allow_derived_parent or equity_tag != _EQUITY_PARENT_TAG:
-        return direct, False
-    derived = _derived_parent_equity_for_period(facts, period_end, acceptance_by_accn)
-    if direct is None:
-        return derived, derived is not None
-    if derived is not None and _entry_accepted_at(derived, acceptance_by_accn) < _entry_accepted_at(
-        direct, acceptance_by_accn
-    ):
-        return derived, True
-    return direct, False
 
 
 def _roe_basis_candidates(
@@ -1320,10 +1153,11 @@ def _period_values_with_refusals(
         ),
         default=None,
     )
-    bv_equity_entry = (
-        basis.equity
-        if basis is not None and not basis.derived_equity
-        else _entry_for_period(facts, _EQUITY_TAGS, period_end, acceptance_by_accn)
+    bv_equity_entry = book_value_equity_for_period(
+        facts,
+        period_end,
+        None if basis is None else basis.equity,
+        acceptance_by_accn,
     )
     if (
         bv_equity_entry is not None
