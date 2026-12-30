@@ -23,8 +23,6 @@ INDEX_SIZE: Final[Mapping[str, int]] = {"300": 300, "500": 500}
 MAX_CHANGED_SHARE: Final = 0.2
 # Longest A-share closure (Golden Week) plus a weekend; an older list is a stale file.
 MAX_LIST_AGE_DAYS: Final = 14
-# A change first seen within this many days after a scheduled rebalance belongs to it.
-REBALANCE_ATTRIBUTION_DAYS: Final = 31
 # Seed changes of at least this many names are scheduled rebalances; ad hoc swaps move 1-2.
 MIN_REBALANCE_CHANGES: Final = 5
 _REBALANCE_MONTHS: Final = (6, 12)
@@ -56,6 +54,33 @@ class MembershipSpan:
 
 
 @dataclass(frozen=True)
+class RebalanceNotice:
+    """A published scheduled rebalance: in force after the close on ``after_close``, swapping
+    ``changed`` (index code, names swapped) names."""
+
+    announced_at: dt.date
+    after_close: dt.date
+    changed: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class MembershipStamp:
+    """Provenance of a constituent list update: effective date, source, and announcement date."""
+
+    effective: dt.date
+    source: MembershipSource
+    announced_at: dt.date | None = None
+
+
+@dataclass(frozen=True)
+class ChangeCounts:
+    """Number of names added to and removed from an index in one update."""
+
+    added: int
+    removed: int
+
+
+@dataclass(frozen=True)
 class MembershipChange:
     index_code: str
     instrument_id: str
@@ -66,8 +91,11 @@ class MembershipChange:
 def rebalance_effective_date(year: int, month: int) -> dt.date:
     """First trading day after the second Friday of ``month`` (the CSI June/December rule)."""
     first = dt.date(year, month, 1)
-    second_friday = first + dt.timedelta(days=(4 - first.weekday()) % 7 + 7)
-    after = pd.Timestamp(second_friday + dt.timedelta(days=1))
+    return _session_after(first + dt.timedelta(days=(4 - first.weekday()) % 7 + 7))
+
+
+def _session_after(day: dt.date) -> dt.date:
+    after = pd.Timestamp(day + dt.timedelta(days=1))
     session = calendar_through(MarketCalendar.XSHG, after.to_pydatetime()).date_to_session(
         after, direction="next"
     )
@@ -96,40 +124,51 @@ def apply_constituent_list(
     *,
     index_code: str,
     members: Iterable[str],
-    effective: dt.date,
-    source: MembershipSource,
+    stamp: MembershipStamp,
 ) -> tuple[tuple[MembershipSpan, ...], tuple[MembershipChange, ...]]:
     """Close the stays of names missing from ``members`` and open stays for new names.
 
-    ``members`` are fetch symbols (``600519.SH``). ``effective`` must be strictly after every
-    boundary already stored for the index, so history is never rewritten.
+    ``members`` are fetch symbols (``600519.SH``). ``stamp.effective`` must be strictly after
+    every boundary already stored for the index, so history is never rewritten.
     """
     wanted = frozenset(_instrument_id(code) for code in members)
     mine = [s for s in spans if s.index_code == index_code]
     open_by_id = {s.instrument_id: s for s in mine if s.effective_to is None}
     changes = tuple(
-        MembershipChange(index_code, name, effective, added=False)
+        MembershipChange(index_code, name, stamp.effective, added=False)
         for name in sorted(open_by_id.keys() - wanted)
     ) + tuple(
-        MembershipChange(index_code, name, effective, added=True)
+        MembershipChange(index_code, name, stamp.effective, added=True)
         for name in sorted(wanted - open_by_id.keys())
     )
     if not changes:
         return tuple(spans), ()
     last = _last_boundary(spans, index_code)
-    if effective <= last:
+    if stamp.effective <= last:
         raise MembershipListError(
-            f"CSI {index_code} change dated {effective} is not after stored boundary {last}"
+            f"CSI {index_code} change dated {stamp.effective} is not after stored boundary {last}"
         )
     removed = {c.instrument_id for c in changes if not c.added}
     out = [
-        replace(s, effective_to=effective, source=source)
+        replace(
+            s,
+            effective_to=stamp.effective,
+            source=stamp.source,
+            announced_at=stamp.announced_at,
+        )
         if s.index_code == index_code and s.effective_to is None and s.instrument_id in removed
         else s
         for s in spans
     ]
     out.extend(
-        MembershipSpan(index_code, c.instrument_id, effective, None, source, None)
+        MembershipSpan(
+            index_code,
+            c.instrument_id,
+            stamp.effective,
+            None,
+            stamp.source,
+            stamp.announced_at,
+        )
         for c in changes
         if c.added
     )
@@ -162,24 +201,36 @@ def check_list_plausible(
         )
 
 
-def change_effective_date(
-    spans: Sequence[MembershipSpan], index_code: str, list_date: dt.date
-) -> dt.date:
-    """When a change first seen in the list dated ``list_date`` took effect: the latest scheduled
-    rebalance if it is after every stored boundary and within the attribution window, else the
-    list date (the latest it can have been)."""
+def membership_diff(
+    spans: Sequence[MembershipSpan], index_code: str, members: Iterable[str]
+) -> tuple[frozenset[str], frozenset[str]]:
+    """(added, removed) instrument ids of ``members`` against the stored current members."""
+    held = {s.instrument_id for s in spans if s.index_code == index_code and s.effective_to is None}
+    wanted = {_instrument_id(code) for code in members}
+    return frozenset(wanted - held), frozenset(held - wanted)
+
+
+def announced_change(
+    spans: Sequence[MembershipSpan],
+    index_code: str,
+    *,
+    counts: ChangeCounts,
+    list_date: dt.date,
+    notices: Sequence[RebalanceNotice],
+) -> tuple[dt.date, dt.date] | None:
+    """(effective, announced_at) of the one published rebalance that explains the change: in
+    force after the last stored boundary, by ``list_date``, swapping exactly this many names.
+    None when no notice, or more than one, does; a date is never inferred."""
+    if counts.added <= 0 or counts.added != counts.removed:
+        return None
     last = _last_boundary(spans, index_code)
-    candidates = [
-        rebalance_effective_date(y, m)
-        for y in (list_date.year - 1, list_date.year)
-        for m in _REBALANCE_MONTHS
+    matches = [
+        (effective, n.announced_at)
+        for n in notices
+        if (index_code, counts.added) in n.changed
+        and last < (effective := _session_after(n.after_close)) <= list_date
     ]
-    recent = [
-        d
-        for d in candidates
-        if last < d <= list_date and (list_date - d).days <= REBALANCE_ATTRIBUTION_DAYS
-    ]
-    return max(recent) if recent else list_date
+    return matches[0] if len(matches) == 1 else None
 
 
 def _latest_rebalance_between(after: dt.date, before: dt.date) -> dt.date | None:
@@ -206,8 +257,10 @@ def spans_from_seed(
             spans,
             index_code=index_code,
             members=own[0].members,
-            effective=own[0].month,
-            source=MembershipSource.SEED_MONTHLY,
+            stamp=MembershipStamp(
+                effective=own[0].month,
+                source=MembershipSource.SEED_MONTHLY,
+            ),
         )
         for previous, snap in zip(own, own[1:], strict=False):
             changed = len(set(previous.members) ^ set(snap.members))
@@ -220,11 +273,13 @@ def spans_from_seed(
                 spans,
                 index_code=index_code,
                 members=snap.members,
-                effective=snap.month if rebalance is None else rebalance,
-                source=(
-                    MembershipSource.SEED_MONTHLY
-                    if rebalance is None
-                    else MembershipSource.SEED_REBALANCE
+                stamp=MembershipStamp(
+                    effective=snap.month if rebalance is None else rebalance,
+                    source=(
+                        MembershipSource.SEED_MONTHLY
+                        if rebalance is None
+                        else MembershipSource.SEED_REBALANCE
+                    ),
                 ),
             )
     return spans
