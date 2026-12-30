@@ -45,6 +45,7 @@ from rivus.core.market_data.catalog import seed_data
 from rivus.core.market_data.catalog.csi_membership import (
     MembershipSource,
     MembershipSpan,
+    MembershipStamp,
     apply_constituent_list,
     members_on,
     spans_from_seed,
@@ -142,8 +143,10 @@ def _swap(
         spans,
         index_code=index_code,
         members=[*held[1:], new_symbol],
-        effective=effective,
-        source=MembershipSource.CSINDEX_DIFF,
+        stamp=MembershipStamp(
+            effective=effective,
+            source=MembershipSource.CSINDEX_DIFF,
+        ),
     )
     return updated
 
