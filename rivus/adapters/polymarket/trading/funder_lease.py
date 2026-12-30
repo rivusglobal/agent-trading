@@ -46,10 +46,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
-from rivus.core.infra.failures.closed import attempt, capture_failure, fail_closed
-from rivus.core.infra.failures.lens import FailureLens, no_emit
+from rivus.core.infra.failures.closed import attempt
 from rivus.core.infra.process.env_hook import read_process_env
 from rivus.core.infra.process.spawn_hook import StartedThread, require_thread_spawner
 from rivus.core.market_data.fields.ingestion.coordination_claims import CoordinationClaims
@@ -101,7 +100,6 @@ _TRANSIENT_TRANSPORT_ERROR_NAMES = frozenset(
     }
 )
 _TRANSIENT_TRANSPORT_MODULES = ("httpx", "httpcore", "requests", "urllib3")
-_UNSET = object()
 
 
 class PolymarketFunderNotConfiguredError(RuntimeError):
@@ -481,22 +479,54 @@ def _is_valid_generation(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
+@runtime_checkable
+class _HasStatusCodeAttr(Protocol):
+    status_code: object
+
+
+@runtime_checkable
+class _HasHttpStatusAttr(Protocol):
+    http_status: object
+
+
+@runtime_checkable
+class _HasStatusAttr(Protocol):
+    status: object
+
+
+@runtime_checkable
+class _HasResponseAttr(Protocol):
+    response: object
+
+
+def _parse_structured_status(value: object) -> tuple[bool, int | None]:
+    if value is None:
+        return (False, None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return (True, None)
+    return (True, value)
+
+
 def _extract_structured_http_status(exc: BaseException) -> tuple[bool, int | None]:
     """Extract structured HTTP status from an exception or its response, rejecting bool."""
-    for attr in ("status_code", "http_status"):
-        val = getattr(exc, attr, _UNSET)
-        if val is not _UNSET and val is not None:
-            if isinstance(val, bool) or not isinstance(val, int):
-                return (True, None)
-            return (True, val)
-    response = getattr(exc, "response", None)
-    if response is not None:
-        for attr in ("status_code", "status"):
-            val = getattr(response, attr, _UNSET)
-            if val is not _UNSET and val is not None:
-                if isinstance(val, bool) or not isinstance(val, int):
-                    return (True, None)
-                return (True, val)
+    if isinstance(exc, _HasStatusCodeAttr):
+        found, code = _parse_structured_status(exc.status_code)
+        if found:
+            return (True, code)
+    if isinstance(exc, _HasHttpStatusAttr):
+        found, code = _parse_structured_status(exc.http_status)
+        if found:
+            return (True, code)
+    if isinstance(exc, _HasResponseAttr) and exc.response is not None:
+        response = exc.response
+        if isinstance(response, _HasStatusCodeAttr):
+            found, code = _parse_structured_status(response.status_code)
+            if found:
+                return (True, code)
+        if isinstance(response, _HasStatusAttr):
+            found, code = _parse_structured_status(response.status)
+            if found:
+                return (True, code)
     return (False, None)
 
 
@@ -571,13 +601,6 @@ def _classify_renew_error(exc: BaseException) -> _RenewErrorClassification:
         error_type=type(exc).__name__,
         transient=_is_transient_renew_error(exc),
     )
-
-
-_RENEW_FAILURE_LENS: FailureLens[_RenewErrorClassification] = FailureLens(
-    describe=lambda _exc: "",
-    project=_classify_renew_error,
-    emit=no_emit,
-)
 
 
 @dataclass(frozen=True)
@@ -862,7 +885,7 @@ class AtomicPolymarketFunderLease:
         return min(self._renew_interval_seconds, safe_remaining * 0.5)
 
     def _renew_loop(self, generation: int, stop_event: threading.Event) -> None:
-        def _run() -> None:
+        try:
             while True:
                 with self._state_lock:
                     if not self._held or self._releasing or self._generation != generation:
@@ -870,21 +893,24 @@ class AtomicPolymarketFunderLease:
                 if stop_event.wait(self._next_wait_seconds(generation=generation)):
                     return
                 self._renew_once(expected_generation=generation)
-
-        try:
-            fail_closed(
-                "polymarket_atomic_lease.renew_loop",
-                _run,
-                otherwise=lambda failure: self._mark_lost(
-                    f"renew_loop_error:{failure.error_type}",
-                    generation=generation,
-                ),
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.exception(
+                "polymarket_atomic_lease_renew_loop_error",
+                exc_info=None,
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": error_type,
+                },
             )
+            self._mark_lost(f"renew_loop_error:{error_type}", generation=generation)
         finally:
             self._mark_lost("renew_loop_exited", generation=generation)
 
     def _deadline_watchdog_loop(self, generation: int, stop_event: threading.Event) -> None:
-        def _run() -> None:
+        try:
             while True:
                 with self._state_lock:
                     if not self._held or self._releasing or self._generation != generation:
@@ -906,16 +932,19 @@ class AtomicPolymarketFunderLease:
                     return
                 if stop_event.wait(safe_remaining):
                     return
-
-        try:
-            fail_closed(
-                "polymarket_atomic_lease.watchdog_loop",
-                _run,
-                otherwise=lambda failure: self._mark_lost(
-                    f"watchdog_error:{failure.error_type}",
-                    generation=generation,
-                ),
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.exception(
+                "polymarket_atomic_lease_watchdog_error",
+                exc_info=None,
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": error_type,
+                },
             )
+            self._mark_lost(f"watchdog_error:{error_type}", generation=generation)
         finally:
             self._mark_lost("watchdog_exited", generation=generation)
 
@@ -942,22 +971,27 @@ class AtomicPolymarketFunderLease:
             self._mark_lost(reason, generation=generation)
             return
 
-        def _invoke_renew() -> tuple[AtomicLeaseGrant | None, _RenewErrorClassification | None]:
-            return (
-                self._backend.renew_lease(
-                    self._funder,
-                    holder_id=self.holder_id,
-                    holder_generation=generation,
-                ),
-                None,
+        grant: AtomicLeaseGrant | None = None
+        renew_failure: _RenewErrorClassification | None = None
+        try:
+            grant = self._backend.renew_lease(
+                self._funder,
+                holder_id=self.holder_id,
+                holder_generation=generation,
             )
-
-        grant, renew_failure = capture_failure(
-            "polymarket_atomic_lease.renew_lease",
-            _invoke_renew,
-            lens=_RENEW_FAILURE_LENS,
-            otherwise=lambda record: (None, record.detail),
-        )
+        except Exception as exc:
+            renew_failure = _classify_renew_error(exc)
+            if not renew_failure.transient:
+                logger.exception(
+                    "polymarket_atomic_lease_renew_exception",
+                    exc_info=None,
+                    extra={
+                        "funder_tail": self.funder_tail,
+                        "holder_id": self.holder_id,
+                        "holder_generation": generation,
+                        "error_type": renew_failure.error_type,
+                    },
+                )
         if renew_failure is not None:
             self._handle_renew_error(renew_failure, generation=generation)
             return
@@ -1080,11 +1114,20 @@ class AtomicPolymarketFunderLease:
             self._stop.set()
             consecutive_errors = self._consecutive_transient_errors
             expires_at = self._expires_at_monotonic
-        now = fail_closed(
-            "polymarket_atomic_lease.mark_lost_clock",
-            self._monotonic,
-            otherwise=lambda _failure: float("nan"),
-        )
+        try:
+            now = self._monotonic()
+        except Exception as exc:
+            logger.exception(
+                "polymarket_atomic_lease_clock_error",
+                exc_info=None,
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            now = float("nan")
         remaining_ttl = (
             max(0.0, expires_at - now)
             if _is_finite_number(now) and _is_finite_number(expires_at)
