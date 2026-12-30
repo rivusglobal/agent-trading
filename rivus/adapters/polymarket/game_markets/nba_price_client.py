@@ -24,7 +24,7 @@ import itertools
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -70,6 +70,12 @@ from rivus.core.market_data.bars.ensure.vendor_text import transport_label
 from rivus.core.market_data.client import Bar, MarketDataClient
 from rivus.core.market_data.constant import NbaQualityPolicy
 from rivus.core.market_data.fetch.errors import TransientVenueError
+from rivus.core.market_data.http_pool import (
+    BoundedClientLeasePool,
+    PoolClosedError,
+    map_ordered_bounded,
+    run_coroutine_sync,
+)
 from rivus.core.prediction_markets.constant import NBA_TRADE_BAR_SOURCE_VERSION
 from rivus.core.prediction_markets.contracts.types import DiscoveredMarket
 from rivus.core.prediction_markets.data.constant import (
@@ -139,17 +145,32 @@ _NBA_PRICE_FEED_ERRORS = (
 )
 
 
+def _create_data_client() -> PolymarketDataClient:
+    client = PolymarketDataClient()
+    run_coroutine_sync(client.connect())
+    return client
+
+
+def _close_data_client(client: PolymarketDataClient) -> None:
+    try:
+        run_coroutine_sync(client.disconnect())
+    except (OSError, RuntimeError) as exc:
+        logger.warning(
+            "polymarket_nba_data_client_disconnect_failed",
+            extra={"error": transport_label(exc)},
+        )
+
+
 def _fetch_recent_trades(
     client: PolymarketDataClient, state: "_PriceGameState", start_ts: int, end_ts: int
 ) -> list[PolymarketTrade]:
     """Every public taker trade of both of the game's tokens in ``[start_ts, end_ts)``.
 
-    ``client`` is the feed's one connected client: a live poll must not open and close a
-    session per call.
+    ``client`` is leased exclusively from the feed's bounded pool for this poll call.
     """
     if state.condition_id is None or state.token_id is None or state.away_token_id is None:
         raise ValueError(f"game {state.game_id} has no resolved tokens to read trades for")
-    return asyncio.run(
+    return run_coroutine_sync(
         client.get_trades_combined(
             condition_id=state.condition_id,
             yes_token_id=state.token_id,
@@ -306,23 +327,21 @@ class PolymarketNbaPriceClient(MarketDataClient):
         self._retired: set[str] = set()
         self._retire_listeners: list[Callable[[str], None]] = []
         self._last_discovery_ts: float = 0.0
-        self._data_client: PolymarketDataClient | None = None
-        self._data_client_lock = threading.Lock()
+        self._data_client_pool: BoundedClientLeasePool[PolymarketDataClient] = (
+            BoundedClientLeasePool(
+                factory=_create_data_client,
+                close=_close_data_client,
+                max_size=NBA_TRADE_FETCH_MAX_WORKERS,
+                name="PolymarketNbaPriceClient",
+                initially_open=False,
+            )
+        )
 
-    def _shared_data_client(self) -> PolymarketDataClient:
-        """The one connected data client every live poll of this feed reuses.
-
-        Refuses after disconnect, so a poll racing ``disconnect()`` cannot create a client nothing
-        closes.
-        """
-        with self._data_client_lock:
-            if not self._connected:
-                raise RuntimeError("PolymarketNbaPriceClient is not connected")
-            if self._data_client is None:
-                client = PolymarketDataClient()
-                asyncio.run(client.connect())
-                self._data_client = client
-            return self._data_client
+    @contextmanager
+    def _borrow_data_client(self) -> collections.abc.Iterator[PolymarketDataClient]:
+        """Lease one connected ``PolymarketDataClient`` exclusively for one poll call."""
+        with self._data_client_pool.borrow() as client:
+            yield client
 
     def add_market_retire_listener(self, listener: Callable[[str], None]) -> None:
         """Call ``listener(instrument_id)`` once when a completed game is retired.
@@ -345,6 +364,7 @@ class PolymarketNbaPriceClient(MarketDataClient):
         ``stream_events()`` each cycle.
         """
         self._connected = True
+        self._data_client_pool.open()
         logger.info(
             "polymarket_nba_price_client_connected",
             extra={
@@ -366,23 +386,24 @@ class PolymarketNbaPriceClient(MarketDataClient):
                 "live discovery requires game_types"
             )
         while self._connected:
-            for g in self._discover_games():
-                self._track_new_game(
-                    NbaDiscoveredGame(
-                        game_id=str(g.get("gameId", "")),
-                        game_status=int(g.get("gameStatus", 0) or 0),
-                        home_tricode=(g.get("homeTeam") or {}).get("teamTricode", ""),
-                        away_tricode=(g.get("awayTeam") or {}).get("teamTricode", ""),
-                        game_date=g["gameDateEst"],
-                        espn_event_id=g.get("espnEventId"),
-                    )
+            discovered = [
+                NbaDiscoveredGame(
+                    game_id=str(g.get("gameId", "")),
+                    game_status=int(g.get("gameStatus", 0) or 0),
+                    home_tricode=(g.get("homeTeam") or {}).get("teamTricode", ""),
+                    away_tricode=(g.get("awayTeam") or {}).get("teamTricode", ""),
+                    game_date=g["gameDateEst"],
+                    espn_event_id=g.get("espnEventId"),
                 )
+                for g in self._discover_games()
+            ]
+            self._track_new_games(discovered)
             with self._games_lock:
                 active_items = list(self._games.items())
             for inst, state, tape in self._fetch_tapes(active_items):
                 yield from self._new_trade_events(inst, state, tape)
             self._retire_completed()
-            if self._poll_interval_s > 0:
+            if self._connected and self._poll_interval_s > 0:
                 time.sleep(self._poll_interval_s)
 
     def _discover_games(self) -> list[NbaFeedGame]:
@@ -407,20 +428,19 @@ class PolymarketNbaPriceClient(MarketDataClient):
         self._last_discovery_ts = time.monotonic()
         return games
 
-    def _track_new_game(self, game: NbaDiscoveredGame) -> None:
-        """Step 2: initialize a newly-appeared game (token resolution via gamma + CLOB)."""
+    def _prepare_new_game(self, game: NbaDiscoveredGame) -> tuple[str, _PriceGameState] | None:
         raw_game_id = game.game_id
         if not raw_game_id:
-            return
+            return None
         instrument_id = f"polymarket_nba:{raw_game_id}"
         with self._games_lock:
             already_tracked = instrument_id in self._games
         if already_tracked or instrument_id in self._retired:
-            return
+            return None
 
         if game.game_status == _GAME_STATUS_FINAL:
             self._retired.add(instrument_id)
-            return
+            return None
 
         home_tricode = game.home_tricode
         away_tricode = game.away_tricode
@@ -436,36 +456,62 @@ class PolymarketNbaPriceClient(MarketDataClient):
                     "game_date": game_date,
                 },
             )
-            return
+            return None
 
-        state = _PriceGameState(
+        return instrument_id, _PriceGameState(
             game_id=raw_game_id,
             home_tricode=home_tricode,
             away_tricode=away_tricode,
             game_date=game_date,
             espn_game_id=game.espn_event_id,
         )
-        try:
-            state.initialize()
-        except _NBA_PRICE_FEED_ERRORS as exc:
-            log_caught_exception(
-                logger,
-                "polymarket_nba_price_init_failed",
-                exc,
-                level=logging.WARNING,
-                game_id=raw_game_id,
-            )
+
+    def _track_new_games(self, games: Sequence[NbaDiscoveredGame]) -> None:
+        """Step 2: initialize newly-appeared games concurrently (Gamma + CLOB token resolution)."""
+        candidates: list[tuple[str, _PriceGameState]] = []
+        seen_ids: set[str] = set()
+        for game in games:
+            prepared = self._prepare_new_game(game)
+            if prepared is None or prepared[0] in seen_ids:
+                continue
+            seen_ids.add(prepared[0])
+            candidates.append(prepared)
+        if not candidates:
             return
 
-        with self._games_lock:
-            self._games[instrument_id] = state
-        logger.info(
-            "polymarket_nba_price_game_added",
-            extra={
-                "instrument": instrument_id,
-                "token_id": state.token_id,
-            },
-        )
+        def _init_candidate(item: tuple[str, _PriceGameState]) -> _PriceGameState:
+            _inst, state = item
+            state.initialize()
+            return state
+
+        for (instrument_id, state), outcome in map_ordered_bounded(
+            candidates,
+            _init_candidate,
+            NBA_TRADE_FETCH_MAX_WORKERS,
+            catch=_NBA_PRICE_FEED_ERRORS,
+        ):
+            if outcome.error is not None:
+                log_caught_exception(
+                    logger,
+                    "polymarket_nba_price_init_failed",
+                    outcome.error,
+                    level=logging.WARNING,
+                    game_id=state.game_id,
+                )
+                continue
+            with self._games_lock:
+                self._games[instrument_id] = state
+            logger.info(
+                "polymarket_nba_price_game_added",
+                extra={
+                    "instrument": instrument_id,
+                    "token_id": state.token_id,
+                },
+            )
+
+    def _track_new_game(self, game: NbaDiscoveredGame) -> None:
+        """Step 2: initialize a single newly-appeared game (token resolution via gamma + CLOB)."""
+        self._track_new_games((game,))
 
     def _fetch_tape(self, inst: str, state: _PriceGameState) -> list[PolymarketTrade]:
         """The recent public trade tape for one game; ``[]`` after logging a failed read.
@@ -475,12 +521,19 @@ class PolymarketNbaPriceClient(MarketDataClient):
         """
         now_unix = int(time.time())
         try:
-            fetched = _fetch_recent_trades(
-                self._shared_data_client(),
-                state,
-                now_unix - _LIVE_TRADE_LOOKBACK_SECONDS,
-                now_unix + 1,
+            with self._borrow_data_client() as client:
+                fetched = _fetch_recent_trades(
+                    client,
+                    state,
+                    now_unix - _LIVE_TRADE_LOOKBACK_SECONDS,
+                    now_unix + 1,
+                )
+        except PoolClosedError:
+            logger.debug(
+                "polymarket_nba_trade_fetch_aborted_disconnected",
+                extra={"instrument": inst},
             )
+            return []
         except _NBA_PRICE_FEED_ERRORS as exc:
             state.tape_failures += 1
             extra = {
@@ -507,9 +560,17 @@ class PolymarketNbaPriceClient(MarketDataClient):
         ready = [(i, s) for i, s in items if s.token_id is not None and s.away_token_id is not None]
         if not ready:
             return []
-        with ThreadPoolExecutor(max_workers=min(len(ready), NBA_TRADE_FETCH_MAX_WORKERS)) as pool:
-            tapes = list(pool.map(lambda item: self._fetch_tape(*item), ready))
-        return [(inst, state, tape) for (inst, state), tape in zip(ready, tapes, strict=True)]
+        mapped = map_ordered_bounded(
+            ready,
+            lambda item: self._fetch_tape(*item),
+            NBA_TRADE_FETCH_MAX_WORKERS,
+            catch=(),
+            always_use_pool=True,
+        )
+        return [
+            (inst, state, outcome.value if outcome.value is not None else [])
+            for (inst, state), outcome in mapped
+        ]
 
     def _new_trade_events(
         self, inst: str, state: _PriceGameState, tape: list[PolymarketTrade]
@@ -550,11 +611,13 @@ class PolymarketNbaPriceClient(MarketDataClient):
             snapshot = list(self._games.items())
 
         checked = [(inst, state.espn_game_id) for inst, state in snapshot if state.espn_game_id]
-        with ThreadPoolExecutor(max_workers=NBA_LIVE_COMPLETION_MAX_WORKERS) as pool:
-            completed = pool.map(
-                _fetch_espn_game_completed_by_espn_id, [espn_id for _, espn_id in checked]
-            )
-            to_retire = [inst for (inst, _), done in zip(checked, completed, strict=True) if done]
+        mapped = map_ordered_bounded(
+            checked,
+            lambda item: _fetch_espn_game_completed_by_espn_id(item[1]),
+            NBA_LIVE_COMPLETION_MAX_WORKERS,
+            catch=(),
+        )
+        to_retire = [inst for (inst, _), outcome in mapped if outcome.value]
 
         if to_retire:
             retired_now: list[str] = []
@@ -688,12 +751,11 @@ class PolymarketNbaPriceClient(MarketDataClient):
 
     def disconnect(self) -> None:
         self._connected = False
-        with self._data_client_lock:
-            if self._data_client is not None:
-                asyncio.run(self._data_client.disconnect())
-                self._data_client = None
-        with self._games_lock:
-            self._games.clear()
+        try:
+            self._data_client_pool.close()
+        finally:
+            with self._games_lock:
+                self._games.clear()
 
     @property
     def is_connected(self) -> bool:

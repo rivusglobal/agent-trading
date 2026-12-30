@@ -25,7 +25,6 @@ Design invariants
 
 from __future__ import annotations
 
-import asyncio
 import collections.abc
 import itertools
 import logging
@@ -33,13 +32,12 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from typing import Any, Sequence, TypeVar
+from typing import Any, Sequence
 
 from rivus.adapters.polymarket.game_markets.bounded_json_get import (
     bounded_json_get,
@@ -74,6 +72,12 @@ from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.bar_stream.shared.bar_producer_constant import MAX_TRADE_SIZE
 from rivus.core.market_data.bars.ensure.vendor_text import transport_label
 from rivus.core.market_data.client import Bar, MarketDataClient
+from rivus.core.market_data.http_pool import (
+    BoundedClientLeasePool,
+    PoolClosedError,
+    map_ordered_bounded,
+    run_coroutine_sync,
+)
 from rivus.core.prediction_markets.contracts.types import DiscoveredMarket
 from rivus.core.prediction_markets.data.errors import DataApiRetriesExhaustedError
 from rivus.core.prediction_markets.game_market.constant import (
@@ -101,11 +105,6 @@ logger = logging.getLogger(__name__)
 _LIVE_TRADE_LOOKBACK_SECONDS = 300
 _MAX_CONSECUTIVE_FAILURES = 5
 _MAX_LIVE_TRADE_SIZE = Decimal(str(MAX_TRADE_SIZE))
-_T = TypeVar("_T")
-
-
-class _ClientDisconnectedError(RuntimeError):
-    """Raised when a live tape fetch attempts to lease a data client after ``disconnect()``."""
 
 
 @dataclass(frozen=True)
@@ -117,20 +116,16 @@ class _TapeFetchOutcome:
     disconnected: bool = False
 
 
-def _run_coroutine_sync(coro: collections.abc.Coroutine[object, object, _T]) -> _T:
-    """Run ``coro`` synchronously even when the calling thread already owns a running event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+def _create_data_client() -> PolymarketDataClient:
+    client = PolymarketDataClient()
+    run_coroutine_sync(client.connect())
+    return client
 
 
 def _close_data_client(client: PolymarketDataClient) -> None:
     """Disconnect one pooled data client without letting one failure abort teardown."""
     try:
-        _run_coroutine_sync(client.disconnect())
+        run_coroutine_sync(client.disconnect())
     except (OSError, RuntimeError) as exc:
         logger.warning(
             "game_market_data_client_disconnect_failed",
@@ -312,52 +307,27 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         self._pending_kickoffs: dict[str, _PendingFutureGame] = {}
         self._sequence = itertools.count(1)
         self._connected = False
-        self._data_clients_lock = threading.Lock()
-        self._idle_data_clients: list[PolymarketDataClient] = []
-        self._connection_generation = 0
+        self._data_client_pool: BoundedClientLeasePool[PolymarketDataClient] = (
+            BoundedClientLeasePool(
+                factory=_create_data_client,
+                close=_close_data_client,
+                max_size=LIVE_TRADE_FETCH_MAX_WORKERS,
+                name="PolymarketGameMarketPriceClient",
+                initially_open=False,
+            )
+        )
         self._last_refresh: float | None = None
         self._refresh_failures = 0
 
+    @property
+    def _idle_data_clients(self) -> list[PolymarketDataClient]:
+        return self._data_client_pool._idle
+
     @contextmanager
     def _borrow_data_client(self) -> collections.abc.Iterator[PolymarketDataClient]:
-        """Lease one connected ``PolymarketDataClient`` exclusively for one poll call.
-
-        ``PolymarketDataClient`` owns a ``requests.Session``, which is not safe to share
-        concurrently across worker threads. Pooling up to ``LIVE_TRADE_FETCH_MAX_WORKERS``
-        connected clients bounds session creation while keeping each in-flight fetch isolated;
-        client connect/disconnect runs outside ``_data_clients_lock`` so a signal-handler
-        ``disconnect()`` cannot deadlock on the lock.
-        """
-        with self._data_clients_lock:
-            if not self._connected:
-                raise _ClientDisconnectedError("PolymarketGameMarketPriceClient is not connected")
-            generation = self._connection_generation
-            client = self._idle_data_clients.pop() if self._idle_data_clients else None
-        if client is None:
-            client = PolymarketDataClient()
-            _run_coroutine_sync(client.connect())
-            stale = False
-            with self._data_clients_lock:
-                if not self._connected or self._connection_generation != generation:
-                    stale = True
-            if stale:
-                _close_data_client(client)
-                raise _ClientDisconnectedError("PolymarketGameMarketPriceClient is not connected")
-        try:
+        """Lease one connected ``PolymarketDataClient`` exclusively for one poll call."""
+        with self._data_client_pool.borrow() as client:
             yield client
-        finally:
-            should_close = False
-            with self._data_clients_lock:
-                if (
-                    self._connected
-                    and self._connection_generation == generation
-                    and len(self._idle_data_clients) < LIVE_TRADE_FETCH_MAX_WORKERS
-                ):
-                    self._idle_data_clients.append(client)
-                else:
-                    should_close = True
-            if should_close:
-                _close_data_client(client)
 
     # ------------------------------------------------------------------
     # MarketDataClient interface
@@ -365,8 +335,8 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
 
     def connect(self, instruments: list[str], **kwargs: object) -> None:
         """Mark connected; the instruments list is ignored (games are discovered each refresh)."""
-        with self._data_clients_lock:
-            self._connected = True
+        self._connected = True
+        self._data_client_pool.open()
         logger.info(
             "polymarket_game_market_price_client_connected",
             extra={
@@ -406,14 +376,9 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         )
 
     def disconnect(self) -> None:
-        with self._data_clients_lock:
-            self._connected = False
-            self._connection_generation += 1
-            idle = list(self._idle_data_clients)
-            self._idle_data_clients.clear()
+        self._connected = False
         try:
-            for client in idle:
-                _close_data_client(client)
+            self._data_client_pool.close()
         finally:
             with self._games_lock:
                 self._games.clear()
@@ -823,7 +788,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                     trades = fetch_game_trades(state.game, start_ts, end_ts, client=client)
                     return _TapeFetchOutcome(trades=trades)
             return _TapeFetchOutcome(trades=self._fetch_tape(state.game, start_ts, end_ts))
-        except _ClientDisconnectedError:
+        except PoolClosedError:
             logger.debug(
                 "game_market_trade_fetch_aborted_disconnected",
                 extra={"instrument": state.game.instrument_id},
@@ -847,10 +812,17 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         if not tracked:
             return []
         now_unix = int(now.timestamp())
-        max_workers = min(len(tracked), LIVE_TRADE_FETCH_MAX_WORKERS)
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            fetched = list(pool.map(lambda state: self._fetch_one_tape(state, now_unix), tracked))
-        return list(zip(tracked, fetched, strict=True))
+        mapped = map_ordered_bounded(
+            tracked,
+            lambda state: self._fetch_one_tape(state, now_unix),
+            LIVE_TRADE_FETCH_MAX_WORKERS,
+            catch=(),
+            always_use_pool=True,
+        )
+        return [
+            (state, outcome.value if outcome.value is not None else _TapeFetchOutcome())
+            for state, outcome in mapped
+        ]
 
     def _emit_new_trades(self, state: GameMarketFeedState) -> collections.abc.Iterator[MarketEvent]:
         """One TRADE event per trade not yet emitted for ``state``; a failed read emits nothing."""

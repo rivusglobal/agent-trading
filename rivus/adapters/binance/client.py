@@ -39,8 +39,11 @@ from rivus.core.market_data.fetch.retry import (
     parse_retry_after_seconds,
     raise_for_venue_status,
 )
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
 
 logger = logging.getLogger(__name__)
+_DEFAULT_REQUESTS_GET = requests.get
+_BINANCE_REST_SESSION_POOL_MAX_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -155,6 +158,12 @@ class BinanceClient(MarketDataClient):
             rate=connection.weight_per_minute / 60.0,
             burst=int(connection.weight_per_minute / 60.0),
         )
+        self._rest_session_pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+            factory=requests.Session,
+            close=lambda session: session.close(),
+            max_size=_BINANCE_REST_SESSION_POOL_MAX_SIZE,
+            name="binance_rest",
+        )
 
     @property
     def is_connected(self) -> bool:
@@ -227,6 +236,8 @@ class BinanceClient(MarketDataClient):
 
         if self._ws_thread and self._ws_thread.is_alive():
             self._ws_thread.join(timeout=5.0)
+
+        self._rest_session_pool.drain()
 
         logger.info("Disconnected from Binance WebSocket")
 
@@ -357,7 +368,7 @@ class BinanceClient(MarketDataClient):
 
         self._rate_limiter.wait(tokens=request_weight)
 
-        response = requests.get(url, params=params, timeout=30.0)
+        response = self._rest_get(url, params=params, timeout=30.0)
 
         if response.status_code != 200:
             # Classify through the shared mapping rather than raising a bare builtin
@@ -403,6 +414,12 @@ class BinanceClient(MarketDataClient):
             bars.append(bar_obj)
 
         return bars
+
+    def _rest_get(self, url: str, *, params: dict[str, str], timeout: float) -> requests.Response:
+        if requests.get is not _DEFAULT_REQUESTS_GET:
+            return requests.get(url, params=params, timeout=timeout)
+        with self._rest_session_pool.borrow() as session:
+            return session.get(url, params=params, timeout=timeout)
 
     def _parse_instrument_id(self, instrument_id: str) -> tuple[str, str]:
         return parse_instrument_id(instrument_id)

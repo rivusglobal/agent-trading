@@ -111,6 +111,10 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _noop_close() -> None:
+    return None
+
+
 ListOpenMarkets = Callable[[str], tuple[KalshiMarketSummary, ...]]
 FetchCandlesticksBatch = Callable[
     [Sequence[str], int, int, int],
@@ -126,6 +130,7 @@ class KalshiSportsOddsLiveSeams:
     fetch_candlesticks_batch: FetchCandlesticksBatch
     now: Callable[[], datetime] = _utc_now
     sleep: Callable[[float], None] = time.sleep
+    close: Callable[[], None] = _noop_close
 
 
 def default_kalshi_sports_odds_live_seams() -> KalshiSportsOddsLiveSeams:
@@ -153,6 +158,7 @@ def default_kalshi_sports_odds_live_seams() -> KalshiSportsOddsLiveSeams:
     return KalshiSportsOddsLiveSeams(
         list_open_markets=_list_open,
         fetch_candlesticks_batch=_fetch_batch,
+        close=client.close,
     )
 
 
@@ -221,6 +227,7 @@ class KalshiSportsOddsLiveClient(MarketDataClient):
         self._fetch_candlesticks_batch = resolved.fetch_candlesticks_batch
         self._now = resolved.now
         self._sleep = resolved.sleep
+        self._close_http = resolved.close
         self._aux_field_names = (
             frozenset(KALSHI_SPORTS_ODDS_FIELD_NAMES)
             if declared_fields is None
@@ -300,8 +307,8 @@ class KalshiSportsOddsLiveClient(MarketDataClient):
         bootstrap_targets, incremental_targets = self._classify_tracked_games(games, now)
 
         events: list[MarketEvent] = []
-        for target in bootstrap_targets:
-            events.extend(self._bootstrap_game(target, now))
+        if bootstrap_targets:
+            events.extend(self._bootstrap_games(bootstrap_targets, now))
         if incremental_targets:
             events.extend(self._poll_incremental_batch(incremental_targets, now, minute_close))
 
@@ -484,37 +491,56 @@ class KalshiSportsOddsLiveClient(MarketDataClient):
             )
         return None
 
+    def _bootstrap_games(
+        self,
+        targets: Sequence[_MatchedPollTarget],
+        now: datetime,
+    ) -> list[MarketEvent]:
+        """Bootstrap newly-matched games, batching same-window targets into one API call."""
+        end_ts = int(now.timestamp())
+        by_start_ts: dict[int, list[_MatchedPollTarget]] = {}
+        for target in targets:
+            start_dt = target.game.kickoff_utc - KALSHI_CANDLESTICK_PRE_KICKOFF_WINDOW
+            start_ts = int(start_dt.timestamp())
+            if end_ts < start_ts:
+                continue
+            by_start_ts.setdefault(start_ts, []).append(target)
+
+        events: list[MarketEvent] = []
+        for start_ts, group in by_start_ts.items():
+            tickers: list[str] = []
+            for target in group:
+                tickers.append(target.match.home_ticker)
+                if target.match.away_ticker is not None:
+                    tickers.append(target.match.away_ticker)
+            try:
+                candles_by_ticker = self._fetch_candlesticks_batch(
+                    tickers, start_ts, end_ts, KALSHI_CANDLESTICK_PERIOD_MINUTES
+                )
+            except _FETCH_ERRORS as exc:
+                for target in group:
+                    self._note_game_failure(
+                        target.game.instrument_id, target.match.home_ticker, target.state, exc
+                    )
+                continue
+            for target in group:
+                target.state.failure_streak = 0
+                target.state.bootstrapped = True
+                home_candles = candles_by_ticker.get(target.match.home_ticker, ())
+                away_candles = (
+                    candles_by_ticker.get(target.match.away_ticker, ())
+                    if target.match.away_ticker is not None
+                    else ()
+                )
+                events.extend(self._process_game_candles(target, home_candles, away_candles, now))
+        return events
+
     def _bootstrap_game(
         self,
         target: _MatchedPollTarget,
         now: datetime,
     ) -> list[MarketEvent]:
-        game, match, state = target.game, target.match, target.state
-        start_dt = game.kickoff_utc - KALSHI_CANDLESTICK_PRE_KICKOFF_WINDOW
-        start_ts = int(start_dt.timestamp())
-        end_ts = int(now.timestamp())
-        if end_ts < start_ts:
-            return []
-        tickers = (
-            [match.home_ticker, match.away_ticker]
-            if match.away_ticker is not None
-            else [match.home_ticker]
-        )
-        try:
-            candles_by_ticker = self._fetch_candlesticks_batch(
-                tickers, start_ts, end_ts, KALSHI_CANDLESTICK_PERIOD_MINUTES
-            )
-        except _FETCH_ERRORS as exc:
-            self._note_game_failure(game.instrument_id, match.home_ticker, state, exc)
-            return []
-
-        state.failure_streak = 0
-        state.bootstrapped = True
-        home_candles = candles_by_ticker.get(match.home_ticker, ())
-        away_candles = (
-            candles_by_ticker.get(match.away_ticker, ()) if match.away_ticker is not None else ()
-        )
-        return self._process_game_candles(target, home_candles, away_candles, now)
+        return self._bootstrap_games((target,), now)
 
     def _poll_incremental_batch(
         self,
@@ -771,9 +797,12 @@ class KalshiSportsOddsLiveClient(MarketDataClient):
 
     def disconnect(self) -> None:
         self._connected = False
-        self._states.clear()
-        self._series_cache.clear()
-        self._market_refresh_failures.clear()
+        try:
+            self._close_http()
+        finally:
+            self._states.clear()
+            self._series_cache.clear()
+            self._market_refresh_failures.clear()
 
     @property
     def is_connected(self) -> bool:

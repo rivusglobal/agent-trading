@@ -31,8 +31,12 @@ from rivus.adapters.espn.types import EspnSummary
 from rivus.core.contracts.market_event import EventType, MarketEvent
 from rivus.core.market_data.bars.ensure.vendor_text import transport_label
 from rivus.core.market_data.client import Bar, MarketDataClient
+from rivus.core.market_data.http_pool import MapOutcome, map_ordered_bounded
 from rivus.core.market_data.strictly_increasing_stamp import strictly_increasing_stamp
-from rivus.core.prediction_markets.game_market.constant import LIVE_FEED_POLL_SECONDS
+from rivus.core.prediction_markets.game_market.constant import (
+    LIVE_FEED_POLL_SECONDS,
+    LIVE_TRADE_FETCH_MAX_WORKERS,
+)
 from rivus.core.prediction_markets.game_market.gamestate_fields import SPORTS_GAMESTATE_FIELD_NAMES
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 from rivus.core.prediction_markets.game_market.live_aux_fields import TrackedLiveGame
@@ -69,6 +73,14 @@ class _GamestateGameState:
     last_emitted_ts: datetime | None = None
     ended: bool = False
     failure_streak: int = 0
+
+
+@dataclass(frozen=True)
+class _GamestatePollTarget:
+    game: TrackedLiveGame
+    league: LeagueSpec
+    event_id: str
+    state: _GamestateGameState
 
 
 class EspnSportsGamestateClient(MarketDataClient):
@@ -113,7 +125,7 @@ class EspnSportsGamestateClient(MarketDataClient):
         for stale_id in [key for key in self._states if key not in active_ids]:
             del self._states[stale_id]
 
-        events: list[MarketEvent] = []
+        targets: list[_GamestatePollTarget] = []
         for game in games:
             if not isinstance(game.league, LeagueSpec) or game.provider_event_id is None:
                 continue
@@ -122,19 +134,43 @@ class EspnSportsGamestateClient(MarketDataClient):
             state = self._states.setdefault(game.instrument_id, _GamestateGameState())
             if state.ended:
                 continue
-            events.extend(self._poll_game(game, game.league, game.provider_event_id, state, now))
+            targets.append(
+                _GamestatePollTarget(
+                    game=game,
+                    league=game.league,
+                    event_id=game.provider_event_id,
+                    state=state,
+                )
+            )
+
+        if not targets:
+            return []
+
+        fetched = map_ordered_bounded(
+            targets,
+            lambda target: self._fetch_summary(target.league, target.event_id),
+            LIVE_TRADE_FETCH_MAX_WORKERS,
+            catch=(OSError, ValueError, EspnSummaryInvalidError),
+        )
+        events: list[MarketEvent] = []
+        for target, outcome in fetched:
+            events.extend(self._handle_fetched_summary(target, outcome, now))
         return events
 
-    def _poll_game(
+    def _handle_fetched_summary(
         self,
-        game: TrackedLiveGame,
-        league: LeagueSpec,
-        event_id: str,
-        state: _GamestateGameState,
+        target: _GamestatePollTarget,
+        outcome: MapOutcome[EspnSummary],
         now: datetime,
     ) -> list[MarketEvent]:
+        game, league, event_id, state = target.game, target.league, target.event_id, target.state
+        if outcome.error is not None:
+            self._note_failure(game.instrument_id, league.code, event_id, state, outcome.error)
+            return []
+        summary = outcome.value
+        if summary is None:
+            return []
         try:
-            summary = self._fetch_summary(league, event_id)
             if not summary_has_plays(summary, league.parser_key):
                 if espn_game_state(summary) != "post" and state.last_sequence < 0:
                     state.failure_streak = 0

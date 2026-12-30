@@ -61,6 +61,8 @@ from rivus.core.infra.failures.egress_redaction import (
 )
 from rivus.core.market_data.bar_stream.log_safe_exception import raw_exception_text
 from rivus.core.market_data.client import Bar, MarketDataClient
+from rivus.core.market_data.http_pool import MapOutcome, map_ordered_bounded
+from rivus.core.prediction_markets.data.constant import NBA_LIVE_COMPLETION_MAX_WORKERS
 from rivus.core.prediction_markets.data.nba_schedule_constant import NbaGameType
 from rivus.core.prediction_markets.data.pbp_gamestate_parser import (
     GameStateSnapshot,
@@ -224,10 +226,10 @@ class EspnNbaGamestateClient(MarketDataClient):
                 )
             with self._games_lock:
                 active_items = list(self._games.items())
-            for inst, state in active_items:
-                yield from self._new_quote_events(inst, state)
+            for inst, state, outcome in self._fetch_all_pbp(active_items):
+                yield from self._emit_pbp_outcome(inst, state, outcome)
             self._retire_completed()
-            if self._poll_interval_s > 0:
+            if self._connected and self._poll_interval_s > 0:
                 time.sleep(self._poll_interval_s)
 
     def _discover_games(self) -> list[NbaFeedGame]:
@@ -310,25 +312,70 @@ class EspnNbaGamestateClient(MarketDataClient):
         )
 
     @staticmethod
+    def _note_pbp_fetch_error(state: _EspnGameState, exc: Exception) -> None:
+        state.pbp_failure_streak += 1
+        summary = redact_and_cap_log_tail(
+            redact_job_error_text(raw_exception_text(exc)), FAILURE_SUMMARY_MAX_CHARS
+        )
+        (logger.error if state.pbp_failure_streak == 1 else logger.warning)(
+            "espn_nba_gamestate_pbp_fetch_failed",
+            extra={
+                "game_id": state.game_id,
+                "espn_game_id": state.espn_game_id,
+                "error": summary,
+                "consecutive_failed_polls": state.pbp_failure_streak,
+            },
+        )
+
+    @staticmethod
     def _fetch_pbp(state: _EspnGameState, espn_game_id: str) -> list[dict[str, Any]] | None:
         """The ESPN PBP rows, or None after logging the failure (streak-deduplicated)."""
         try:
             return _fetch_pbp_from_espn(espn_game_id).to_dict("records")
         except _ESPN_PBP_FETCH_ERRORS as exc:
-            state.pbp_failure_streak += 1
-            summary = redact_and_cap_log_tail(
-                redact_job_error_text(raw_exception_text(exc)), FAILURE_SUMMARY_MAX_CHARS
-            )
-            (logger.error if state.pbp_failure_streak == 1 else logger.warning)(
-                "espn_nba_gamestate_pbp_fetch_failed",
+            EspnNbaGamestateClient._note_pbp_fetch_error(state, exc)
+            return None
+
+    def _fetch_all_pbp(
+        self, active_items: Sequence[tuple[str, _EspnGameState]]
+    ) -> list[tuple[str, _EspnGameState, MapOutcome[list[dict[str, Any]]]]]:
+        """Fetch raw ESPN PBP concurrently for all active games with an ESPN id, in game order."""
+        ready = [(inst, state) for inst, state in active_items if state.espn_game_id]
+        if not ready:
+            return []
+        mapped = map_ordered_bounded(
+            ready,
+            lambda item: _fetch_pbp_from_espn(item[1].espn_game_id or "").to_dict("records"),
+            NBA_LIVE_COMPLETION_MAX_WORKERS,
+            catch=_ESPN_PBP_FETCH_ERRORS,
+        )
+        return [(inst, state, outcome) for (inst, state), outcome in mapped]
+
+    def _emit_pbp_outcome(
+        self,
+        inst: str,
+        state: _EspnGameState,
+        outcome: MapOutcome[list[dict[str, Any]]],
+    ) -> collections.abc.Iterator[MarketEvent]:
+        if outcome.error is not None:
+            self._note_pbp_fetch_error(state, outcome.error)
+            return
+        pbp_rows = outcome.value
+        if pbp_rows is None:
+            return
+        if state.pbp_failure_streak:
+            logger.info(
+                "espn_nba_gamestate_pbp_recovered",
                 extra={
                     "game_id": state.game_id,
-                    "espn_game_id": state.espn_game_id,
-                    "error": summary,
-                    "consecutive_failed_polls": state.pbp_failure_streak,
+                    "failed_polls": state.pbp_failure_streak,
                 },
             )
-            return None
+            state.pbp_failure_streak = 0
+        if not pbp_rows:
+            return
+        norm_rows = normalize_pbp_rows(pbp_rows).to_dict("records")
+        yield from self._emit_norm_rows(inst, state, norm_rows)
 
     @staticmethod
     def _event_num(norm_row: Mapping[str, object]) -> int:
@@ -368,7 +415,11 @@ class EspnNbaGamestateClient(MarketDataClient):
     ) -> collections.abc.Iterator[MarketEvent]:
         """Step 3: fetch PBP for one game; yield a QUOTE for each play not yet emitted."""
         norm_rows = self._fetch_norm_rows(state)
+        yield from self._emit_norm_rows(inst, state, norm_rows)
 
+    def _emit_norm_rows(
+        self, inst: str, state: _EspnGameState, norm_rows: list[dict[str, Any]]
+    ) -> collections.abc.Iterator[MarketEvent]:
         # Filter to only rows we have not yet emitted.
         # EVENTNUM is the sequenceNumber from ESPN; treat as int for ordering.
         new_rows = []
@@ -414,11 +465,16 @@ class EspnNbaGamestateClient(MarketDataClient):
         with self._games_lock:
             snapshot_items = list(self._games.items())
 
-        to_retire: list[str] = []
-        for inst, state in snapshot_items:
-            espn_id = state.espn_game_id
-            if espn_id and _fetch_espn_game_completed_by_espn_id(espn_id):
-                to_retire.append(inst)
+        checked = [
+            (inst, state.espn_game_id) for inst, state in snapshot_items if state.espn_game_id
+        ]
+        mapped = map_ordered_bounded(
+            checked,
+            lambda item: _fetch_espn_game_completed_by_espn_id(item[1]),
+            NBA_LIVE_COMPLETION_MAX_WORKERS,
+            catch=(),
+        )
+        to_retire = [inst for (inst, _), outcome in mapped if outcome.value]
 
         if to_retire:
             with self._games_lock:

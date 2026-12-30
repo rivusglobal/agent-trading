@@ -6,6 +6,7 @@ must never crash the perpetual live feed.
 
 from __future__ import annotations
 
+import atexit
 import logging
 
 import pandas as pd
@@ -18,7 +19,11 @@ from rivus.adapters.espn.market_data.constant import (
 )
 from rivus.core.infra.failures.caught_exception_log import log_caught_exception
 from rivus.core.infra.process.state import register_process_cache
-from rivus.core.prediction_markets.data.constant import RealTimeQuality
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
+from rivus.core.prediction_markets.data.constant import (
+    NBA_LIVE_COMPLETION_MAX_WORKERS,
+    RealTimeQuality,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +35,45 @@ _ESPN_FETCH_ERRORS = (
     IndexError,
 )
 
-# Shared session (module-level for monkeypatching in tests)
+_USER_AGENT = "Mozilla/5.0"
+# Retained for tests that monkeypatch ``helpers._SESSION`` or ``helpers._SESSION.get``.
 _SESSION = requests.Session()
-_SESSION.headers["User-Agent"] = "Mozilla/5.0"
+_SESSION.headers["User-Agent"] = _USER_AGENT
+_DEFAULT_SESSION = _SESSION
+_DEFAULT_SESSION_GET = _SESSION.get
+
+
+def _make_espn_session() -> requests.Session:
+    session = requests.Session()
+    session.headers["User-Agent"] = _USER_AGENT
+    return session
+
+
+_HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+    factory=_make_espn_session,
+    close=lambda session: session.close(),
+    max_size=max(8, NBA_LIVE_COMPLETION_MAX_WORKERS * 2),
+    name="espn_nba_helpers",
+)
+atexit.register(_HTTP_SESSION_POOL.close)
+register_process_cache(
+    "rivus.adapters.espn.market_data.helpers._HTTP_SESSION_POOL",
+    _HTTP_SESSION_POOL.drain,
+)
+
+
+def _espn_get(
+    url: str, *, params: dict[str, str] | None = None, timeout: int = 10
+) -> requests.Response:
+    if _SESSION is not _DEFAULT_SESSION or _SESSION.get != _DEFAULT_SESSION_GET:
+        if params is None:
+            return _SESSION.get(url, timeout=timeout)
+        return _SESSION.get(url, params=params, timeout=timeout)
+    with _HTTP_SESSION_POOL.borrow() as session:
+        if params is None:
+            return session.get(url, timeout=timeout)
+        return session.get(url, params=params, timeout=timeout)
+
 
 # Registry mapping NBA game_id → ESPN event ID.
 # Shared between the live bar producer and EspnNbaGamestateClient.
@@ -72,7 +113,7 @@ def _fetch_espn_game_id(home_tricode: str, away_tricode: str) -> str | None:
         return any(nba.startswith(e) or e.startswith(nba) for e in espn_list if e)
 
     try:
-        resp = _SESSION.get(
+        resp = _espn_get(
             ESPN_NBA_SCOREBOARD_URL,
             timeout=10,
         )
@@ -111,7 +152,7 @@ def _fetch_pbp_from_espn(espn_game_id: str) -> pd.DataFrame:
     ``wallclock`` is the real event time and is kept at full one-second resolution as
     REALTIME (``parse_pbp_to_gamestate`` keys the state to it).
     """
-    resp = _SESSION.get(
+    resp = _espn_get(
         ESPN_NBA_SUMMARY_URL,
         params={"event": espn_game_id},
         timeout=10,
@@ -207,7 +248,7 @@ def _fetch_espn_game_completed_by_espn_id(espn_id: str) -> bool:
     """
 
     try:
-        resp = _SESSION.get(
+        resp = _espn_get(
             ESPN_NBA_SUMMARY_URL,
             params={"event": espn_id},
             timeout=10,

@@ -1,0 +1,797 @@
+"""Unit and concurrency tests for BoundedClientLeasePool, map_ordered_bounded, and adoption."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import threading
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import cast
+
+import pandas as pd
+import pytest
+
+from rivus.adapters.binance.client import BinanceClient
+from rivus.adapters.coinbase.client import CoinbaseClient
+from rivus.adapters.espn import core_odds_fetch, nfl_summary_fetch
+from rivus.adapters.espn.market_data import helpers as espn_helpers
+from rivus.adapters.espn.market_data import nba_gamestate_client as nba_gs_mod
+from rivus.adapters.espn.market_data.core_odds_live_client import (
+    EspnCoreOddsLiveClient,
+    EspnCoreOddsLiveSeams,
+)
+from rivus.adapters.espn.market_data.sports_gamestate_client import (
+    EspnSportsGamestateClient,
+    SportsGamestateLiveSeams,
+)
+from rivus.adapters.espn.types import EspnCoreOddsPayload, EspnSummary
+from rivus.adapters.kalshi.market_data import client as kalshi_client_mod
+from rivus.adapters.kalshi.market_data import sports_odds_live_client as kalshi_live_mod
+from rivus.adapters.kalshi.market_data.client import KalshiPublicMarketDataClient
+from rivus.adapters.kalshi.market_data.constant import KALSHI_CBB_GAME_SERIES
+from rivus.adapters.kalshi.market_data.sports_odds_live_client import (
+    KalshiSportsOddsLiveClient,
+    KalshiSportsOddsLiveSeams,
+)
+from rivus.adapters.kalshi.market_data.types import (
+    KalshiCandlestick,
+    KalshiMarketStatus,
+    KalshiMarketSummary,
+)
+from rivus.adapters.okx.client import OKXClient
+from rivus.adapters.polymarket.game_markets import bounded_json_get as bounded_get_mod
+from rivus.core.market_data.http_pool import (
+    BoundedClientLeasePool,
+    PoolClosedError,
+    map_ordered_bounded,
+    run_coroutine_sync,
+)
+from rivus.core.prediction_markets.game_market.league_table import LEAGUE_BY_CODE, league_spec
+from rivus.core.prediction_markets.game_market.live_aux_fields import TrackedLiveGame
+
+_UTC = timezone.utc
+
+
+class _FakeRawStream:
+    def __init__(self, body: bytes) -> None:
+        self._buf = io.BytesIO(body)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+
+class _FakeStreamResponse:
+    def __init__(self, payload: object, *, status_code: int = 200) -> None:
+        self.status_code = status_code
+        self.headers: dict[str, str] = {}
+        body = json.dumps(payload).encode("utf-8")
+        self.raw = SimpleNamespace(_fp=_FakeRawStream(body))
+        self.text = body.decode("utf-8")
+        self.closed = False
+
+    def json(self) -> object:
+        return json.loads(self.text)
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise OSError(f"HTTP {self.status_code}")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _TrackingSession:
+    def __init__(self, response_factory: Callable[..., _FakeStreamResponse]) -> None:
+        self._response_factory = response_factory
+        self.headers: dict[str, str] = {}
+        self.get_calls = 0
+        self.closed = False
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.peak_in_flight = 0
+
+    def get(self, url: str, **kwargs: object) -> _FakeStreamResponse:
+        with self._lock:
+            self.in_flight += 1
+            self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+            self.get_calls += 1
+        try:
+            return self._response_factory(url, **kwargs)
+        finally:
+            with self._lock:
+                self.in_flight -= 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+# ---------------------------------------------------------------------------
+# BoundedClientLeasePool & map_ordered_bounded unit/concurrency tests
+# ---------------------------------------------------------------------------
+
+
+def test_lease_pool_exclusive_ownership_cap_reentrant_close_and_error_isolation() -> None:
+    created: list[_Client] = []
+    closed_labels: list[str] = []
+
+    class _Client:
+        def __init__(self, idx: int, *, fail_close: bool = False) -> None:
+            self.label = f"c{idx}"
+            self.fail_close = fail_close
+            self._lock = threading.Lock()
+            self.in_flight = 0
+            self.peak = 0
+            self.closed = False
+
+    def _factory() -> _Client:
+        client = _Client(len(created))
+        created.append(client)
+        return client
+
+    def _close(client: _Client) -> None:
+        client.closed = True
+        closed_labels.append(client.label)
+        if client.fail_close:
+            raise OSError(f"{client.label} close failed")
+
+    with pytest.raises(ValueError, match="max_size"):
+        BoundedClientLeasePool(factory=_factory, close=_close, max_size=0)
+
+    pool: BoundedClientLeasePool[_Client] = BoundedClientLeasePool(
+        factory=_factory,
+        close=_close,
+        max_size=3,
+        name="test_pool",
+        initially_open=False,
+    )
+    with pytest.raises(PoolClosedError, match="not connected"):
+        with pool.borrow():
+            pass
+
+    pool.open()
+
+    # 1. Exclusive per-thread ownership across 6 concurrent threads.
+    barrier = threading.Barrier(6, timeout=3.0)
+
+    def _worker(_idx: int) -> str:
+        with pool.borrow() as client:
+            with client._lock:
+                client.in_flight += 1
+                client.peak = max(client.peak, client.in_flight)
+            try:
+                barrier.wait()
+                time.sleep(0.01)
+                return client.label
+            finally:
+                with client._lock:
+                    client.in_flight -= 1
+
+    outcomes = map_ordered_bounded(list(range(6)), _worker, max_workers=6)
+    assert all(out.ok for _, out in outcomes)
+    assert all(client.peak == 1 for client in created)
+    # Pool cap is 3: 6 concurrent leases create 6 clients, returning closes 3 excess.
+    assert len(created) == 6
+    assert pool.idle_count == 3
+    assert len(closed_labels) == 3
+
+    # 2. Per-client close error isolation + running event-loop safety.
+    pool._idle[0].fail_close = True
+
+    async def _close_from_running_loop() -> None:
+        assert run_coroutine_sync(asyncio.sleep(0, result="ok")) == "ok"
+        pool.close()
+
+    asyncio.run(_close_from_running_loop())
+    assert not pool.is_open
+    assert pool.idle_count == 0
+    assert len(closed_labels) == 6
+
+
+def test_lease_pool_reentrant_close_and_drain() -> None:
+    # 1. Re-entrant close() inside factory() never deadlocks and never leaks the created client.
+    reentrant_log: list[str] = []
+
+    def _reentrant_factory() -> str:
+        reentrant_log.append("create")
+        reentrant_pool.close()
+        return "stale-client"
+
+    def _reentrant_close(client: str) -> None:
+        reentrant_log.append(f"close:{client}")
+
+    reentrant_pool: BoundedClientLeasePool[str] = BoundedClientLeasePool(
+        factory=_reentrant_factory,
+        close=_reentrant_close,
+        max_size=2,
+        name="reentrant_pool",
+    )
+    with pytest.raises(PoolClosedError):
+        with reentrant_pool.borrow():
+            pass
+    assert reentrant_log == ["create", "close:stale-client"]
+    assert reentrant_pool.idle_count == 0
+
+    # 2. drain() closes idle clients and rotates generation while staying open.
+    drained: list[str] = []
+    drain_pool: BoundedClientLeasePool[str] = BoundedClientLeasePool(
+        factory=lambda: f"d{len(drained)}",
+        close=drained.append,
+        max_size=2,
+        name="drain_pool",
+    )
+    with drain_pool.borrow() as first:
+        assert first == "d0"
+    assert drain_pool.idle_count == 1
+    drain_pool.drain()
+    assert drain_pool.is_open
+    assert drain_pool.idle_count == 0
+    assert drained == ["d0"]
+
+
+def test_map_ordered_bounded_preserves_order_isolates_errors_and_caps_workers() -> None:
+    with pytest.raises(ValueError, match="max_workers"):
+        map_ordered_bounded([1], lambda x: x, max_workers=0)
+    assert map_ordered_bounded([], lambda x: x, max_workers=2) == []
+
+    # Preserves input order even when later items finish faster, and isolates errors.
+    def _work(item: int) -> int:
+        time.sleep((4 - item) * 0.005)
+        if item == 2:
+            raise ValueError("bad item 2")
+        return item * 10
+
+    results = map_ordered_bounded([0, 1, 2, 3, 4], _work, max_workers=3, catch=(ValueError,))
+    assert [item for item, _ in results] == [0, 1, 2, 3, 4]
+    assert [out.value for _, out in results] == [0, 10, None, 30, 40]
+    assert isinstance(results[2][1].error, ValueError)
+    assert all(out.ok for idx, (_, out) in enumerate(results) if idx != 2)
+
+    # always_use_pool=True runs a single item off the caller thread.
+    caller_tid = threading.get_ident()
+    single = map_ordered_bounded(
+        [1], lambda _x: threading.get_ident(), max_workers=2, always_use_pool=True
+    )
+    assert single[0][1].value != caller_tid
+
+
+# ---------------------------------------------------------------------------
+# nfl_summary_fetch, core_odds_fetch, bounded_json_get pooling & _IN_FLIGHT pruning
+# ---------------------------------------------------------------------------
+
+
+def test_nfl_summary_fetch_prunes_in_flight_and_reuses_pooled_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions: list[_TrackingSession] = []
+
+    def _make_session() -> _TrackingSession:
+        sess = _TrackingSession(lambda _url, **_kw: _FakeStreamResponse({"header": {}}))
+        sessions.append(sess)
+        return sess
+
+    pool: BoundedClientLeasePool[_TrackingSession] = BoundedClientLeasePool(
+        factory=_make_session,
+        close=lambda s: s.close(),
+        max_size=2,
+        name="test_nfl_summary",
+    )
+    monkeypatch.setattr(nfl_summary_fetch, "_HTTP_SESSION_POOL", pool)
+    monkeypatch.setattr(nfl_summary_fetch, "_IN_FLIGHT", {})
+
+    # Seed a dead thread entry to confirm dead-thread pruning also works on entry.
+    dead_thread = threading.Thread(target=lambda: None)
+    dead_thread.start()
+    dead_thread.join(timeout=2.0)
+    nfl_summary_fetch._IN_FLIGHT["stale#000"] = dead_thread
+
+    league = LEAGUE_BY_CODE["nfl"]
+    got1 = nfl_summary_fetch.fetch_espn_nfl_summary(league, "401000001")
+    got2 = nfl_summary_fetch.fetch_espn_nfl_summary(league, "401000002")
+
+    assert got1 == {"header": {}}
+    assert got2 == {"header": {}}
+    assert nfl_summary_fetch._IN_FLIGHT == {}
+    assert len(sessions) == 1
+    assert sessions[0].get_calls == 2
+    pool.close()
+    assert sessions[0].closed
+
+
+def test_bounded_json_get_and_core_odds_fetch_reuse_pooled_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bounded_sessions: list[_TrackingSession] = []
+
+    def _make_bounded_session() -> _TrackingSession:
+        sess = _TrackingSession(lambda _url, **_kw: _FakeStreamResponse({"ok": True}))
+        bounded_sessions.append(sess)
+        return sess
+
+    bounded_pool: BoundedClientLeasePool[_TrackingSession] = BoundedClientLeasePool(
+        factory=_make_bounded_session,
+        close=lambda s: s.close(),
+        max_size=2,
+        name="test_bounded",
+    )
+    monkeypatch.setattr(bounded_get_mod, "_HTTP_SESSION_POOL", bounded_pool)
+    assert bounded_get_mod.bounded_json_get("https://gamma-api.polymarket.com/events", {}) == {
+        "ok": True
+    }
+    assert bounded_get_mod.bounded_json_get("https://gamma-api.polymarket.com/sports", {}) == {
+        "ok": True
+    }
+    assert len(bounded_sessions) == 1
+    assert bounded_sessions[0].get_calls == 2
+    bounded_pool.close()
+    assert bounded_sessions[0].closed
+
+    odds_sessions: list[_TrackingSession] = []
+
+    def _make_odds_session() -> _TrackingSession:
+        sess = _TrackingSession(lambda _url, **_kw: _FakeStreamResponse({"items": []}))
+        odds_sessions.append(sess)
+        return sess
+
+    odds_pool: BoundedClientLeasePool[_TrackingSession] = BoundedClientLeasePool(
+        factory=_make_odds_session,
+        close=lambda s: s.close(),
+        max_size=2,
+        name="test_core_odds",
+    )
+    monkeypatch.setattr(core_odds_fetch, "_HTTP_SESSION_POOL", odds_pool)
+    monkeypatch.setattr(core_odds_fetch, "_IN_FLIGHT", {})
+    assert core_odds_fetch.fetch_espn_core_odds(LEAGUE_BY_CODE["nba"], "401000001") == {"items": []}
+    assert core_odds_fetch.fetch_espn_core_odds(LEAGUE_BY_CODE["nba"], "401000002") == {"items": []}
+    assert core_odds_fetch._IN_FLIGHT == {}
+    assert len(odds_sessions) == 1
+    assert odds_sessions[0].get_calls == 2
+    odds_pool.close()
+    assert odds_sessions[0].closed
+
+
+# ---------------------------------------------------------------------------
+# Concurrent polling in ESPN live clients
+# ---------------------------------------------------------------------------
+
+
+def test_espn_sports_gamestate_and_core_odds_live_clients_poll_concurrently() -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    now = kickoff + timedelta(minutes=5)
+    cbb = league_spec("cbb")
+    games = [
+        TrackedLiveGame(
+            instrument_id=f"polymarket_sports:cbb-a{i}-h{i}-2026-03-19",
+            slug=f"cbb-a{i}-h{i}-2026-03-19",
+            league=cbb,
+            kickoff_utc=kickoff,
+            provider_event_id=f"40100000{i}",
+            home_name=f"Home{i}",
+            away_name=f"Away{i}",
+            provider_state="in",
+        )
+        for i in range(4)
+    ]
+
+    # 1. EspnSportsGamestateClient: barrier of 4 proves all 4 games poll concurrently.
+    gs_barrier = threading.Barrier(4, timeout=3.0)
+
+    def _fetch_summary(_league: object, event_id: str) -> EspnSummary:
+        gs_barrier.wait()
+        if event_id == "401000001":
+            raise OSError("transient espn error")
+        return cast(
+            EspnSummary,
+            {
+                "header": {
+                    "competitions": [{"status": {"type": {"state": "in", "completed": False}}}]
+                },
+                "plays": [
+                    {
+                        "sequenceNumber": "1",
+                        "wallclock": "2026-03-19T18:01:00Z",
+                        "homeScore": 2,
+                        "awayScore": 0,
+                        "period": {"number": 1},
+                        "clock": {"displayValue": "19:20"},
+                    }
+                ],
+            },
+        )
+
+    gs_client = EspnSportsGamestateClient(
+        tracked_games=lambda: games,
+        poll_interval_s=0.0,
+        seams=SportsGamestateLiveSeams(
+            fetch_summary=_fetch_summary,
+            now=lambda: now,
+            sleep=lambda _s: None,
+        ),
+    )
+    gs_events = gs_client.poll_once()
+    assert [e.instrument_id for e in gs_events] == [
+        games[0].instrument_id,
+        games[2].instrument_id,
+        games[3].instrument_id,
+    ]
+
+    # 2. EspnCoreOddsLiveClient: barrier of 4 proves all 4 games poll concurrently.
+    odds_barrier = threading.Barrier(4, timeout=3.0)
+
+    def _fetch_odds(_league: object, event_id: str) -> EspnCoreOddsPayload:
+        odds_barrier.wait()
+        if event_id == "401000002":
+            raise OSError("transient core odds error")
+        return cast(
+            EspnCoreOddsPayload,
+            {
+                "items": [
+                    {
+                        "provider": {"id": "100", "name": "Draft Kings", "priority": 1},
+                        "open": {"total": {"american": "145.5"}},
+                        "homeTeamOdds": {
+                            "open": {
+                                "pointSpread": {"american": "-4.5"},
+                                "moneyLine": {"american": "-200"},
+                            }
+                        },
+                        "awayTeamOdds": {
+                            "open": {
+                                "pointSpread": {"american": "+4.5"},
+                                "moneyLine": {"american": "+170"},
+                            }
+                        },
+                    }
+                ]
+            },
+        )
+
+    odds_client = EspnCoreOddsLiveClient(
+        tracked_games=lambda: games,
+        poll_interval_s=0.0,
+        seams=EspnCoreOddsLiveSeams(
+            fetch_odds=_fetch_odds,
+            now=lambda: kickoff - timedelta(hours=1),
+            sleep=lambda _s: None,
+        ),
+    )
+    odds_events = odds_client.poll_once()
+    assert [e.instrument_id for e in odds_events] == [
+        games[0].instrument_id,
+        games[1].instrument_id,
+        games[3].instrument_id,
+    ]
+
+
+def test_espn_nba_gamestate_client_polls_pbp_and_retire_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pbp_barrier = threading.Barrier(4, timeout=3.0)
+    retire_barrier = threading.Barrier(4, timeout=3.0)
+
+    def _fake_pbp(espn_id: str) -> pd.DataFrame:
+        pbp_barrier.wait()
+        if espn_id == "1":
+            raise OSError("pbp timeout")
+        return pd.DataFrame()
+
+    def _fake_completed(espn_id: str) -> bool:
+        retire_barrier.wait()
+        return espn_id != "0"
+
+    monkeypatch.setattr(nba_gs_mod, "_fetch_pbp_from_espn", _fake_pbp)
+    monkeypatch.setattr(nba_gs_mod, "_fetch_espn_game_completed_by_espn_id", _fake_completed)
+
+    client = nba_gs_mod.EspnNbaGamestateClient(game_types=("regular",), poll_interval_s=1)
+    client.connect([])
+    monkeypatch.setattr(client, "_discover_games", list)
+    for idx in range(4):
+        client._games[f"polymarket_nba:{idx}"] = nba_gs_mod._EspnGameState(
+            game_id=str(idx),
+            home_tricode="BOS",
+            away_tricode="MIA",
+            game_date="2026-06-01",
+            espn_game_id=str(idx),
+            initialized=True,
+        )
+
+    def _stop(_seconds: float) -> None:
+        client.disconnect()
+
+    monkeypatch.setattr(nba_gs_mod.time, "sleep", _stop)
+    list(client.stream_events())
+
+    assert client._retired == {"polymarket_nba:1", "polymarket_nba:2", "polymarket_nba:3"}
+    assert client._games == {}
+
+
+def test_espn_nba_helpers_uses_pooled_sessions_under_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions: list[_TrackingSession] = []
+    barrier = threading.Barrier(4, timeout=3.0)
+
+    def _make_session() -> _TrackingSession:
+        def _resp(_url: str, **_kw: object) -> _FakeStreamResponse:
+            barrier.wait()
+            return _FakeStreamResponse(
+                {"header": {"competitions": [{"status": {"type": {"completed": True}}}]}}
+            )
+
+        sess = _TrackingSession(_resp)
+        sessions.append(sess)
+        return sess
+
+    pool: BoundedClientLeasePool[_TrackingSession] = BoundedClientLeasePool(
+        factory=_make_session,
+        close=lambda s: s.close(),
+        max_size=4,
+        name="test_espn_helpers",
+    )
+    monkeypatch.setattr(espn_helpers, "_HTTP_SESSION_POOL", pool)
+
+    results = map_ordered_bounded(
+        ["10", "11", "12", "13"],
+        espn_helpers._fetch_espn_game_completed_by_espn_id,
+        max_workers=4,
+    )
+    assert all(out.value is True for _, out in results)
+    assert len(sessions) == 4
+    assert all(sess.peak_in_flight == 1 for sess in sessions)
+    pool.close()
+    assert all(sess.closed for sess in sessions)
+
+
+# ---------------------------------------------------------------------------
+# Kalshi session reuse, close on disconnect, and batched bootstrap
+# ---------------------------------------------------------------------------
+
+
+def test_kalshi_public_client_reuses_session_and_closes_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions: list[_TrackingSession] = []
+
+    def _make_session() -> _TrackingSession:
+        sess = _TrackingSession(
+            lambda _url, **_kw: _FakeStreamResponse(
+                {"market_settled_ts": "2026-01-01T00:00:00Z", "markets": []}
+            )
+        )
+        sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(kalshi_client_mod.requests, "Session", _make_session)
+
+    # 1. Direct KalshiPublicMarketDataClient reuse & close().
+    client = KalshiPublicMarketDataClient(min_interval_seconds=0.0, sleep=lambda _s: None)
+    client.list_series_markets("KXNBAGAME", include_historical=False, include_live=True)
+    client.list_series_markets("KXNFLGAME", include_historical=False, include_live=True)
+    assert len(sessions) == 1
+    assert sessions[0].get_calls == 2
+    assert not sessions[0].closed
+    client.close()
+    assert sessions[0].closed
+
+    # 2. KalshiSportsOddsLiveClient.disconnect() closes its default HTTP session pool.
+    sessions.clear()
+    live = KalshiSportsOddsLiveClient(tracked_games=lambda: ())
+    live.connect([])
+    live._list_open_markets("KXNBAGAME")
+    assert len(sessions) == 1
+    assert not sessions[0].closed
+    live.disconnect()
+    assert sessions[0].closed
+
+
+def test_kalshi_sports_odds_live_client_batches_same_kickoff_bootstrap() -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    now = kickoff - timedelta(minutes=15)
+    cbb = league_spec("cbb")
+    close_dt = kickoff + timedelta(hours=3)
+
+    markets = (
+        KalshiMarketSummary(
+            ticker="KXNCAAMBGAME-26MAR19DUKEUCONN-UCONN",
+            event_ticker="KXNCAAMBGAME-26MAR19DUKEUCONN",
+            series_ticker=KALSHI_CBB_GAME_SERIES,
+            status=KalshiMarketStatus.ACTIVE,
+            volume=10000.0,
+            open_time=kickoff - timedelta(days=1),
+            close_time=close_dt,
+            expected_expiration_time=close_dt,
+            settlement_ts=None,
+            yes_sub_title="UConn",
+            title="UConn wins",
+            is_historical=False,
+        ),
+        KalshiMarketSummary(
+            ticker="KXNCAAMBGAME-26MAR19DUKEUCONN-DUKE",
+            event_ticker="KXNCAAMBGAME-26MAR19DUKEUCONN",
+            series_ticker=KALSHI_CBB_GAME_SERIES,
+            status=KalshiMarketStatus.ACTIVE,
+            volume=9000.0,
+            open_time=kickoff - timedelta(days=1),
+            close_time=close_dt,
+            expected_expiration_time=close_dt,
+            settlement_ts=None,
+            yes_sub_title="Duke",
+            title="Duke wins",
+            is_historical=False,
+        ),
+        KalshiMarketSummary(
+            ticker="KXNCAAMBGAME-26MAR19KANUNC-UNC",
+            event_ticker="KXNCAAMBGAME-26MAR19KANUNC",
+            series_ticker=KALSHI_CBB_GAME_SERIES,
+            status=KalshiMarketStatus.ACTIVE,
+            volume=10000.0,
+            open_time=kickoff - timedelta(days=1),
+            close_time=close_dt,
+            expected_expiration_time=close_dt,
+            settlement_ts=None,
+            yes_sub_title="North Carolina",
+            title="North Carolina wins",
+            is_historical=False,
+        ),
+        KalshiMarketSummary(
+            ticker="KXNCAAMBGAME-26MAR19KANUNC-KAN",
+            event_ticker="KXNCAAMBGAME-26MAR19KANUNC",
+            series_ticker=KALSHI_CBB_GAME_SERIES,
+            status=KalshiMarketStatus.ACTIVE,
+            volume=9000.0,
+            open_time=kickoff - timedelta(days=1),
+            close_time=close_dt,
+            expected_expiration_time=close_dt,
+            settlement_ts=None,
+            yes_sub_title="Kansas",
+            title="Kansas wins",
+            is_historical=False,
+        ),
+    )
+    games = (
+        TrackedLiveGame(
+            instrument_id="polymarket_sports:cbb-duke-uconn-2026-03-19",
+            slug="cbb-duke-uconn-2026-03-19",
+            league=cbb,
+            kickoff_utc=kickoff,
+            provider_event_id="4011",
+            home_name="UConn Huskies",
+            away_name="Duke Blue Devils",
+            home_school="UConn",
+            away_school="Duke",
+            provider_state="pre",
+        ),
+        TrackedLiveGame(
+            instrument_id="polymarket_sports:cbb-kan-unc-2026-03-19",
+            slug="cbb-kan-unc-2026-03-19",
+            league=cbb,
+            kickoff_utc=kickoff,
+            provider_event_id="4012",
+            home_name="North Carolina Tar Heels",
+            away_name="Kansas Jayhawks",
+            home_school="North Carolina",
+            away_school="Kansas",
+            provider_state="pre",
+        ),
+    )
+
+    batch_calls: list[list[str]] = []
+
+    def _fetch_batch(
+        tickers: object,
+        _start_ts: int,
+        _end_ts: int,
+        _period: int,
+    ) -> dict[str, tuple[KalshiCandlestick, ...]]:
+        ticker_list = list(cast(list[str], tickers))
+        batch_calls.append(ticker_list)
+        candle_times = [kickoff - timedelta(minutes=m) for m in (35, 30, 20)]
+        return {
+            ticker: tuple(
+                KalshiCandlestick(
+                    ts,
+                    0.58 if ticker.endswith(("UCONN", "UNC")) else 0.38,
+                    0.62 if ticker.endswith(("UCONN", "UNC")) else 0.42,
+                    1000.0,
+                    5000.0,
+                )
+                for ts in candle_times
+            )
+            for ticker in ticker_list
+        }
+
+    close_calls = [0]
+    live = KalshiSportsOddsLiveClient(
+        tracked_games=lambda: games,
+        seams=KalshiSportsOddsLiveSeams(
+            list_open_markets=lambda _series: markets,
+            fetch_candlesticks_batch=_fetch_batch,
+            now=lambda: now,
+            sleep=lambda _s: None,
+            close=lambda: close_calls.__setitem__(0, close_calls[0] + 1),
+        ),
+    )
+    events = live.poll_once()
+    # Both same-kickoff games bootstrapped in ONE batched call (4 tickers), not 2 serial calls.
+    assert len(batch_calls) == 1
+    assert len(batch_calls[0]) == 4
+    assert {ev.instrument_id for ev in events} == {g.instrument_id for g in games}
+    live.disconnect()
+    assert close_calls[0] == 1
+    assert kalshi_live_mod._noop_close() is None
+
+
+# ---------------------------------------------------------------------------
+# Crypto REST session reuse & drain on disconnect
+# ---------------------------------------------------------------------------
+
+
+def test_crypto_clients_reuse_rest_session_pool_and_drain_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    okx_sessions: list[_TrackingSession] = []
+    okx = OKXClient()
+    okx._rest_session_pool = BoundedClientLeasePool(
+        factory=lambda: _register(
+            okx_sessions,
+            _TrackingSession(lambda _u, **_kw: _FakeStreamResponse({"code": "0", "data": []})),
+        ),
+        close=lambda s: s.close(),
+        max_size=2,
+        name="okx_test",
+    )
+    okx._rest_get("https://www.okx.com/api/v5/market/history-candles", params={}, timeout=5.0)
+    okx._rest_get("https://www.okx.com/api/v5/market/history-candles", params={}, timeout=5.0)
+    assert len(okx_sessions) == 1
+    assert okx_sessions[0].get_calls == 2
+    okx.disconnect()
+    assert okx_sessions[0].closed
+
+    binance_sessions: list[_TrackingSession] = []
+    binance = BinanceClient()
+    binance._rest_session_pool = BoundedClientLeasePool(
+        factory=lambda: _register(
+            binance_sessions, _TrackingSession(lambda _u, **_kw: _FakeStreamResponse([]))
+        ),
+        close=lambda s: s.close(),
+        max_size=2,
+        name="binance_test",
+    )
+    binance._rest_get("https://api.binance.com/api/v3/klines", params={}, timeout=5.0)
+    binance._rest_get("https://api.binance.com/api/v3/klines", params={}, timeout=5.0)
+    assert len(binance_sessions) == 1
+    assert binance_sessions[0].get_calls == 2
+    binance.disconnect()
+    assert binance_sessions[0].closed
+
+    coinbase_sessions: list[_TrackingSession] = []
+    coinbase = CoinbaseClient(api_key="k", api_secret="s")
+    coinbase._rest_session_pool = BoundedClientLeasePool(
+        factory=lambda: _register(
+            coinbase_sessions,
+            _TrackingSession(lambda _u, **_kw: _FakeStreamResponse({"candles": []})),
+        ),
+        close=lambda s: s.close(),
+        max_size=2,
+        name="coinbase_test",
+    )
+    coinbase._rest_get("https://api.coinbase.com/api/v3/brokerage/test", headers={}, timeout=5.0)
+    coinbase._rest_get("https://api.coinbase.com/api/v3/brokerage/test", headers={}, timeout=5.0)
+    assert len(coinbase_sessions) == 1
+    assert coinbase_sessions[0].get_calls == 2
+    coinbase.disconnect()
+    assert coinbase_sessions[0].closed
+
+    # Pool still usable for post-disconnect historical calls (drain keeps pool open).
+    with ExitStack() as stack:
+        stack.enter_context(okx._rest_session_pool.borrow())
+    assert len(okx_sessions) == 2
+
+
+def _register(items: list[_TrackingSession], sess: _TrackingSession) -> _TrackingSession:
+    items.append(sess)
+    return sess

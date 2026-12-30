@@ -3,11 +3,13 @@ injected."""
 
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import threading
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from typing import Callable
 
 import requests
@@ -21,13 +23,59 @@ from rivus.adapters.espn.constant import (
 )
 from rivus.adapters.espn.errors import EspnNflFetchError
 from rivus.adapters.espn.types import EspnSummary
+from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.errors.code import stored_repr
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
+from rivus.core.prediction_markets.game_market.constant import LIVE_TRADE_FETCH_MAX_WORKERS
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 
 _HTTP_OK = 200
 _IDENTITY_ENCODINGS = frozenset({"", "identity"})
 _IN_FLIGHT: dict[str, threading.Thread] = {}  # summary url + event id -> its latest fetch worker
 _IN_FLIGHT_LOCK = threading.Lock()
+_DEFAULT_REQUESTS_GET = requests.get
+_HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+    factory=requests.Session,
+    close=lambda session: session.close(),
+    max_size=max(8, LIVE_TRADE_FETCH_MAX_WORKERS * 2),
+    name="espn_nfl_summary_fetch",
+)
+atexit.register(_HTTP_SESSION_POOL.close)
+register_process_cache(
+    "rivus.adapters.espn.nfl_summary_fetch._HTTP_SESSION_POOL",
+    _HTTP_SESSION_POOL.drain,
+)
+
+
+@contextmanager
+def _pooled_get(url: str, event_id: str) -> Iterator[requests.Response]:
+    params = {"event": event_id}
+    headers = {"Accept-Encoding": "identity"}
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        with closing(
+            requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=ESPN_NFL_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        ) as response:
+            yield response
+        return
+    with _HTTP_SESSION_POOL.borrow() as session:
+        with closing(
+            session.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=ESPN_NFL_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        ) as response:
+            yield response
 
 
 def fetch_espn_nfl_summary(
@@ -43,8 +91,11 @@ def fetch_espn_nfl_summary(
     url = ESPN_SUMMARY_URL_TEMPLATE.format(
         sport=league.scoreboard_sport, league=league.scoreboard_league
     )
+    key = f"{url}#{event_id}"
     with _IN_FLIGHT_LOCK:
-        previous = _IN_FLIGHT.get(f"{url}#{event_id}")
+        for dead_key in [k for k, worker in _IN_FLIGHT.items() if not worker.is_alive()]:
+            del _IN_FLIGHT[dead_key]
+        previous = _IN_FLIGHT.get(key)
         if previous is not None and previous.is_alive():
             raise EspnNflFetchError(
                 f"ESPN summary {event_id} previous fetch still in flight (abandoned worker)"
@@ -56,9 +107,13 @@ def fetch_espn_nfl_summary(
                 outcome.append(_fetch_blocking(url, event_id, monotonic))
             except OSError as exc:  # EspnNflFetchError and requests errors: handed over verbatim
                 outcome.append(exc)
+            finally:
+                with _IN_FLIGHT_LOCK:
+                    if _IN_FLIGHT.get(key) is threading.current_thread():
+                        del _IN_FLIGHT[key]
 
         thread = threading.Thread(target=work, name="espn-nfl-fetch", daemon=True)
-        _IN_FLIGHT[f"{url}#{event_id}"] = thread
+        _IN_FLIGHT[key] = thread
         thread.start()
     thread.join(ESPN_NFL_FETCH_DEADLINE_SECONDS + ESPN_NFL_HTTP_TIMEOUT_SECONDS)
     if not outcome:
@@ -83,16 +138,7 @@ def _fetch_blocking(url: str, event_id: str, monotonic: Callable[[], float]) -> 
     ``requests.RequestException`` on a transport error (both ``OSError``).
     """
     deadline = monotonic() + ESPN_NFL_FETCH_DEADLINE_SECONDS
-    with closing(
-        requests.get(
-            url,
-            params={"event": event_id},
-            headers={"Accept-Encoding": "identity"},
-            timeout=ESPN_NFL_HTTP_TIMEOUT_SECONDS,
-            allow_redirects=False,
-            stream=True,
-        )
-    ) as response:
+    with _pooled_get(url, event_id) as response:
         if response.status_code != _HTTP_OK:
             raise EspnNflFetchError(f"ESPN summary {event_id} returned HTTP {response.status_code}")
         encoding = response.headers.get("Content-Encoding", "").strip().lower()

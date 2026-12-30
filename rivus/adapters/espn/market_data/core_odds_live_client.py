@@ -45,7 +45,11 @@ from rivus.adapters.espn.types import EspnCoreOddsPayload
 from rivus.core.contracts.market_event import EventType, MarketEvent
 from rivus.core.market_data.bars.ensure.vendor_text import transport_label
 from rivus.core.market_data.client import Bar, MarketDataClient
-from rivus.core.prediction_markets.game_market.constant import LIVE_SLATE_REFRESH_SECONDS
+from rivus.core.market_data.http_pool import MapOutcome, map_ordered_bounded
+from rivus.core.prediction_markets.game_market.constant import (
+    LIVE_SLATE_REFRESH_SECONDS,
+    LIVE_TRADE_FETCH_MAX_WORKERS,
+)
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 from rivus.core.prediction_markets.game_market.live_aux_fields import TrackedLiveGame
 
@@ -157,7 +161,7 @@ class EspnCoreOddsLiveClient(MarketDataClient):
         if not self._aux_field_names:
             return []
 
-        events: list[MarketEvent] = []
+        poll_items: list[tuple[_CoreOddsPollTarget, _CoreOddsGameState, bool]] = []
         for game in games:
             if not isinstance(game.league, LeagueSpec) or game.provider_event_id is None:
                 continue
@@ -180,18 +184,39 @@ class EspnCoreOddsLiveClient(MarketDataClient):
                 event_id=game.provider_event_id,
                 kickoff_utc=game.kickoff_utc,
             )
-            events.extend(self._poll_game(target, state, now, allow_close))
+            poll_items.append((target, state, allow_close))
+
+        if not poll_items:
+            return []
+
+        fetched = map_ordered_bounded(
+            poll_items,
+            lambda item: self._fetch_odds(item[0].league, item[0].event_id),
+            LIVE_TRADE_FETCH_MAX_WORKERS,
+            catch=(EspnCoreOddsFetchError, EspnCoreOddsParseError, OSError),
+        )
+        events: list[MarketEvent] = []
+        for (target, state, allow_close), outcome in fetched:
+            events.extend(self._handle_fetched_odds(target, state, now, allow_close, outcome))
         return events
 
-    def _poll_game(
+    def _handle_fetched_odds(
         self,
         target: _CoreOddsPollTarget,
         state: _CoreOddsGameState,
         now: datetime,
         allow_close: bool,
+        outcome: MapOutcome[EspnCoreOddsPayload],
     ) -> list[MarketEvent]:
+        if outcome.error is not None:
+            self._note_failure(
+                target.instrument_id, target.league.code, target.event_id, state, outcome.error
+            )
+            return []
+        payload = outcome.value
+        if payload is None:
+            return []
         try:
-            payload = self._fetch_odds(target.league, target.event_id)
             snapshot = parse_espn_core_odds(
                 payload,
                 context=EspnOddsContext(
