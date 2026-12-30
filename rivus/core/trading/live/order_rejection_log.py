@@ -34,7 +34,17 @@ from typing import Final, Optional
 # Venue error bodies are unbounded free text and this string is persisted into
 # the durable engine meta (a stored item with an overflow ceiling) on every
 # sealed bar, so the reason is capped at the source rather than at each reader.
-MAX_REJECTION_REASON_CHARS: Final[int] = 200
+MAX_REJECTION_REASON_CHARS: Final[int] = 360
+
+
+def _truncate_at_word_boundary(text: str, max_chars: int) -> str:
+    """Cap flattened single-line text at ``max_chars`` on a word boundary with ``…``."""
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars].rfind(" ")
+    if cut <= 0:
+        return f"{text[: max_chars - 1]}\u2026"
+    return f"{text[:cut]}\u2026"
 
 
 class OrderRejectionLog:
@@ -62,7 +72,7 @@ class OrderRejectionLog:
             recorded_at = at.astimezone(timezone.utc)
         self._count += 1
         flattened = " ".join(f"{instrument_id}: {reason}".split())
-        self._latest = flattened[:MAX_REJECTION_REASON_CHARS]
+        self._latest = _truncate_at_word_boundary(flattened, MAX_REJECTION_REASON_CHARS)
         self._latest_at = recorded_at
 
     @property
