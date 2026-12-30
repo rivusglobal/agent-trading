@@ -740,7 +740,7 @@ class _Okx(_Account):
             return [{"posMode": "net_mode"}]
         if path == "/api/v5/public/instruments":
             steps = dict.fromkeys(["lotSz", "minSz", "tickSz"], "0.01")
-            return [{**steps, "ctType": "linear", "ctVal": str(self._contract)}]
+            return [{**steps, "ctType": "linear", "ctVal": str(self._contract), "ctMult": "1"}]
         if path == "/api/v5/account/balance":
             coins = {"availBal": str(self.held - self.locked), "frozenBal": str(self.locked)}
             detail = {"ccy": "BTC", "cashBal": str(self.held), **coins}
@@ -1711,7 +1711,7 @@ class _Okx1969:
             return [{"posMode": "net_mode"}]
         if path == "/api/v5/public/instruments":
             steps = dict.fromkeys(["lotSz", "minSz", "tickSz"], "0.01")
-            return [{**steps, "ctType": "linear", "ctVal": str(self._contract)}]
+            return [{**steps, "ctType": "linear", "ctVal": str(self._contract), "ctMult": "1"}]
         if path == "/api/v5/account/balance":
             coins = {
                 "availBal": str(self.book.available_sell),

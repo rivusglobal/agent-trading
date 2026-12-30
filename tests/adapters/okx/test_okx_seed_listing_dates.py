@@ -163,14 +163,15 @@ def test_okx_tokenized_equity_seed_covers_all_261_live_stock_perps_and_cutover_p
     assert all_261 <= set(swap_by_symbol)
     assert set(OKX_CONTRACT_SIZE_BY_SYMBOL) == set(BASE_UNIT_CUTOVER_BY_SYMBOL)
 
-    for symbol in sorted(all_261):
+    for symbol in sorted(swap_by_symbol):
         entry = swap_by_symbol[symbol]
         assert entry.inst_id == f"{symbol}-USDT-SWAP"
         canonical = okx_catalog_symbol(symbol)
         assert instrument_id_for(canonical) == f"okx_perp:{symbol}-USDT-SWAP"
+        assert OKX_CONTRACT_SIZE_BY_SYMBOL[symbol] == 1.0
+        assert symbol in BASE_UNIT_CUTOVER_BY_SYMBOL
+        assert okx_trade_base_size(f"okx_perp:{symbol}-USDT-SWAP", Decimal("3.5")) == Decimal("3.5")
 
     for symbol, expected_date in sorted(_OKX_NEW_84_STOCK_PERPS.items()):
         assert swap_by_symbol[symbol].hint_start == expected_date
-        assert OKX_CONTRACT_SIZE_BY_SYMBOL[symbol] == 1.0
         assert BASE_UNIT_CUTOVER_BY_SYMBOL[symbol] == BASE_UNIT_FROM_INCEPTION_BAR
-        assert okx_trade_base_size(f"okx_perp:{symbol}-USDT-SWAP", Decimal("3.5")) == Decimal("3.5")

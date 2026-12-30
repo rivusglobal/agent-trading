@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional, Set, TypedDict
@@ -80,6 +81,9 @@ class OKXNormalizer:
         self._last_book_ts: Dict[str, datetime] = {}
         # OKX instId (e.g. "DOGE-USDT-SWAP") -> prefix (e.g. "okx_perp")
         self._instrument_prefix_map: Dict[str, str] = {}
+        # Runtime OKX instId -> base units per contract (ctVal * ctMult) for derivatives absent
+        # from the static table.
+        self._contract_sizes: Dict[str, Decimal] = {}
         # Trade counts per instrument for sampled logging
         self._trade_counts: Dict[str, int] = {}
         # Thread-safe first-trade-seen tracking
@@ -91,6 +95,23 @@ class OKXNormalizer:
         correctly (e.g. "DOGE-USDT-SWAP" -> "okx_perp:DOGE-USDT-SWAP").
         """
         self._instrument_prefix_map.update(prefix_map)
+
+    def update_contract_sizes(self, contract_sizes: Mapping[str, Decimal]) -> None:
+        """Register OKX instId -> base units per contract (``ctVal * ctMult``)."""
+        validated: Dict[str, Decimal] = {}
+        for inst_id, size in contract_sizes.items():
+            if not isinstance(size, Decimal) or not size.is_finite() or size <= 0:
+                raise OkxVolumeUnitError(
+                    f"Invalid contract size {size!r} for OKX instId {inst_id!r}: "
+                    "must be a finite positive Decimal"
+                )
+            validated[inst_id] = size
+        with self._trade_lock:
+            self._contract_sizes.update(validated)
+
+    def _contract_size_for(self, inst_id: str) -> Optional[Decimal]:
+        with self._trade_lock:
+            return self._contract_sizes.get(inst_id)
 
     def normalize_batch(self, raw_message: OkxFrame) -> List[MarketEvent]:
         """Convert OKX message to list of MarketEvents (one per data item)."""
@@ -161,7 +182,12 @@ class OKXNormalizer:
         timestamp = self._parse_timestamp(trade_data["ts"])
 
         price = float(Decimal(trade_data["px"]))
-        size = float(okx_trade_base_size(instrument_id, Decimal(trade_data["sz"])))
+        contract_size = self._contract_size_for(inst_id)
+        size = float(
+            okx_trade_base_size(
+                instrument_id, Decimal(trade_data["sz"]), contract_size=contract_size
+            )
+        )
         side = trade_data["side"]
         trade_id = trade_data["tradeId"]
 
@@ -221,16 +247,21 @@ class OKXNormalizer:
                 return None
             self._last_book_ts[instrument_id] = timestamp
 
+        contract_size = self._contract_size_for(inst_id)
         bids = []
         for level in book_data.get("bids", []):
             price = float(Decimal(level[0]))
-            size = float(okx_trade_base_size(instrument_id, Decimal(level[1])))
+            size = float(
+                okx_trade_base_size(instrument_id, Decimal(level[1]), contract_size=contract_size)
+            )
             bids.append([price, size])
 
         asks = []
         for level in book_data.get("asks", []):
             price = float(Decimal(level[0]))
-            size = float(okx_trade_base_size(instrument_id, Decimal(level[1])))
+            size = float(
+                okx_trade_base_size(instrument_id, Decimal(level[1]), contract_size=contract_size)
+            )
             asks.append([price, size])
 
         bids.sort(reverse=True, key=lambda x: x[0])

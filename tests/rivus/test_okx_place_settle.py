@@ -95,7 +95,7 @@ class FakeOkx(requests.Session):
         self.events.append("request")
         parts = urlsplit(url)
         if parts.path == INSTRUMENTS_PATH:
-            info = {"instId": INST_ID, "ctType": "linear", "ctVal": "0.01"}
+            info = {"instId": INST_ID, "ctType": "linear", "ctVal": "0.01", "ctMult": "1"}
             sizes = {"lotSz": "1", "minSz": "1", "tickSz": "0.1"}
             return _response({"code": "0", "data": [{**info, **sizes}]})
         if parts.path == CONFIG_PATH:
