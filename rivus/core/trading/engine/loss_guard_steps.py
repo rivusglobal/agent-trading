@@ -352,7 +352,7 @@ class EngineLossGuardSteps(TradingEngineState):
         same_run = restored is not None and restored.run == run
         if same_run and restored is not None:
             if live_close_only and not restored.server_synced:
-                self._enter_live_close_only(run, store)
+                self._enter_live_close_only(run, store, prior=restored)
                 return
             if sync_required and has_loss_limit(self._config.limits) and not restored.server_synced:
                 raise StateCorruptionError(_LOST_STATE.format("was not saved to the server"))
@@ -374,8 +374,18 @@ class EngineLossGuardSteps(TradingEngineState):
                 self._sync_loss_state_strict()
             store.save_loss_guard_state(self._loss_state.to_dict())
 
-    def _enter_live_close_only(self, run: Optional[str], store: "StateStore") -> None:
-        self._loss_state = LossGuardState(run=run, close_only=True)
+    def _enter_live_close_only(
+        self,
+        run: Optional[str],
+        store: "StateStore",
+        *,
+        prior: Optional[LossGuardState] = None,
+    ) -> None:
+        self._loss_state = (
+            LossGuardState(run=run, close_only=True)
+            if prior is None
+            else replace(prior, run=run, close_only=True, server_synced=False)
+        )
         self._exchange.set_close_only(True)
         store.save_loss_guard_state(self._loss_state.to_dict())
 
@@ -400,6 +410,31 @@ class EngineLossGuardSteps(TradingEngineState):
         if self._state:
             self._state.save_loss_guard_state(self._loss_state.to_dict())
 
+    def _collect_owed_loss_closes(
+        self,
+        limits: PreTradeLimits,
+        bars: Mapping[str, Bar],
+        held: Mapping[str, Position],
+        before_fills: Mapping[str, Position],
+    ) -> dict[str, str]:
+        stop = self._loss_state.stop
+        # A close belongs to one position and ends with it: a later one here is a new one.
+        owed = {
+            i: reason
+            for i, reason in self._loss_state.closing.items()
+            if i in held and _same_position(before_fills.get(i), held[i])
+        }
+        if stop is not None:
+            for instrument_id in held:
+                owed.setdefault(instrument_id, _STOP_REASONS[stop])
+        pct = None if self._loss_state.close_only else limits.max_trade_loss_pct
+        if pct is not None:
+            for instrument_id, position in self._judged_positions(held, before_fills).items():
+                bar = bars.get(instrument_id)
+                if bar is not None and _trade_loss_reached(position, bar, pct):
+                    owed.setdefault(instrument_id, TRADE_LOSS_REASON)
+        return owed
+
     def _run_loss_guard(
         self,
         step_bars: List[Bar],
@@ -409,7 +444,10 @@ class EngineLossGuardSteps(TradingEngineState):
     ) -> Set[str]:
         """Close what has reached a loss limit; returns the instruments that must take no new
         order this step. ``before_fills`` are the positions this step's bar found held."""
-        if self._loss_state.close_only or not self._loss_guard_active():
+        close_only = self._loss_state.close_only
+        if close_only and self._loss_state.stop is None and not self._loss_state.closing:
+            return set()
+        if not self._loss_guard_active():
             return set()
         limits = self._config.limits or default_pre_trade_limits()
         bars = {b.instrument_id: b for b in step_bars}
@@ -422,23 +460,10 @@ class EngineLossGuardSteps(TradingEngineState):
         # This step's fills left their positions at the fill price; judge at the bar close.
         self._tracker.mark_to_market(self._get_held_prices(), step_cut)
         before = (self._loss_state.stop, dict(self._loss_state.closing))
-        self._update_account_loss(limits, set(bars) | set(held))
+        if not close_only:
+            self._update_account_loss(limits, set(bars) | set(held))
         stop = self._loss_state.stop
-        # A close belongs to one position and ends with it: a later one here is a new one.
-        owed = {
-            i: reason
-            for i, reason in self._loss_state.closing.items()
-            if i in held and _same_position(before_fills.get(i), held[i])
-        }
-        if stop is not None:
-            for instrument_id in held:
-                owed.setdefault(instrument_id, _STOP_REASONS[stop])
-        pct = limits.max_trade_loss_pct
-        if pct is not None:
-            for instrument_id, position in self._judged_positions(held, before_fills).items():
-                bar = bars.get(instrument_id)
-                if bar is not None and _trade_loss_reached(position, bar, pct):
-                    owed.setdefault(instrument_id, TRADE_LOSS_REASON)
+        owed = self._collect_owed_loss_closes(limits, bars, held, before_fills)
         self._loss_state.closing = owed
         # Saved before anything is sent: a crash here must not forget a reached limit.
         if (self._loss_state.stop, owed) != before:

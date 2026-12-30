@@ -1130,6 +1130,58 @@ def test_uncertified_timer_copied_file_cannot_bypass_live_close_only(
         assert _run(engine, [_bar(_day(0), 100), _bar(_day(1), 100)]) == []
 
 
+@pytest.mark.parametrize(
+    ("stop_flag", "expected_stop", "owed_reason"),
+    [
+        ("overall_stopped", LossStop.OVERALL, "Overall loss limit"),
+        ("daily_stopped", LossStop.DAILY, "Daily loss stop"),
+    ],
+)
+def test_live_close_only_preserves_prior_stop_and_executes_owed_closing_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_flag: str,
+    expected_stop: LossStop,
+    owed_reason: str,
+) -> None:
+    """Entering live close_only on uncertified same-run state must keep stops and owed exits."""
+    monkeypatch.setenv("RIVUS_ENGINE_ID", "live-run-owed")
+    monkeypatch.setenv(LOSS_GUARD_LIVE_CLOSE_ONLY_ENV, "1")
+    with StateManager(tmp_path / f"owed-{stop_flag}") as store:
+        engine = _engine(
+            {_day(0): "100", _day(3): "100"},
+            max_overall_loss_pct="0.1",
+            max_daily_loss_pct="0.05",
+        )
+        _run(engine, [_bar(_day(0), 100), _bar(_day(1), 100)])
+        assert [t.quantity for t in engine.trades] == [Decimal("100")]
+
+        prior_state = LossGuardState(
+            day=_day(1).date(),
+            run="live-run-owed",
+            overall_stopped=(stop_flag == "overall_stopped"),
+            daily_stopped=(stop_flag == "daily_stopped"),
+            closing={_BTC: owed_reason},
+            close_only=False,
+            server_synced=False,
+        )
+        store.save_loss_guard_state(prior_state.to_dict())
+
+        engine.recover_loss_guard(store)
+        assert engine.loss_limits_record_lost is True
+        assert engine.loss_stop is expected_stop
+        assert engine.loss_guard_state()["closing"] == {_BTC: owed_reason}
+
+        # Even at a recovered price of 100 where no fresh threshold triggers, the owed forced
+        # exit executes immediately and later bars still open no new position.
+        trades = _run(engine, [_bar(_day(2), 100), _bar(_day(3), 100), _bar(_day(4), 100)])
+        assert trades[-1] == (Decimal("-100"), Decimal("100"), owed_reason)
+        assert [t[0] for t in trades] == [Decimal("100"), Decimal("-100")]
+        pos = engine._tracker.portfolio.get_position(_BTC)
+        assert pos is None or pos.is_flat
+        assert engine.loss_guard_state()["closing"] == {}
+
+
 def test_recover_loss_guard_requires_sync_and_fails_startup_on_initial_sync_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

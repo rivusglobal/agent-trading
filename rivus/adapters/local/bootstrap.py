@@ -57,6 +57,7 @@ from rivus.adapters.lighter.constant import LIGHTER_DATA_CLIENT, LIGHTER_PERP_PR
 from rivus.adapters.lighter.descriptor import LIGHTER_DESCRIPTOR, LIGHTER_VENUE_ID
 from rivus.adapters.local.daemon_thread_runner import spawn_named_daemon_thread
 from rivus.adapters.local.ingestion_sources import LOCAL_INGESTION_SOURCES
+from rivus.adapters.local.loss_guard_sync_client import open_loss_guard_sync_fd
 from rivus.adapters.local.paper_venue_schedule_fees import build_paper_venue_schedule_fees
 from rivus.adapters.local.process.bounded_user_ml_subprocess import BOUNDED_CHILD_RUNNER
 from rivus.adapters.local.process.engine_egress_urls import ENGINE_EGRESS_URL_SOURCE
@@ -120,6 +121,7 @@ from rivus.core.market_data.hooks.http_transport_errors_hook import set_http_tra
 from rivus.core.market_data.hooks.warmup_cause_hook import set_warmup_cause_readers
 from rivus.core.market_data.local_file_io import set_local_file_io
 from rivus.core.research.ml.bounded_user_ml_exec import set_bounded_child_runner
+from rivus.core.trading.engine.orders.loss_guard_fence import set_loss_guard_sync_opener
 from rivus.core.trading.live.io import LiveIo, set_live_io
 from rivus.core.trading.realtime.paper_venue_fees_hook import set_paper_venue_fees_builder
 from rivus.core.trading.recording.io import set_recording_io
@@ -165,6 +167,7 @@ def compose_local() -> None:
     set_live_io(
         LiveIo(sleeper=wall_sleep, monotonic=monotonic_seconds, open_state_store=StateManager)
     )
+    set_loss_guard_sync_opener(open_loss_guard_sync_fd)
     set_http_transport_errors((requests.exceptions.RequestException,))
     set_http_status_reader(_requests_http_status)
     set_bar_volume_converter(okx_base_unit_volumes)

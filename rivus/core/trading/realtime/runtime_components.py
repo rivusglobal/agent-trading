@@ -70,7 +70,7 @@ from rivus.core.trading.engine.orders.lease_fence import (
 from rivus.core.trading.engine.orders.loss_guard_fence import (
     LOSS_GUARD_SYNC_FD_ENV,
     LOSS_GUARD_SYNC_REQUIRED_ENV,
-    FdLossGuardSyncClient,
+    ClosableLossGuardSyncPort,
     LossGuardFencedAdmission,
     LossGuardSyncPort,
     loss_guard_sync_from_env,
@@ -467,7 +467,7 @@ class RealtimeRuntimeComponents:
 
 
 def _close_sync_on_drain(
-    sync_client: FdLossGuardSyncClient,
+    sync_client: ClosableLossGuardSyncPort,
     then: Optional[EngineHook],
 ) -> EngineHook:
     def _drain(engine: TradingEngine) -> None:
