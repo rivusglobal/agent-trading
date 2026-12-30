@@ -36,7 +36,9 @@ can still act for at most one TTL after a peer legitimately takes the funder.
 from __future__ import annotations
 
 import logging
+import math
 import re
+import socket
 import threading
 import time
 import uuid
@@ -44,7 +46,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from rivus.core.infra.failures.closed import attempt
 from rivus.core.infra.process.env_hook import read_process_env
@@ -70,6 +72,34 @@ POLYMARKET_FUNDER_LEASE_RENEW_INTERVAL_SECONDS = 60.0
 POLYMARKET_FUNDER_LEASE_RELEASE_JOIN_SECONDS = 5.0
 
 _FUNDER_PATTERN = re.compile(r"0x[0-9a-fA-F]{40}")
+_TRANSIENT_RENEW_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_LEASE_RENEW_HTTP_STATUS_RE = re.compile(
+    r"\b(?:lease_renew_http_|http[\s_:]|status[\s_:=])(\d{3})\b",
+    re.IGNORECASE,
+)
+_LEASE_RENEW_TRANSPORT_ERROR_RE = re.compile(r"^lease_renew_http_error:([A-Za-z][A-Za-z0-9_]*)$")
+_TRANSIENT_TRANSPORT_ERROR_NAMES = frozenset(
+    {
+        "TimeoutException",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "NetworkError",
+        "ConnectError",
+        "ReadError",
+        "WriteError",
+        "CloseError",
+        "RemoteProtocolError",
+        "ProxyError",
+        "TransportError",
+        "Timeout",
+        "ConnectionError",
+        "ConnectTimeoutError",
+        "ReadTimeoutError",
+    }
+)
+_TRANSIENT_TRANSPORT_MODULES = ("httpx", "httpcore", "requests", "urllib3")
 
 
 class PolymarketFunderNotConfiguredError(RuntimeError):
@@ -94,12 +124,18 @@ class PolymarketFunderInUseError(RuntimeError):
     account identifier, and this exception reaches logs and operator alerts.
     """
 
-    def __init__(self, funder: str, *, held_by_peer: bool) -> None:
+    def __init__(self, funder: str, *, held_by_peer: bool, reason: str | None = None) -> None:
         self.funder_tail = funder[-4:]
+        self.reason = reason
         if held_by_peer:
             message = (
                 f"Polymarket funder ...{self.funder_tail} is held by another live "
                 "Polymarket engine; refusing to run a second engine on one funder wallet"
+            )
+        elif reason is not None:
+            message = (
+                f"Polymarket funder ...{self.funder_tail} lease lost ({reason}); "
+                "refusing an action that requires the funder lease"
             )
         else:
             message = (
@@ -417,12 +453,192 @@ class AtomicLeaseBackend(Protocol):
     ) -> bool: ...
 
 
+class TransientLeaseRenewError(RuntimeError):
+    """Retryable upstream/transport error during atomic Polymarket funder lease renewal.
+
+    Backends (such as HTTP proxy-lease clients) may raise this typed error for
+    retryable failures (HTTP 408/429/5xx, network/timeout transport failures)
+    so :class:`AtomicPolymarketFunderLease` retries with bounded backoff until
+    its pre-expiry termination margin without relying on message parsing.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        if status_code is not None and (
+            isinstance(status_code, bool) or not isinstance(status_code, int)
+        ):
+            raise TypeError("TransientLeaseRenewError status_code must be an int or None")
+        self.status_code = status_code
+        super().__init__(message)
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_valid_generation(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+@runtime_checkable
+class _HasStatusCodeAttr(Protocol):
+    status_code: object
+
+
+@runtime_checkable
+class _HasHttpStatusAttr(Protocol):
+    http_status: object
+
+
+@runtime_checkable
+class _HasStatusAttr(Protocol):
+    status: object
+
+
+@runtime_checkable
+class _HasResponseAttr(Protocol):
+    response: object
+
+
+def _parse_structured_status(value: object) -> tuple[bool, int | None]:
+    if value is None:
+        return (False, None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return (True, None)
+    return (True, value)
+
+
+def _extract_structured_http_status(exc: BaseException) -> tuple[bool, int | None]:
+    """Extract structured HTTP status from an exception or its response, rejecting bool."""
+    if isinstance(exc, _HasStatusCodeAttr):
+        found, code = _parse_structured_status(exc.status_code)
+        if found:
+            return (True, code)
+    if isinstance(exc, _HasHttpStatusAttr):
+        found, code = _parse_structured_status(exc.http_status)
+        if found:
+            return (True, code)
+    if isinstance(exc, _HasResponseAttr) and exc.response is not None:
+        response = exc.response
+        if isinstance(response, _HasStatusCodeAttr):
+            found, code = _parse_structured_status(response.status_code)
+            if found:
+                return (True, code)
+        if isinstance(response, _HasStatusAttr):
+            found, code = _parse_structured_status(response.status)
+            if found:
+                return (True, code)
+    return (False, None)
+
+
+def _is_transient_transport_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError, socket.gaierror)):
+        return True
+    module = type(exc).__module__
+    root_module = module.split(".", 1)[0]
+    return (
+        root_module in _TRANSIENT_TRANSPORT_MODULES
+        and type(exc).__name__ in _TRANSIENT_TRANSPORT_ERROR_NAMES
+    )
+
+
+def _is_transient_runtime_error_message(message: str) -> bool:
+    stripped = message.strip()
+    transport_match = _LEASE_RENEW_TRANSPORT_ERROR_RE.fullmatch(stripped)
+    if transport_match is not None:
+        return transport_match.group(1) in _TRANSIENT_TRANSPORT_ERROR_NAMES
+    status_matches = _LEASE_RENEW_HTTP_STATUS_RE.findall(stripped)
+    if status_matches:
+        return all(int(code) in _TRANSIENT_RENEW_HTTP_STATUS_CODES for code in status_matches)
+    return False
+
+
+def _is_single_exception_transient(exc: BaseException) -> bool:
+    has_status, status_code = _extract_structured_http_status(exc)
+    if has_status:
+        return status_code in _TRANSIENT_RENEW_HTTP_STATUS_CODES
+    if isinstance(exc, TransientLeaseRenewError):
+        return True
+    if _is_transient_transport_exception(exc):
+        return True
+    if type(exc) is RuntimeError:
+        return _is_transient_runtime_error_message(str(exc))
+    return False
+
+
+def _is_transient_renew_error(exc: BaseException) -> bool:
+    """Strict fail-closed allowlist for retryable lease-renewal errors.
+
+    Every exception in the active chain (``__cause__``, or ``__context__`` when not
+    suppressed) must individually pass the transient allowlist; any unknown or
+    non-retryable link fails closed (returns ``False``).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None:
+        ident = id(current)
+        if ident in seen:
+            return False
+        seen.add(ident)
+        if not _is_single_exception_transient(current):
+            return False
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif not current.__suppress_context__:
+            current = current.__context__
+        else:
+            current = None
+    return True
+
+
+@dataclass(frozen=True)
+class _RenewErrorClassification:
+    error_type: str
+    transient: bool
+
+
+def _classify_renew_error(exc: BaseException) -> _RenewErrorClassification:
+    return _RenewErrorClassification(
+        error_type=type(exc).__name__,
+        transient=_is_transient_renew_error(exc),
+    )
+
+
 @dataclass(frozen=True)
 class AtomicLeaseTiming:
-    """Renewal cadence and pre-expiry termination margin for an atomic proxy lease."""
+    """Renewal cadence, transient-error backoff, and pre-expiry termination margin."""
 
     renew_interval_seconds: float = POLYMARKET_FUNDER_LEASE_RENEW_INTERVAL_SECONDS
     termination_margin_seconds: float = 15.0
+    retry_backoff_base_seconds: float = 1.0
+    retry_backoff_max_seconds: float = 10.0
+
+    def __post_init__(self) -> None:
+        if not _is_finite_number(self.renew_interval_seconds) or self.renew_interval_seconds <= 0:
+            raise ValueError(
+                "Polymarket atomic lease renew_interval_seconds must be finite and > 0"
+            )
+        if (
+            not _is_finite_number(self.termination_margin_seconds)
+            or self.termination_margin_seconds < 0
+        ):
+            raise ValueError(
+                "Polymarket atomic lease termination_margin_seconds must be finite and >= 0"
+            )
+        if (
+            not _is_finite_number(self.retry_backoff_base_seconds)
+            or self.retry_backoff_base_seconds <= 0
+        ):
+            raise ValueError(
+                "Polymarket atomic lease retry_backoff_base_seconds must be finite and > 0"
+            )
+        if (
+            not _is_finite_number(self.retry_backoff_max_seconds)
+            or self.retry_backoff_max_seconds < self.retry_backoff_base_seconds
+        ):
+            raise ValueError(
+                "Polymarket atomic lease retry_backoff_max_seconds must be finite and >= "
+                "retry_backoff_base_seconds"
+            )
 
 
 _DEFAULT_ATOMIC_LEASE_TIMING = AtomicLeaseTiming()
@@ -432,9 +648,12 @@ class AtomicPolymarketFunderLease:
     """Server-backed renewable lease with atomic renewal, fencing generation, and bounded loss.
 
     Unlike the legacy release+reclaim renewal path, every renewal executes atomically for
-    ``(holder_id, holder_generation)``. Any denial, timeout, credential rotation, or
-    quarantine immediately transitions the lease to lost and triggers ``on_lost`` before
-    lease expiry so no stale holder can overlap a successor.
+    ``(holder_id, holder_generation)``. Authority denials, credential rotations, quarantines,
+    and non-retryable or unexpected errors immediately transition the lease to lost and trigger
+    ``on_lost``. Transient transport or upstream 408/429/5xx errors are retried with bounded
+    backoff strictly while remaining lease TTL exceeds ``termination_margin_seconds``. An
+    independent monotonic deadline watchdog enforces the pre-expiry margin even if a renewal
+    call hangs, so no stale holder can overlap a successor.
     """
 
     def __init__(
@@ -453,16 +672,43 @@ class AtomicPolymarketFunderLease:
             )
         if not holder_id:
             raise ValueError("Polymarket atomic lease holder_id must be a non-empty string")
-        if timing.renew_interval_seconds <= 0:
-            raise ValueError("Polymarket atomic lease renew_interval_seconds must be > 0")
-        if timing.termination_margin_seconds < 0:
-            raise ValueError("Polymarket atomic lease termination_margin_seconds must be >= 0")
+        if (
+            not _is_finite_number(timing.renew_interval_seconds)
+            or timing.renew_interval_seconds <= 0
+        ):
+            raise ValueError(
+                "Polymarket atomic lease renew_interval_seconds must be finite and > 0"
+            )
+        if (
+            not _is_finite_number(timing.termination_margin_seconds)
+            or timing.termination_margin_seconds < 0
+        ):
+            raise ValueError(
+                "Polymarket atomic lease termination_margin_seconds must be finite and >= 0"
+            )
+        if (
+            not _is_finite_number(timing.retry_backoff_base_seconds)
+            or timing.retry_backoff_base_seconds <= 0
+        ):
+            raise ValueError(
+                "Polymarket atomic lease retry_backoff_base_seconds must be finite and > 0"
+            )
+        if (
+            not _is_finite_number(timing.retry_backoff_max_seconds)
+            or timing.retry_backoff_max_seconds < timing.retry_backoff_base_seconds
+        ):
+            raise ValueError(
+                "Polymarket atomic lease retry_backoff_max_seconds must be finite and >= "
+                "retry_backoff_base_seconds"
+            )
         self.funder_tail = funder[-4:]
         self.holder_id = holder_id
         self._funder = funder.lower()
         self._backend = backend
-        self._renew_interval_seconds = timing.renew_interval_seconds
-        self._termination_margin_seconds = timing.termination_margin_seconds
+        self._renew_interval_seconds = float(timing.renew_interval_seconds)
+        self._termination_margin_seconds = float(timing.termination_margin_seconds)
+        self._retry_backoff_base_seconds = float(timing.retry_backoff_base_seconds)
+        self._retry_backoff_max_seconds = float(timing.retry_backoff_max_seconds)
         self._monotonic: Callable[[], float] = time.monotonic
         self._on_lost = on_lost
         self._state_lock = threading.RLock()
@@ -470,7 +716,11 @@ class AtomicPolymarketFunderLease:
         self._releasing = False
         self._generation = 0
         self._expires_at_monotonic = 0.0
+        self._consecutive_transient_errors = 0
+        self._last_transient_error: str | None = None
+        self._loss_reason: str | None = None
         self._thread: StartedThread | None = None
+        self._watchdog_thread: StartedThread | None = None
         self._stop = threading.Event()
 
     @property
@@ -482,6 +732,33 @@ class AtomicPolymarketFunderLease:
     def holder_generation(self) -> int:
         with self._state_lock:
             return self._generation
+
+    @property
+    def loss_reason(self) -> str | None:
+        """Reason the lease transitioned to lost, or ``None`` while held or cleanly released."""
+        with self._state_lock:
+            return self._loss_reason
+
+    def _is_valid_grant(
+        self,
+        grant: AtomicLeaseGrant | None,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
+        if grant is None:
+            return False
+        if not isinstance(grant.funder, str) or grant.funder.strip().lower() != self._funder:
+            return False
+        if not isinstance(grant.holder_id, str) or grant.holder_id != self.holder_id:
+            return False
+        if not _is_valid_generation(grant.holder_generation):
+            return False
+        if expected_generation is not None and grant.holder_generation != expected_generation:
+            return False
+        return (
+            _is_finite_number(grant.ttl_seconds)
+            and grant.ttl_seconds > self._termination_margin_seconds
+        )
 
     def acquire(self) -> AtomicLeaseGrant:
         with self._state_lock:
@@ -498,36 +775,67 @@ class AtomicPolymarketFunderLease:
         spawn_thread = require_thread_spawner()
         claim_started = self._monotonic()
         grant = self._backend.claim_lease(self._funder, holder_id=self.holder_id)
-        if grant.holder_generation < 1 or grant.ttl_seconds <= self._termination_margin_seconds:
+        if not self._is_valid_grant(grant) or not _is_finite_number(claim_started):
+            raise PolymarketFunderInUseError(self._funder, held_by_peer=True)
+        expires_at = claim_started + float(grant.ttl_seconds)
+        after_claim = self._monotonic()
+        if (
+            not _is_finite_number(expires_at)
+            or not _is_finite_number(after_claim)
+            or after_claim >= expires_at - self._termination_margin_seconds
+        ):
             raise PolymarketFunderInUseError(self._funder, held_by_peer=True)
         with self._state_lock:
-            self._generation = grant.holder_generation
-            self._expires_at_monotonic = claim_started + grant.ttl_seconds
+            generation = grant.holder_generation
+            stop_event = threading.Event()
+            self._generation = generation
+            self._expires_at_monotonic = expires_at
+            self._consecutive_transient_errors = 0
+            self._last_transient_error = None
+            self._loss_reason = None
             self._held = True
             self._releasing = False
-            self._stop = threading.Event()
+            self._stop = stop_event
             self._thread = spawn_thread(
-                self._renew_loop, f"polymarket-atomic-lease-{self.funder_tail}"
+                partial(self._renew_loop, generation, stop_event),
+                f"polymarket-atomic-lease-{self.funder_tail}",
+            )
+            self._watchdog_thread = spawn_thread(
+                partial(self._deadline_watchdog_loop, generation, stop_event),
+                f"polymarket-atomic-lease-watchdog-{self.funder_tail}",
             )
         return grant
 
     def assert_held(self) -> None:
         with self._state_lock:
+            if not self._held or self._releasing:
+                raise PolymarketFunderInUseError(
+                    self._funder, held_by_peer=False, reason=self._loss_reason
+                )
+            now = self._monotonic()
             if (
-                not self._held
-                or self._releasing
-                or self._monotonic()
-                >= self._expires_at_monotonic - self._termination_margin_seconds
+                not _is_finite_number(now)
+                or not _is_finite_number(self._expires_at_monotonic)
+                or now >= self._expires_at_monotonic - self._termination_margin_seconds
             ):
-                raise PolymarketFunderInUseError(self._funder, held_by_peer=False)
+                reason = (
+                    f"renew_expiry_margin_reached:{self._last_transient_error}"
+                    if self._last_transient_error is not None
+                    else "expiry_margin_reached"
+                )
+                raise PolymarketFunderInUseError(self._funder, held_by_peer=False, reason=reason)
 
     def release(self) -> None:
         with self._state_lock:
             self._releasing = True
             self._stop.set()
             thread = self._thread
+            watchdog = self._watchdog_thread
             generation = self._generation
-        if thread is not None and thread is not threading.current_thread():
+        current = threading.current_thread()
+        if watchdog is not None and watchdog is not current:
+            watchdog.join(timeout=POLYMARKET_FUNDER_LEASE_RELEASE_JOIN_SECONDS)
+        if thread is not None and thread is not current:
             thread.join(timeout=POLYMARKET_FUNDER_LEASE_RELEASE_JOIN_SECONDS)
             if thread.is_alive():
                 logger.warning(
@@ -542,6 +850,8 @@ class AtomicPolymarketFunderLease:
         with self._state_lock:
             if self._thread is thread:
                 self._thread = None
+            if self._watchdog_thread is watchdog:
+                self._watchdog_thread = None
             if not self._held:
                 self._releasing = False
                 return
@@ -554,48 +864,167 @@ class AtomicPolymarketFunderLease:
             holder_generation=generation,
         )
 
-    def _next_wait_seconds(self) -> float:
+    def _next_wait_seconds(self, *, generation: int | None = None) -> float:
         with self._state_lock:
-            safe_remaining = (
-                self._expires_at_monotonic - self._termination_margin_seconds - self._monotonic()
-            )
-        if safe_remaining <= 0.0:
+            if generation is not None and self._generation != generation:
+                return 0.0
+            now = self._monotonic()
+            if not _is_finite_number(now) or not _is_finite_number(self._expires_at_monotonic):
+                return 0.0
+            safe_remaining = self._expires_at_monotonic - self._termination_margin_seconds - now
+            consecutive_errors = self._consecutive_transient_errors
+        if not _is_finite_number(safe_remaining) or safe_remaining <= 0.0:
             return 0.0
+        if consecutive_errors > 0:
+            backoff = min(
+                self._retry_backoff_base_seconds * (2 ** min(consecutive_errors - 1, 10)),
+                self._retry_backoff_max_seconds,
+                self._renew_interval_seconds,
+            )
+            return min(backoff, safe_remaining)
         return min(self._renew_interval_seconds, safe_remaining * 0.5)
 
-    def _renew_loop(self) -> None:
-        while True:
-            with self._state_lock:
-                if not self._held or self._releasing:
+    def _renew_loop(self, generation: int, stop_event: threading.Event) -> None:
+        try:
+            while True:
+                with self._state_lock:
+                    if not self._held or self._releasing or self._generation != generation:
+                        return
+                if stop_event.wait(self._next_wait_seconds(generation=generation)):
                     return
-                stop_event = self._stop
-            if stop_event.wait(self._next_wait_seconds()):
-                return
-            self._renew_once()
+                self._renew_once(expected_generation=generation)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.exception(
+                "polymarket_atomic_lease_renew_loop_error",
+                exc_info=None,
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": error_type,
+                },
+            )
+            self._mark_lost(f"renew_loop_error:{error_type}", generation=generation)
+        finally:
+            self._mark_lost("renew_loop_exited", generation=generation)
 
-    def _renew_once(self) -> None:
+    def _deadline_watchdog_loop(self, generation: int, stop_event: threading.Event) -> None:
+        try:
+            while True:
+                with self._state_lock:
+                    if not self._held or self._releasing or self._generation != generation:
+                        return
+                    now = self._monotonic()
+                    safe_remaining = (
+                        self._expires_at_monotonic - self._termination_margin_seconds - now
+                        if _is_finite_number(now) and _is_finite_number(self._expires_at_monotonic)
+                        else 0.0
+                    )
+                    last_transient = self._last_transient_error
+                if not _is_finite_number(safe_remaining) or safe_remaining <= 0.0:
+                    reason = (
+                        f"renew_expiry_margin_reached:{last_transient}"
+                        if last_transient is not None
+                        else "expiry_margin_reached"
+                    )
+                    self._mark_lost(reason, generation=generation)
+                    return
+                if stop_event.wait(safe_remaining):
+                    return
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.exception(
+                "polymarket_atomic_lease_watchdog_error",
+                exc_info=None,
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": error_type,
+                },
+            )
+            self._mark_lost(f"watchdog_error:{error_type}", generation=generation)
+        finally:
+            self._mark_lost("watchdog_exited", generation=generation)
+
+    def _renew_once(self, *, expected_generation: int | None = None) -> None:
         with self._state_lock:
             if not self._held or self._releasing:
                 return
+            if expected_generation is not None and self._generation != expected_generation:
+                return
             now = self._monotonic()
             generation = self._generation
-            expired = now >= self._expires_at_monotonic - self._termination_margin_seconds
+            expired = (
+                not _is_finite_number(now)
+                or not _is_finite_number(self._expires_at_monotonic)
+                or now >= self._expires_at_monotonic - self._termination_margin_seconds
+            )
+            last_transient = self._last_transient_error
         if expired:
-            self._mark_lost("expiry_margin_reached")
+            reason = (
+                f"renew_expiry_margin_reached:{last_transient}"
+                if last_transient is not None
+                else "expiry_margin_reached"
+            )
+            self._mark_lost(reason, generation=generation)
             return
-        renew_error: str | None = None
+
         grant: AtomicLeaseGrant | None = None
+        renew_failure: _RenewErrorClassification | None = None
         try:
             grant = self._backend.renew_lease(
                 self._funder,
                 holder_id=self.holder_id,
                 holder_generation=generation,
             )
-        except (RuntimeError, OSError, ValueError) as exc:
-            renew_error = type(exc).__name__
-        if renew_error is not None:
+        except Exception as exc:
+            renew_failure = _classify_renew_error(exc)
+            if not renew_failure.transient:
+                logger.exception(
+                    "polymarket_atomic_lease_renew_exception",
+                    exc_info=None,
+                    extra={
+                        "funder_tail": self.funder_tail,
+                        "holder_id": self.holder_id,
+                        "holder_generation": generation,
+                        "error_type": renew_failure.error_type,
+                    },
+                )
+        if renew_failure is not None:
+            self._handle_renew_error(renew_failure, generation=generation)
+            return
+        if not self._is_valid_grant(grant, expected_generation=generation):
+            self._mark_lost("renew_denied", generation=generation)
+            return
+        assert grant is not None
+        new_expires_at = now + float(grant.ttl_seconds)
+        with self._state_lock:
+            if self._releasing or not self._held or self._generation != generation:
+                return
+            after_renew = self._monotonic()
+            if (
+                _is_finite_number(new_expires_at)
+                and _is_finite_number(after_renew)
+                and after_renew < new_expires_at - self._termination_margin_seconds
+            ):
+                self._expires_at_monotonic = new_expires_at
+                self._consecutive_transient_errors = 0
+                self._last_transient_error = None
+                return
+        self._mark_lost("expiry_margin_reached", generation=generation)
+
+    def _handle_renew_error(
+        self,
+        failure: _RenewErrorClassification,
+        *,
+        generation: int,
+    ) -> None:
+        error_type = failure.error_type
+        if not failure.transient:
             with self._state_lock:
-                if self._releasing or not self._held:
+                if self._releasing or not self._held or self._generation != generation:
                     return
             logger.error(
                 "polymarket_atomic_lease_renew_error",
@@ -603,34 +1032,107 @@ class AtomicPolymarketFunderLease:
                     "funder_tail": self.funder_tail,
                     "holder_id": self.holder_id,
                     "holder_generation": generation,
-                    "error_type": renew_error,
+                    "error_type": error_type,
                 },
             )
-            self._mark_lost(f"renew_error:{renew_error}")
+            self._mark_lost(f"renew_error:{error_type}", generation=generation)
             return
-        if (
-            grant is None
-            or grant.holder_generation != generation
-            or grant.ttl_seconds <= self._termination_margin_seconds
-        ):
-            self._mark_lost("renew_denied")
-            return
-        new_expires_at = now + grant.ttl_seconds
+
         with self._state_lock:
             if self._releasing or not self._held or self._generation != generation:
                 return
-            if self._monotonic() < new_expires_at - self._termination_margin_seconds:
-                self._expires_at_monotonic = new_expires_at
-                return
-        self._mark_lost("expiry_margin_reached")
+            now = self._monotonic()
+            remaining_ttl = (
+                max(0.0, self._expires_at_monotonic - now)
+                if _is_finite_number(now) and _is_finite_number(self._expires_at_monotonic)
+                else 0.0
+            )
+            safe_remaining = remaining_ttl - self._termination_margin_seconds
+            self._consecutive_transient_errors += 1
+            self._last_transient_error = error_type
+            attempt_count = self._consecutive_transient_errors
 
-    def _mark_lost(self, reason: str) -> None:
+        if not _is_finite_number(safe_remaining) or safe_remaining <= 0.0:
+            logger.error(
+                "polymarket_atomic_lease_renew_exhausted",
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": error_type,
+                    "consecutive_failures": attempt_count,
+                    "remaining_ttl_seconds": round(remaining_ttl, 3),
+                    "termination_margin_seconds": self._termination_margin_seconds,
+                },
+            )
+            self._mark_lost(f"renew_expiry_margin_reached:{error_type}", generation=generation)
+            return
+
+        retry_in = self._next_wait_seconds(generation=generation)
+        logger.warning(
+            "polymarket_atomic_lease_renew_transient_error",
+            extra={
+                "funder_tail": self.funder_tail,
+                "holder_id": self.holder_id,
+                "holder_generation": generation,
+                "error_type": error_type,
+                "consecutive_failures": attempt_count,
+                "remaining_ttl_seconds": round(remaining_ttl, 3),
+                "margin_remaining_seconds": round(safe_remaining, 3),
+                "retry_in_seconds": round(retry_in, 3),
+            },
+        )
+
+    def _loss_detail(self, reason: str) -> str:
+        if reason.startswith("renew_expiry_margin_reached:"):
+            return (
+                "Polymarket funder lease renewal failed transiently until the pre-expiry "
+                "termination margin was reached; terminating holder cleanly before lease "
+                "expiry"
+            )
+        if reason == "expiry_margin_reached":
+            return (
+                "Polymarket funder lease reached its pre-expiry termination margin without "
+                "renewal; terminating holder cleanly before lease expiry"
+            )
+        if reason == "renew_denied":
+            return (
+                "Polymarket funder lease renewal was denied by lease authority; "
+                "terminating holder immediately"
+            )
+        return (
+            f"Polymarket funder lease renewal failed with non-retryable error ({reason}); "
+            "terminating holder immediately"
+        )
+
+    def _mark_lost(self, reason: str, *, generation: int) -> None:
         with self._state_lock:
-            if self._releasing or not self._held:
+            if self._releasing or not self._held or self._generation != generation:
                 return
             self._held = False
+            self._loss_reason = reason
             self._stop.set()
-            generation = self._generation
+            consecutive_errors = self._consecutive_transient_errors
+            expires_at = self._expires_at_monotonic
+        try:
+            now = self._monotonic()
+        except Exception as exc:
+            logger.exception(
+                "polymarket_atomic_lease_clock_error",
+                exc_info=None,
+                extra={
+                    "funder_tail": self.funder_tail,
+                    "holder_id": self.holder_id,
+                    "holder_generation": generation,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            now = float("nan")
+        remaining_ttl = (
+            max(0.0, expires_at - now)
+            if _is_finite_number(now) and _is_finite_number(expires_at)
+            else 0.0
+        )
         logger.error(
             "polymarket_atomic_lease_lost",
             extra={
@@ -638,6 +1140,9 @@ class AtomicPolymarketFunderLease:
                 "holder_id": self.holder_id,
                 "holder_generation": generation,
                 "reason": reason,
+                "detail": self._loss_detail(reason),
+                "consecutive_transient_errors": consecutive_errors,
+                "remaining_ttl_seconds": round(remaining_ttl, 3),
             },
         )
         if self._on_lost is not None:
