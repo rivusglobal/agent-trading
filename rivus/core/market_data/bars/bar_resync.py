@@ -496,7 +496,8 @@ def require_every_stored_month(
     raise RebasedHistoryIncompleteError(
         f"{safe_log_text(instrument_id)} at {safe_log_text(frequency)} has re-based, and the "
         f"vendor's history omits {len(missing)} stored month(s), first "
-        f"{missing[0][0]}-{missing[0][1]:02d}; nothing was written"
+        f"{missing[0][0]}-{missing[0][1]:02d}; nothing was written",
+        instrument_id=instrument_id,
     )
 
 
@@ -506,17 +507,19 @@ def raise_if_basis_refetch_cooling_down(
     cooldown = deps.read_rate_limit_cooldown(RefetchBranch.BASIS_REFETCH, instrument_id, frequency)
     if cooldown is None or not is_rate_limit_cooldown_active(cooldown, now=deps.now_utc()):
         return
-    error_type = (
-        RebasedHistoryIncompleteError
-        if cooldown.error_class is HeadDepthRateLimitErrorClass.REFUSED
-        else BasisRefetchCooldownActiveError
-    )
-    raise error_type(
+    message = (
         f"Live backfill failed for {safe_log_text(instrument_id)} at {safe_log_text(frequency)}: "
         "full-history refetch suppressed by an active cooldown "
         f"(error_class={cooldown.error_class.value}, "
         f"expires_at={cooldown.expires_at.isoformat()})"
     )
+    if cooldown.error_class is HeadDepthRateLimitErrorClass.REFUSED:
+        raise RebasedHistoryIncompleteError(
+            message,
+            instrument_id=instrument_id,
+            suppressed_by_cooldown=True,
+        )
+    raise BasisRefetchCooldownActiveError(message)
 
 
 _OLDER_FILL: ContextVar[bool] = ContextVar("bar_older_fill", default=False)
@@ -574,7 +577,8 @@ def refetch_full_history_on_basis_change(
             except NoBarsAvailableError as exc:
                 raise RebasedHistoryIncompleteError(
                     f"{safe_log_text(instrument_id)} at {safe_log_text(frequency)}: the vendor no "
-                    "longer serves the newest stored bar; nothing was written"
+                    "longer serves the newest stored bar; nothing was written",
+                    instrument_id=instrument_id,
                 ) from exc
             change = basis_change(instrument_id, frequency, bar_root, probed, deps)
     if change is None:
@@ -583,7 +587,8 @@ def refetch_full_history_on_basis_change(
         raise RebaseRefusedError(
             f"RebaseRefused: {safe_log_text(instrument_id)} at {safe_log_text(frequency)}: stored "
             f"close {change.cached_close} on {change.sample_date.isoformat()} is now "
-            f"{change.fetched_close} at the vendor; nothing was written"
+            f"{change.fetched_close} at the vendor; nothing was written",
+            instrument_id=instrument_id,
         )
     raise_if_basis_refetch_cooling_down(instrument_id, frequency, deps)
     stored_oldest = deps.stored_oldest_ts_local(instrument_id, frequency, bar_root)
@@ -619,7 +624,8 @@ def refetch_full_history_on_basis_change(
         )
         raise RebasedHistoryIncompleteError(
             f"{safe_log_text(instrument_id)} at {safe_log_text(frequency)} has re-based, and the "
-            "vendor returned no history; nothing was written"
+            "vendor returned no history; nothing was written",
+            instrument_id=instrument_id,
         ) from exc
     except (RuntimeError, ValueError):
         start_basis_refetch_cooldown(
