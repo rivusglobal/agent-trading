@@ -35,8 +35,11 @@ class _HeaderMapProtocol(Protocol):
 
 
 class _HttpSessionProtocol(Protocol):
-    cookies: _CookieJarProtocol
-    headers: _HeaderMapProtocol
+    @property
+    def cookies(self) -> _CookieJarProtocol: ...
+
+    @property
+    def headers(self) -> _HeaderMapProtocol: ...
 
 
 _SessionT = TypeVar("_SessionT", bound=_HttpSessionProtocol)
