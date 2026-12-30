@@ -37,6 +37,7 @@ class EspnCompetitionType(TypedDict, total=False):
 
 
 class EspnCompetition(TypedDict, total=False):
+    id: str
     date: str
     type: EspnCompetitionType
     status: EspnStatus
@@ -150,6 +151,7 @@ class EspnDrive(TypedDict, total=False):
 
 
 class EspnHeader(TypedDict, total=False):
+    id: str
     season: EspnSeason
     competitions: list[EspnCompetition]
 
