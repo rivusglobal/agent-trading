@@ -26,6 +26,8 @@ MAX_LIST_AGE_DAYS: Final = 14
 # Seed changes of at least this many names are scheduled rebalances; ad hoc swaps move 1-2.
 MIN_REBALANCE_CHANGES: Final = 5
 _REBALANCE_MONTHS: Final = (6, 12)
+_MIN_XSHG_DATE: Final = dt.date(1990, 12, 3)
+_MAX_XSHG_DATE: Final = dt.date(2100, 12, 31)
 
 
 class MembershipSource(StrEnum):
@@ -62,6 +64,22 @@ class RebalanceNotice:
     after_close: dt.date
     changed: tuple[tuple[str, int], ...]
 
+    def __post_init__(self) -> None:
+        if self.announced_at > self.after_close:
+            raise ValueError(
+                f"RebalanceNotice announced_at {self.announced_at} "
+                f"is after after_close {self.after_close}"
+            )
+        seen: set[str] = set()
+        for code, count in self.changed:
+            if code in seen:
+                raise ValueError(f"RebalanceNotice has duplicate index code {code!r}")
+            if count <= 0:
+                raise ValueError(
+                    f"RebalanceNotice count for {code!r} must be positive, got {count}"
+                )
+            seen.add(code)
+
 
 @dataclass(frozen=True)
 class MembershipStamp:
@@ -70,6 +88,13 @@ class MembershipStamp:
     effective: dt.date
     source: MembershipSource
     announced_at: dt.date | None = None
+
+    def __post_init__(self) -> None:
+        if self.announced_at is not None and self.announced_at > self.effective:
+            raise ValueError(
+                f"MembershipStamp announced_at {self.announced_at} "
+                f"is after effective {self.effective}"
+            )
 
 
 @dataclass(frozen=True)
@@ -94,12 +119,25 @@ def rebalance_effective_date(year: int, month: int) -> dt.date:
     return _session_after(first + dt.timedelta(days=(4 - first.weekday()) % 7 + 7))
 
 
+def _session_after_in_bounds(day: dt.date) -> dt.date | None:
+    if day >= _MAX_XSHG_DATE:
+        return None
+    next_day = day + dt.timedelta(days=1)
+    if next_day < _MIN_XSHG_DATE:
+        return None
+    after = pd.Timestamp(next_day)
+    calendar = calendar_through(MarketCalendar.XSHG, after.to_pydatetime())
+    if after > calendar.last_session:
+        return None
+    result = calendar.date_to_session(after, direction="next").date()
+    return result if result > day else None
+
+
 def _session_after(day: dt.date) -> dt.date:
-    after = pd.Timestamp(day + dt.timedelta(days=1))
-    session = calendar_through(MarketCalendar.XSHG, after.to_pydatetime()).date_to_session(
-        after, direction="next"
-    )
-    return session.date()
+    result = _session_after_in_bounds(day)
+    if result is None:
+        raise ValueError(f"Date {day} is outside the XSHG trading calendar bounds")
+    return result
 
 
 def _last_boundary(spans: Sequence[MembershipSpan], index_code: str) -> dt.date:
@@ -131,6 +169,11 @@ def apply_constituent_list(
     ``members`` are fetch symbols (``600519.SH``). ``stamp.effective`` must be strictly after
     every boundary already stored for the index, so history is never rewritten.
     """
+    if stamp.announced_at is not None and stamp.announced_at > stamp.effective:
+        raise MembershipListError(
+            f"CSI {index_code} announced_at {stamp.announced_at} is after effective "
+            f"{stamp.effective}"
+        )
     wanted = frozenset(_instrument_id(code) for code in members)
     mine = [s for s in spans if s.index_code == index_code]
     open_by_id = {s.instrument_id: s for s in mine if s.effective_to is None}
@@ -218,18 +261,24 @@ def announced_change(
     list_date: dt.date,
     notices: Sequence[RebalanceNotice],
 ) -> tuple[dt.date, dt.date] | None:
-    """(effective, announced_at) of the one published rebalance that explains the change: in
-    force after the last stored boundary, by ``list_date``, swapping exactly this many names.
-    None when no notice, or more than one, does; a date is never inferred."""
+    """(effective, announced_at) of the one published rebalance that explains the change:
+    announced on or before ``after_close``, in force after the last stored boundary, by
+    ``list_date``, swapping exactly this many names. None when no notice, or more than one,
+    does; a date is never inferred."""
     if counts.added <= 0 or counts.added != counts.removed:
         return None
     last = _last_boundary(spans, index_code)
-    matches = [
-        (effective, n.announced_at)
-        for n in notices
-        if (index_code, counts.added) in n.changed
-        and last < (effective := _session_after(n.after_close)) <= list_date
-    ]
+    matches: list[tuple[dt.date, dt.date]] = []
+    for notice in notices:
+        if notice.announced_at > notice.after_close or notice.after_close >= list_date:
+            continue
+        if (index_code, counts.added) not in notice.changed:
+            continue
+        effective = _session_after_in_bounds(notice.after_close)
+        if effective is None or not (notice.after_close < effective <= list_date):
+            continue
+        if last < effective:
+            matches.append((effective, notice.announced_at))
     return matches[0] if len(matches) == 1 else None
 
 
