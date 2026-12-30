@@ -134,13 +134,30 @@ def _is_rising_stars_competition(competition: EspnCompetition) -> bool:
     for note in notes:
         if not isinstance(note, dict):
             continue
-        note_type = note.get("type")
-        if note_type is not None and note_type != "event":
+        if note.get("type") != "event":
             continue
         headline = note.get("headline")
         if isinstance(headline, str) and _RISING_STARS_HEADLINE_MARKER in headline.casefold():
             return True
     return False
+
+
+def _has_both_nba_teams(competition: EspnCompetition) -> bool:
+    competitors = competition.get("competitors")
+    if not isinstance(competitors, list) or len(competitors) != 2:
+        return False
+    for competitor in competitors:
+        if not isinstance(competitor, dict):
+            return False
+        team = competitor.get("team")
+        if not isinstance(team, dict):
+            return False
+        abbr = team.get("abbreviation", "")
+        if not isinstance(abbr, str):
+            return False
+        if ESPN_TO_NBA_TRICODE.get(abbr, abbr) not in NBA_TRICODES:
+            return False
+    return True
 
 
 def _resolve_game_type(
@@ -154,6 +171,7 @@ def _resolve_game_type(
         season_type == _ESPN_SEASON_TYPE_REGULAR
         and competition_type == _ESPN_COMPETITION_TYPE_STANDARD
         and _is_rising_stars_competition(competition)
+        and not _has_both_nba_teams(competition)
     ):
         return NbaGameType.ALL_STAR
     if season_type in ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE:

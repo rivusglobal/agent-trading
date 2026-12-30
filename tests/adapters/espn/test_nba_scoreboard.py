@@ -351,3 +351,48 @@ def test_plus_minus_scoreboard_day_tolerates_all_star_and_rejects_bad_regular_ga
 
     with pytest.raises(EspnNbaPlusMinusError, match="unparseable events"):
         _scoreboard_day(date(2024, 2, 18), fetch_bad_regular, counted_only=True)
+
+
+def test_regular_nba_game_with_rising_stars_note_stays_regular() -> None:
+    payload = _board(
+        _EventSpec(
+            "2024-02-15",
+            "2024-02-16T00:00Z",
+            "401623900",
+            "BOS",
+            "LAL",
+            notes=({"type": "event", "headline": "Rising Stars Night"},),
+        )
+    )
+
+    games, skips = games_and_skips_from_espn_scoreboard(payload, "2024-02-15")
+    assert skips == []
+    assert len(games) == 1
+    assert games[0]["gameType"] == NbaGameType.REGULAR.value
+    assert games[0]["homeTeam"]["teamTricode"] == "BOS"
+    assert games[0]["awayTeam"]["teamTricode"] == "LAL"
+
+
+@pytest.mark.parametrize(
+    "raw_notes",
+    [
+        "RISING STARS",
+        [None, "RISING STARS", 123],
+        [{"headline": "RISING STARS"}],
+        [{"type": "broadcast", "headline": "RISING STARS"}],
+        [{"type": "event", "headline": 123}],
+    ],
+)
+def test_malformed_or_non_event_notes_never_mask_unknown_regular_team(raw_notes: object) -> None:
+    event = _event(_EventSpec("2024-02-15", "2024-02-16T00:00Z", "401623901", "USA", "WORLD"))
+    cast(dict[str, object], event["competitions"][0])["notes"] = raw_notes
+    payload = cast(EspnScoreboard, {"events": [event]})
+
+    with pytest.raises(EspnNbaScoreboardError, match="unknown team abbreviation"):
+        games_from_espn_scoreboard(payload, "2024-02-15")
+
+    games, skips = games_and_skips_from_espn_scoreboard(payload, "2024-02-15")
+    assert games == []
+    assert skips == [
+        SkippedScoreboardUnit.game("2024-02-15", "401623901", SCOREBOARD_EVENT_UNPARSEABLE_REASON)
+    ]
