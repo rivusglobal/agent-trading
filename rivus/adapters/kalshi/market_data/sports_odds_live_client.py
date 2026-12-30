@@ -158,7 +158,7 @@ def default_kalshi_sports_odds_live_seams() -> KalshiSportsOddsLiveSeams:
     return KalshiSportsOddsLiveSeams(
         list_open_markets=_list_open,
         fetch_candlesticks_batch=_fetch_batch,
-        close=client.close,
+        close=client.drain,
     )
 
 

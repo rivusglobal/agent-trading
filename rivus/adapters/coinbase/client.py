@@ -27,6 +27,7 @@ from rivus.adapters.coinbase.instrument_id_parsing import (
 )
 from rivus.adapters.coinbase.jwt_auth import coinbase_rest_jwt
 from rivus.adapters.coinbase.normalizer import CoinbaseNormalizer
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.contracts.market_event import MarketEvent
 from rivus.core.infra.failures.closed import fail_closed
 from rivus.core.infra.failures.types import FailClosedFailure
@@ -146,7 +147,7 @@ class CoinbaseClient(MarketDataClient):
         # REST API rate limiter
         self._rate_limiter = TokenBucketRateLimiter(rate=rate_limit, burst=int(rate_limit))
         self._rest_session_pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
-            factory=requests.Session,
+            factory=create_stateless_http_session,
             close=lambda session: session.close(),
             max_size=_COINBASE_REST_SESSION_POOL_MAX_SIZE,
             name="coinbase_rest",

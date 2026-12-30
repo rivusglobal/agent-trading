@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import io
 import json
 import threading
@@ -10,11 +11,13 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import cast
 
 import pandas as pd
 import pytest
+import requests
 
 from rivus.adapters.binance.client import BinanceClient
 from rivus.adapters.coinbase.client import CoinbaseClient
@@ -43,8 +46,11 @@ from rivus.adapters.kalshi.market_data.types import (
     KalshiMarketStatus,
     KalshiMarketSummary,
 )
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.okx.client import OKXClient
 from rivus.adapters.polymarket.game_markets import bounded_json_get as bounded_get_mod
+from rivus.adapters.polymarket.game_markets import nba_helpers as nba_helpers_mod
+from rivus.core.market_data.bars.ensure import vendor_text
 from rivus.core.market_data.http_pool import (
     BoundedClientLeasePool,
     PoolClosedError,
@@ -89,6 +95,7 @@ class _TrackingSession:
     def __init__(self, response_factory: Callable[..., _FakeStreamResponse]) -> None:
         self._response_factory = response_factory
         self.headers: dict[str, str] = {}
+        self.cookies = requests.cookies.RequestsCookieJar()
         self.get_calls = 0
         self.closed = False
         self._lock = threading.Lock()
@@ -577,7 +584,7 @@ def test_kalshi_public_client_reuses_session_and_closes_on_disconnect(
     client.close()
     assert sessions[0].closed
 
-    # 2. KalshiSportsOddsLiveClient.disconnect() closes its default HTTP session pool.
+    # 2. KalshiSportsOddsLiveClient.disconnect() drains its pool and reconnect + poll succeeds.
     sessions.clear()
     live = KalshiSportsOddsLiveClient(tracked_games=lambda: ())
     live.connect([])
@@ -586,6 +593,168 @@ def test_kalshi_public_client_reuses_session_and_closes_on_disconnect(
     assert not sessions[0].closed
     live.disconnect()
     assert sessions[0].closed
+
+    # Reconnect and poll again: must open a fresh session without raising PoolClosedError.
+    live.connect([])
+    assert live._list_open_markets("KXNBAGAME") == ()
+    assert live.poll_once() == []
+    assert len(sessions) == 2
+    assert not sessions[1].closed
+    live.disconnect()
+    assert sessions[1].closed
+
+
+def test_stateless_http_session_never_stores_or_replays_set_cookie_across_all_adapters() -> None:
+    seen_cookies: list[str | None] = []
+
+    class _CookieHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_cookies.append(self.headers.get("Cookie"))
+            self.send_response(200)
+            self.send_header("Set-Cookie", "sid=secret-cookie-value; Path=/")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _CookieHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+        factory=create_stateless_http_session,
+        close=lambda s: s.close(),
+        max_size=1,
+        name="stateless_cookie_test",
+    )
+    try:
+        for path in ("/first", "/second", "/third"):
+            with pool.borrow() as sess:
+                resp = sess.get(f"http://127.0.0.1:{port}{path}", timeout=5.0)
+                assert resp.status_code == 200
+                assert len(sess.cookies) == 0
+    finally:
+        pool.close()
+        server.shutdown()
+        server.server_close()
+
+    assert seen_cookies == [None, None, None]
+
+    # Verify all 9 pooled requests.Session adapters use a stateless cookie-rejecting policy.
+    kalshi = KalshiPublicMarketDataClient()
+    okx = OKXClient()
+    binance = BinanceClient()
+    coinbase = CoinbaseClient(api_key="k", api_secret="s")
+    assert kalshi._session_pool is not None
+    adapter_pools = (
+        bounded_get_mod._HTTP_SESSION_POOL,
+        nba_helpers_mod._HTTP_SESSION_POOL,
+        nfl_summary_fetch._HTTP_SESSION_POOL,
+        core_odds_fetch._HTTP_SESSION_POOL,
+        espn_helpers._HTTP_SESSION_POOL,
+        kalshi._session_pool,
+        okx._rest_session_pool,
+        binance._rest_session_pool,
+        coinbase._rest_session_pool,
+    )
+    for adapter_pool in adapter_pools:
+        with adapter_pool.borrow() as sess:
+            policy = sess.cookies.get_policy()
+            assert isinstance(policy, http.cookiejar.DefaultCookiePolicy)
+            assert policy.allowed_domains() == ()
+        adapter_pool.drain()
+    kalshi.close()
+
+
+def test_lease_pool_safe_close_without_compose_local_hooks_and_never_leaks_idle_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate an environment where compose_local() never installed _http_status_reader.
+    monkeypatch.setattr(vendor_text, "_http_status_reader", None)
+
+    closed: list[str] = []
+
+    def _close(label: str) -> None:
+        closed.append(label)
+        if label == "os_err":
+            raise OSError("socket close failed")
+        if label == "val_err":
+            raise ValueError("invalid close state")
+        if label == "unexpected_err":
+            raise KeyError("unexpected close failure")
+
+    # 1. Handled teardown errors (OSError, ValueError) are isolated and logged hook-free.
+    pool: BoundedClientLeasePool[str] = BoundedClientLeasePool(
+        factory=lambda: "unused",
+        close=_close,
+        max_size=4,
+        name="no_hooks_pool",
+    )
+    pool._idle.extend(["os_err", "val_err", "healthy"])
+    pool.close()
+    assert closed == ["os_err", "val_err", "healthy"]
+    assert pool.idle_count == 0
+
+    # 2. Even an unexpected exception from one client still closes every remaining idle client.
+    closed.clear()
+    pool2: BoundedClientLeasePool[str] = BoundedClientLeasePool(
+        factory=lambda: "unused",
+        close=_close,
+        max_size=4,
+        name="unexpected_err_pool",
+    )
+    pool2._idle.extend(["unexpected_err", "healthy_a", "healthy_b"])
+    with pytest.raises(KeyError, match="unexpected close failure"):
+        pool2.close()
+    assert closed == ["unexpected_err", "healthy_a", "healthy_b"]
+    assert pool2.idle_count == 0
+
+
+def test_lease_pool_borrow_during_drain_race_and_close_reopen_race() -> None:
+    # 1. drain() during factory() while pool stays open: borrow succeeds and closes on release.
+    drain_closed: list[str] = []
+    drain_once = [True]
+
+    def _drain_factory() -> str:
+        if drain_once[0]:
+            drain_once[0] = False
+            drain_pool.drain()
+        return "created-during-drain"
+
+    drain_pool: BoundedClientLeasePool[str] = BoundedClientLeasePool(
+        factory=_drain_factory,
+        close=drain_closed.append,
+        max_size=2,
+        name="drain_race_pool",
+    )
+    with drain_pool.borrow() as leased:
+        assert leased == "created-during-drain"
+        assert drain_closed == []
+    assert drain_closed == ["created-during-drain"]
+    assert drain_pool.idle_count == 0
+    assert drain_pool.is_open
+
+    # 2. close() + open() during factory(): stale pre-close client is closed and rejected.
+    reopen_closed: list[str] = []
+
+    def _reopen_factory() -> str:
+        reopen_pool.close()
+        reopen_pool.open()
+        return "stale-pre-close"
+
+    reopen_pool: BoundedClientLeasePool[str] = BoundedClientLeasePool(
+        factory=_reopen_factory,
+        close=reopen_closed.append,
+        max_size=2,
+        name="reopen_race_pool",
+    )
+    with pytest.raises(PoolClosedError):
+        with reopen_pool.borrow():
+            pass
+    assert reopen_closed == ["stale-pre-close"]
+    assert reopen_pool.idle_count == 0
 
 
 def test_kalshi_sports_odds_live_client_batches_same_kickoff_bootstrap() -> None:

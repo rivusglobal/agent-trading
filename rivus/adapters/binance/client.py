@@ -29,6 +29,7 @@ from rivus.adapters.binance.instrument_id_parsing import (
     parse_binance_instrument_id as parse_instrument_id,
 )
 from rivus.adapters.binance.normalizer import BinanceNormalizer
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.contracts.market_event import MarketEvent
 from rivus.core.infra.failures.closed import fail_closed
 from rivus.core.infra.failures.types import FailClosedFailure
@@ -159,7 +160,7 @@ class BinanceClient(MarketDataClient):
             burst=int(connection.weight_per_minute / 60.0),
         )
         self._rest_session_pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
-            factory=requests.Session,
+            factory=create_stateless_http_session,
             close=lambda session: session.close(),
             max_size=_BINANCE_REST_SESSION_POOL_MAX_SIZE,
             name="binance_rest",

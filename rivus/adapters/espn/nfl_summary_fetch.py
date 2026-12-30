@@ -23,6 +23,7 @@ from rivus.adapters.espn.constant import (
 )
 from rivus.adapters.espn.errors import EspnNflFetchError
 from rivus.adapters.espn.types import EspnSummary
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.errors.code import stored_repr
 from rivus.core.market_data.http_pool import BoundedClientLeasePool
@@ -35,7 +36,7 @@ _IN_FLIGHT: dict[str, threading.Thread] = {}  # summary url + event id -> its la
 _IN_FLIGHT_LOCK = threading.Lock()
 _DEFAULT_REQUESTS_GET = requests.get
 _HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
-    factory=requests.Session,
+    factory=create_stateless_http_session,
     close=lambda session: session.close(),
     max_size=max(8, LIVE_TRADE_FETCH_MAX_WORKERS * 2),
     name="espn_nfl_summary_fetch",

@@ -12,6 +12,7 @@ from typing import Mapping
 import requests
 
 from rivus.adapters.espn.nba_game_event_resolver import resolve_game_event
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.polymarket.game_markets.nba_errors import NbaMarketUnmappableError
 from rivus.adapters.polymarket.game_markets.nba_teams import match_tricode
 from rivus.core.infra.process.state import register_process_cache
@@ -31,9 +32,7 @@ _DEFAULT_SESSION_GET = _SESSION.get
 
 
 def _make_session() -> requests.Session:
-    session = requests.Session()
-    session.headers["User-Agent"] = _USER_AGENT
-    return session
+    return create_stateless_http_session(user_agent=_USER_AGENT)
 
 
 _HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(

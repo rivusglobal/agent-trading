@@ -43,6 +43,7 @@ from rivus.adapters.kalshi.market_data.types import (
     KalshiMarketStatus,
     KalshiMarketSummary,
 )
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.market_data.fetch.errors import VenueRateLimitError
@@ -232,7 +233,7 @@ class KalshiPublicMarketDataClient:
         self._http_get = http_get
         self._session_pool: BoundedClientLeasePool[requests.Session] | None = (
             BoundedClientLeasePool(
-                factory=requests.Session,
+                factory=create_stateless_http_session,
                 close=lambda session: session.close(),
                 max_size=_KALSHI_SESSION_POOL_MAX_SIZE,
                 name="kalshi_public_market_data",
@@ -246,6 +247,11 @@ class KalshiPublicMarketDataClient:
         self._pace_lock = threading.Lock()
         self._next_allowed_at = 0.0
         self._cutoff_cache: KalshiCutoff | None = None
+
+    def drain(self) -> None:
+        """Close all idle pooled HTTP sessions while leaving the client usable after reconnect."""
+        if self._session_pool is not None:
+            self._session_pool.drain()
 
     def close(self) -> None:
         """Close all pooled HTTP sessions owned by this client."""

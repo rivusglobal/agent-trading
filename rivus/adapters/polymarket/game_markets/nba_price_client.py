@@ -69,6 +69,7 @@ from rivus.core.market_data.bar_stream.shared.bar_producer_constant import MAX_T
 from rivus.core.market_data.bars.ensure.vendor_text import transport_label
 from rivus.core.market_data.client import Bar, MarketDataClient
 from rivus.core.market_data.constant import NbaQualityPolicy
+from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.market_data.fetch.errors import TransientVenueError
 from rivus.core.market_data.http_pool import (
     BoundedClientLeasePool,
@@ -154,10 +155,10 @@ def _create_data_client() -> PolymarketDataClient:
 def _close_data_client(client: PolymarketDataClient) -> None:
     try:
         run_coroutine_sync(client.disconnect())
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         logger.warning(
             "polymarket_nba_data_client_disconnect_failed",
-            extra={"error": transport_label(exc)},
+            extra={"error": stored_class_name(exc)},
         )
 
 

@@ -72,6 +72,7 @@ from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.bar_stream.shared.bar_producer_constant import MAX_TRADE_SIZE
 from rivus.core.market_data.bars.ensure.vendor_text import transport_label
 from rivus.core.market_data.client import Bar, MarketDataClient
+from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.market_data.http_pool import (
     BoundedClientLeasePool,
     PoolClosedError,
@@ -126,10 +127,10 @@ def _close_data_client(client: PolymarketDataClient) -> None:
     """Disconnect one pooled data client without letting one failure abort teardown."""
     try:
         run_coroutine_sync(client.disconnect())
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         logger.warning(
             "game_market_data_client_disconnect_failed",
-            extra={"error": transport_label(exc)},
+            extra={"error": stored_class_name(exc)},
         )
 
 

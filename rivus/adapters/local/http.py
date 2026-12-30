@@ -35,6 +35,7 @@ from rivus.core.market_data.fetch.retry import (
 )
 from rivus.core.market_data.fetch.retry import RETRY_AFTER_HEADER as _RETRY_AFTER_HEADER
 from rivus.core.market_data.fetch.retry import parse_retry_after_seconds, raise_for_venue_status
+from rivus.core.market_data.http_pool import configure_stateless_http_session
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,11 @@ for _urllib3_logger in ("urllib3.connection", "urllib3.connectionpool", "urllib3
 
 
 _SentT = TypeVar("_SentT")
+
+
+def create_stateless_http_session(*, user_agent: str | None = None) -> requests.Session:
+    """Create a ``requests.Session`` that never stores or replays ``Set-Cookie`` headers."""
+    return configure_stateless_http_session(requests.Session(), user_agent=user_agent)
 
 
 def send_without_url_secrets(send: Callable[[], _SentT]) -> _SentT:

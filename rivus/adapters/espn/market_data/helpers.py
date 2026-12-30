@@ -17,6 +17,7 @@ from rivus.adapters.espn.market_data.constant import (
     ESPN_NBA_SUMMARY_URL,
     RealTimeSource,
 )
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.infra.failures.caught_exception_log import log_caught_exception
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.http_pool import BoundedClientLeasePool
@@ -44,9 +45,7 @@ _DEFAULT_SESSION_GET = _SESSION.get
 
 
 def _make_espn_session() -> requests.Session:
-    session = requests.Session()
-    session.headers["User-Agent"] = _USER_AGENT
-    return session
+    return create_stateless_http_session(user_agent=_USER_AGENT)
 
 
 _HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(

@@ -21,6 +21,7 @@ from urllib.parse import urlencode, urlsplit
 import requests
 import urllib3.exceptions
 
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.polymarket.game_markets.constant import FETCH_ALLOWED_HOSTS
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.infra.storage.json_value import JsonValue
@@ -45,7 +46,7 @@ _IN_FLIGHT: dict[str, threading.Thread] = {}  # request key -> its latest fetch 
 _IN_FLIGHT_LOCK = threading.Lock()
 _DEFAULT_REQUESTS_GET = requests.get
 _HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
-    factory=requests.Session,
+    factory=create_stateless_http_session,
     close=lambda session: session.close(),
     max_size=FETCH_MAX_LIVE_WORKERS,
     name="bounded_json_get",

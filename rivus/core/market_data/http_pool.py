@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import collections.abc
+import http.cookiejar
 import logging
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 
-from rivus.core.market_data.bars.ensure.vendor_text import transport_label
+from rivus.core.market_data.errors.code import stored_class_name
 
 logger = logging.getLogger(__name__)
 
@@ -24,10 +25,27 @@ _T = TypeVar("_T")
 _ItemT = TypeVar("_ItemT")
 _R = TypeVar("_R")
 
+
+class _CookieJarProtocol(Protocol):
+    def set_policy(self, policy: http.cookiejar.CookiePolicy) -> None: ...
+
+
+class _HeaderMapProtocol(Protocol):
+    def __setitem__(self, key: str, value: str) -> None: ...
+
+
+class _HttpSessionProtocol(Protocol):
+    cookies: _CookieJarProtocol
+    headers: _HeaderMapProtocol
+
+
+_SessionT = TypeVar("_SessionT", bound=_HttpSessionProtocol)
+
 __all__ = [
     "BoundedClientLeasePool",
     "MapOutcome",
     "PoolClosedError",
+    "configure_stateless_http_session",
     "map_ordered_bounded",
     "run_coroutine_sync",
 ]
@@ -35,6 +53,16 @@ __all__ = [
 
 class PoolClosedError(RuntimeError):
     """Raised when leasing from a :class:`BoundedClientLeasePool` that is closed."""
+
+
+def configure_stateless_http_session(
+    session: _SessionT, *, user_agent: str | None = None
+) -> _SessionT:
+    """Configure an HTTP session so ``Set-Cookie`` headers are never stored or replayed."""
+    session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+    if user_agent is not None:
+        session.headers["User-Agent"] = user_agent
+    return session
 
 
 def run_coroutine_sync(coro: collections.abc.Coroutine[object, object, _T]) -> _T:
@@ -76,6 +104,7 @@ class BoundedClientLeasePool(Generic[_T]):
         self._idle: list[_T] = []
         self._open = initially_open
         self._generation = 0
+        self._close_generation = 0
 
     @property
     def is_open(self) -> bool:
@@ -101,10 +130,10 @@ class BoundedClientLeasePool(Generic[_T]):
         with self._lock:
             self._open = False
             self._generation += 1
+            self._close_generation += 1
             idle = list(self._idle)
             self._idle.clear()
-        for client in idle:
-            self._safe_close(client)
+        self._close_all(idle)
 
     def drain(self) -> None:
         """Close all idle clients and rotate generation while leaving the pool open."""
@@ -112,8 +141,7 @@ class BoundedClientLeasePool(Generic[_T]):
             self._generation += 1
             idle = list(self._idle)
             self._idle.clear()
-        for client in idle:
-            self._safe_close(client)
+        self._close_all(idle)
 
     @contextmanager
     def borrow(self) -> Iterator[_T]:
@@ -122,15 +150,16 @@ class BoundedClientLeasePool(Generic[_T]):
             if not self._open:
                 raise PoolClosedError(self._closed_message)
             generation = self._generation
+            close_generation = self._close_generation
             client = self._idle.pop() if self._idle else None
 
         if client is None:
             client = self._factory()
-            stale = False
+            closed_during_create = False
             with self._lock:
-                if not self._open or self._generation != generation:
-                    stale = True
-            if stale:
+                if not self._open or self._close_generation != close_generation:
+                    closed_during_create = True
+            if closed_during_create:
                 self._safe_close(client)
                 raise PoolClosedError(self._closed_message)
 
@@ -150,13 +179,20 @@ class BoundedClientLeasePool(Generic[_T]):
             if should_close:
                 self._safe_close(client)
 
+    def _close_all(self, clients: Sequence[_T]) -> None:
+        # ExitStack guarantees every remaining idle client is closed even if one raises an
+        # unexpected exception outside the handled teardown tuple.
+        with ExitStack() as stack:
+            for client in reversed(clients):
+                stack.callback(self._safe_close, client)
+
     def _safe_close(self, client: _T) -> None:
         try:
             self._close(client)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             logger.warning(
                 "client_lease_pool_close_failed",
-                extra={"pool": self._name, "error": transport_label(exc)},
+                extra={"pool": self._name, "error": stored_class_name(exc)},
             )
 
 

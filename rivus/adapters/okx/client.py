@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 import requests
 import websocket
 
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.okx.constant import (
     OKX_CODE_RATE_LIMIT,
     OKX_CODE_SUCCESS,
@@ -292,7 +293,7 @@ class OKXClient(MarketDataClient):
             window_seconds=self.HISTORY_CANDLES_WINDOW_SECONDS,
         )
         self._rest_session_pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
-            factory=requests.Session,
+            factory=create_stateless_http_session,
             close=lambda session: session.close(),
             max_size=_OKX_REST_SESSION_POOL_MAX_SIZE,
             name="okx_rest",
