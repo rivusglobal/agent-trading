@@ -44,8 +44,15 @@ from rivus.adapters.local.http import (
 from rivus.adapters.tiingo.constant import TIINGO_PLAN_TICKER_LIMIT_MARKER, TIINGO_TOKEN_ENV
 from rivus.adapters.tiingo.statement_fields import TIINGO_STATEMENT_FIELDS
 from rivus.adapters.tiingo.symbol_url import symbol_url
-from rivus.adapters.tiingo.types import TiingoFundamentalRecord, TiingoStatementSection
-from rivus.core.market_data.fields.ingestion.constant import CLIENT_TIINGO
+from rivus.adapters.tiingo.types import (
+    TiingoFundamentalRecord,
+    TiingoStatementRecord,
+    TiingoStatementSection,
+)
+from rivus.core.market_data.fields.ingestion.constant import (
+    CLIENT_TIINGO,
+    CLIENT_TIINGO_STATEMENTS,
+)
 from rivus.core.market_data.fields.ingestion.errors import (
     CredentialsNotConfiguredError,
     SourceCannotServeInstrumentError,
@@ -109,6 +116,9 @@ _ANNUAL_STATEMENT_QUARTER = 0
 _MAX_QUARTER_DAYS = 92
 _MAX_FILING_LAG_DAYS = 90  # 10-K deadline for a non-accelerated filer
 _TTM_LOOKBACK_PADDING_DAYS = _TTM_QUARTER_COUNT * _MAX_QUARTER_DAYS + _MAX_FILING_LAG_DAYS
+# Raw quarterly statements need no trailing-4-quarter TTM window; pad only far
+# enough before ``start`` to carry in the latest statement filed before ``start``.
+_STATEMENT_CARRY_IN_PADDING_DAYS = _MAX_QUARTER_DAYS + _MAX_FILING_LAG_DAYS
 
 
 @runtime_checkable
@@ -124,6 +134,22 @@ class TiingoClient(Protocol):
         date (confirmed distinct from ``fiscal_period_end``). Records are
         oldest-first by ``filing_date``. An empty list means no filings in
         range — surfaced loudly by the caller, never silently substituted.
+        """
+        ...
+
+
+@runtime_checkable
+class TiingoStatementsClient(Protocol):
+    """Fetches raw Tiingo quarterly statement values for an instrument."""
+
+    def fetch_statements(
+        self, instrument_id: str, start: date, end: date
+    ) -> list[TiingoStatementRecord]:
+        """Return quarterly statement records with ``filing_date`` in ``[start, end]``, plus
+        carry-in.
+
+        Preserves every quarterly filing without requiring trailing-4-quarter TTM
+        history or overview ratio dataCodes. Records are oldest-first by ``filing_date``.
         """
         ...
 
@@ -148,15 +174,16 @@ class HttpTiingoClient:
         self._token = vendor_key(resolved)
         self._session = session or requests.Session()
 
-    def fetch_fundamentals(
-        self, instrument_id: str, start: date, end: date
-    ) -> list[TiingoFundamentalRecord]:
+    def _fetch_raw_payload(
+        self,
+        instrument_id: str,
+        vendor_fetch_start: date,
+        end: date,
+        *,
+        client_name: str,
+    ) -> list[dict[str, Any]]:
         symbol = symbol_from_instrument_id(instrument_id, TIINGO_FUNDAMENTALS_PROVIDER_NAME)
         url = symbol_url(TIINGO_STATEMENTS_URL_TEMPLATE, symbol)
-        # Fetch more history than [start, end] alone so real trailing-4-quarter
-        # windows exist for div_ttm_ps near the start of the requested range
-        # (AC15). The returned records are post-filtered back to [start, end].
-        vendor_fetch_start = start - timedelta(days=_TTM_LOOKBACK_PADDING_DAYS)
         response = self._session.get(
             url,
             params={
@@ -177,12 +204,24 @@ class HttpTiingoClient:
             TIINGO_PLAN_TICKER_LIMIT_MARKER in response.text
         ):
             raise SourceCannotServeInstrumentError(
-                client=CLIENT_TIINGO,
+                client=client_name,
                 instrument_id=instrument_id,
                 reason="Tiingo plan does not entitle fundamentals for this ticker",
             )
         require_http_success(TIINGO_FUNDAMENTALS_PROVIDER_NAME, response)
-        payload = response.json()
+        payload: list[dict[str, Any]] = response.json()
+        return payload
+
+    def fetch_fundamentals(
+        self, instrument_id: str, start: date, end: date
+    ) -> list[TiingoFundamentalRecord]:
+        # Fetch more history than [start, end] alone so real trailing-4-quarter
+        # windows exist for div_ttm_ps near the start of the requested range
+        # (AC15). The returned records are post-filtered back to [start, end].
+        vendor_fetch_start = start - timedelta(days=_TTM_LOOKBACK_PADDING_DAYS)
+        payload = self._fetch_raw_payload(
+            instrument_id, vendor_fetch_start, end, client_name=CLIENT_TIINGO
+        )
         all_parsed = [self._parse_statement(instrument_id, statement) for statement in payload]
         # Tiingo emits an extra annual/FY statement per fiscal year-end
         # (quarter == 0, same filing date as the Q4 quarterly statement) that
@@ -214,6 +253,33 @@ class HttpTiingoClient:
             records.append(_build_record(instrument_id, current, div_ttm_ps))
 
         by_filing_date = sorted(records, key=lambda r: r.filing_date)
+        carry_in = [r for r in by_filing_date if r.filing_date < start][-1:]
+        in_range = [r for r in by_filing_date if start <= r.filing_date <= end]
+        return carry_in + in_range
+
+    def fetch_statements(
+        self, instrument_id: str, start: date, end: date
+    ) -> list[TiingoStatementRecord]:
+        vendor_fetch_start = start - timedelta(days=_STATEMENT_CARRY_IN_PADDING_DAYS)
+        payload = self._fetch_raw_payload(
+            instrument_id, vendor_fetch_start, end, client_name=CLIENT_TIINGO_STATEMENTS
+        )
+        records: list[TiingoStatementRecord] = []
+        for statement in payload:
+            quarter = int(statement[_QUARTER_KEY])
+            if quarter == _ANNUAL_STATEMENT_QUARTER:
+                continue
+            filing_date = date.fromisoformat(str(statement[_FILING_DATE_KEY])[:10])
+            year = int(statement[_YEAR_KEY])
+            records.append(
+                TiingoStatementRecord(
+                    instrument_id=instrument_id,
+                    fiscal_period_end=_fiscal_period_end(quarter, year),
+                    filing_date=filing_date,
+                    statement_values=_statement_values(statement[_STATEMENT_DATA_KEY]),
+                )
+            )
+        by_filing_date = sorted(records, key=lambda r: (r.filing_date, r.fiscal_period_end))
         carry_in = [r for r in by_filing_date if r.filing_date < start][-1:]
         in_range = [r for r in by_filing_date if start <= r.filing_date <= end]
         return carry_in + in_range

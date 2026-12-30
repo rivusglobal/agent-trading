@@ -29,6 +29,22 @@ class TiingoFundamentalRecord:
     statement_values: tuple[tuple[str, float], ...]
 
 
+@dataclass(frozen=True)
+class TiingoStatementRecord:
+    """One instrument's raw quarterly statement values for one fiscal period.
+
+    Decoupled from the trailing-4-quarter ``div_ttm_ps`` calculation and the
+    overview ratio fields required by :class:`TiingoFundamentalRecord`, so
+    quarterly statement filings are preserved even on short histories or when
+    overview ratios are absent.
+    """
+
+    instrument_id: str
+    fiscal_period_end: date
+    filing_date: date
+    statement_values: tuple[tuple[str, float], ...]
+
+
 class TiingoStatementSection(StrEnum):
     """Values are Tiingo's own ``statementData`` keys."""
 

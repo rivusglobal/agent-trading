@@ -19,7 +19,6 @@ from rivus.adapters.polygon.types import PolygonFundamentalRecord
 from rivus.adapters.sec.sec_13f_job import _observation_timestamp
 from rivus.adapters.tiingo import job as tiingo_job
 from rivus.adapters.tiingo import statements_job as tiingo_statements_job
-from rivus.adapters.tiingo.client import TiingoClient
 from rivus.adapters.tiingo.job import run_tiingo_job
 from rivus.adapters.tiingo.source import tiingo_field_definitions
 from rivus.adapters.tiingo.statements_job import run_tiingo_statements_job
@@ -146,7 +145,7 @@ def test_tiingo_and_polygon_jobs_stamp_dst_aware_and_prevent_winter_intraday_loo
             statement_values=(("tiingo_revenue", 120.0),),
         ),
     ]
-    tiingo_client = cast(TiingoClient, FixtureTiingoClient({"AAPL": tiingo_records}))
+    tiingo_client = FixtureTiingoClient({"AAPL": tiingo_records})
 
     tiingo_store = FieldStore(
         {d.name: d for d in (*tiingo_field_definitions(), *tiingo_statement_field_definitions())},
