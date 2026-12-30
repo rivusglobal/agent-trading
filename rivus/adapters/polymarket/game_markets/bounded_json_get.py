@@ -9,21 +9,25 @@ up threads.
 
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from urllib.parse import urlencode, urlsplit
 
 import requests
 import urllib3.exceptions
 
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.polymarket.game_markets.constant import FETCH_ALLOWED_HOSTS
+from rivus.core.infra.process.state import register_process_cache
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.market_data.fetch.retry import RETRY_AFTER_HEADER, parse_retry_after_seconds
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
 from rivus.core.prediction_markets.game_market.constant import (
     FETCH_ALLOW_EXPLICIT_PORT,
     FETCH_ALLOWED_SCHEMES,
@@ -40,6 +44,52 @@ _HTTP_OK = 200
 _IDENTITY_ENCODINGS = frozenset({"", "identity"})
 _IN_FLIGHT: dict[str, threading.Thread] = {}  # request key -> its latest fetch worker
 _IN_FLIGHT_LOCK = threading.Lock()
+_DEFAULT_REQUESTS_GET = requests.get
+_HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+    factory=create_stateless_http_session,
+    close=lambda session: session.close(),
+    max_size=FETCH_MAX_LIVE_WORKERS,
+    name="bounded_json_get",
+)
+atexit.register(_HTTP_SESSION_POOL.close)
+register_process_cache(
+    "rivus.adapters.polymarket.game_markets.bounded_json_get._HTTP_SESSION_POOL",
+    _HTTP_SESSION_POOL.drain,
+)
+
+
+@contextmanager
+def _pooled_get(
+    url: str,
+    params: Sequence[tuple[str, str]],
+) -> Iterator[requests.Response]:
+    param_list = list(params)
+    headers = {"Accept-Encoding": "identity"}
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        with closing(
+            requests.get(
+                url,
+                params=param_list,
+                headers=headers,
+                timeout=FETCH_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        ) as response:
+            yield response
+        return
+    with _HTTP_SESSION_POOL.borrow() as session:
+        with closing(
+            session.get(
+                url,
+                params=param_list,
+                headers=headers,
+                timeout=FETCH_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        ) as response:
+            yield response
 
 
 def bounded_json_get(
@@ -154,16 +204,7 @@ def _fetch_blocking(
     url: str, params: Sequence[tuple[str, str]], key: str, monotonic: Callable[[], float]
 ) -> dict[str, JsonValue] | list[JsonValue]:
     deadline = monotonic() + FETCH_DEADLINE_SECONDS
-    with closing(
-        requests.get(
-            url,
-            params=list(params),
-            headers={"Accept-Encoding": "identity"},
-            timeout=FETCH_HTTP_TIMEOUT_SECONDS,
-            allow_redirects=False,
-            stream=True,
-        )
-    ) as response:
+    with _pooled_get(url, params) as response:
         if response.status_code != _HTTP_OK:
             raise GameMarketFetchError(
                 f"{url}: HTTP {response.status_code}",

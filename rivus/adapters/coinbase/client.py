@@ -27,6 +27,7 @@ from rivus.adapters.coinbase.instrument_id_parsing import (
 )
 from rivus.adapters.coinbase.jwt_auth import coinbase_rest_jwt
 from rivus.adapters.coinbase.normalizer import CoinbaseNormalizer
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.contracts.market_event import MarketEvent
 from rivus.core.infra.failures.closed import fail_closed
 from rivus.core.infra.failures.types import FailClosedFailure
@@ -41,9 +42,12 @@ from rivus.core.market_data.fetch.retry import (
     raise_for_venue_status,
     retry_transient,
 )
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
 from rivus.core.market_data.types import ReconnectPolicy
 
 logger = logging.getLogger(__name__)
+_DEFAULT_REQUESTS_GET = requests.get
+_COINBASE_REST_SESSION_POOL_MAX_SIZE = 4
 
 COINBASE_SPOT_PREFIX = "coinbase_spot"
 if COINBASE_INSTRUMENT_PREFIXES != frozenset({COINBASE_SPOT_PREFIX}):
@@ -142,6 +146,12 @@ class CoinbaseClient(MarketDataClient):
 
         # REST API rate limiter
         self._rate_limiter = TokenBucketRateLimiter(rate=rate_limit, burst=int(rate_limit))
+        self._rest_session_pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+            factory=create_stateless_http_session,
+            close=lambda session: session.close(),
+            max_size=_COINBASE_REST_SESSION_POOL_MAX_SIZE,
+            name="coinbase_rest",
+        )
 
     @property
     def is_connected(self) -> bool:
@@ -203,6 +213,8 @@ class CoinbaseClient(MarketDataClient):
 
         if self._ws_thread and self._ws_thread.is_alive():
             self._ws_thread.join(timeout=5.0)
+
+        self._rest_session_pool.drain()
 
         logger.info("Disconnected from Coinbase WebSocket")
 
@@ -400,11 +412,7 @@ class CoinbaseClient(MarketDataClient):
         url = self.base_url + full_path
 
         def _attempt() -> requests.Response:
-            response = requests.get(
-                url,
-                headers=headers,
-                timeout=timeout,
-            )
+            response = self._rest_get(url, headers=headers, timeout=timeout)
 
             if response.status_code == 200:
                 return response
@@ -459,6 +467,12 @@ class CoinbaseClient(MarketDataClient):
             on_exhausted=_exhausted,
             hooks=RetryHooks(on_retry=_log_retry, sleep=time.sleep),
         )
+
+    def _rest_get(self, url: str, *, headers: dict[str, str], timeout: float) -> requests.Response:
+        if requests.get is not _DEFAULT_REQUESTS_GET:
+            return requests.get(url, headers=headers, timeout=timeout)
+        with self._rest_session_pool.borrow() as session:
+            return session.get(url, headers=headers, timeout=timeout)
 
     def _generate_jwt(self, path: str) -> str:
         """Generate JWT token for Coinbase API authentication.

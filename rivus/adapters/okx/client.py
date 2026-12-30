@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 import requests
 import websocket
 
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.okx.constant import (
     OKX_CODE_RATE_LIMIT,
     OKX_CODE_SUCCESS,
@@ -62,6 +63,7 @@ from rivus.core.market_data.fetch.retry import (
 from rivus.core.market_data.fetch.retry import (
     parse_retry_after_seconds as _parse_retry_after_seconds,
 )
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
 from rivus.core.market_data.ticks.records import TradeTick
 from rivus.core.market_data.types import GapRecoveryPolicy
 from rivus.core.trading.live.venue_connection import installed_extension
@@ -151,6 +153,8 @@ _INST_TYPE_TO_PREFIX = {v: k for k, v in INSTRUMENT_PREFIX_MAP.items()}
 
 
 DEFAULT_OKX_CONNECTION_SETTINGS = OkxConnectionSettings()
+_DEFAULT_REQUESTS_GET = requests.get
+_OKX_REST_SESSION_POOL_MAX_SIZE = 4
 
 
 class OKXClient(MarketDataClient):
@@ -287,6 +291,12 @@ class OKXClient(MarketDataClient):
         self._history_candles_limiter = RollingWindowRateLimiter(
             max_requests=self.HISTORY_CANDLES_MAX_REQUESTS_PER_WINDOW,
             window_seconds=self.HISTORY_CANDLES_WINDOW_SECONDS,
+        )
+        self._rest_session_pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+            factory=create_stateless_http_session,
+            close=lambda session: session.close(),
+            max_size=_OKX_REST_SESSION_POOL_MAX_SIZE,
+            name="okx_rest",
         )
 
         # Data synchronization state machine (pause-and-sync strategy)
@@ -496,6 +506,8 @@ class OKXClient(MarketDataClient):
 
         if self._ping_thread and self._ping_thread.is_alive():
             self._ping_thread.join(timeout=5.0)
+
+        self._rest_session_pool.drain()
 
         logger.info("Disconnected from OKX WebSocket")
 
@@ -859,6 +871,12 @@ class OKXClient(MarketDataClient):
             {"instId": inst_id, "type": "1", "after": trade_id, "limit": "100"},
         )
 
+    def _rest_get(self, url: str, *, params: dict[str, str], timeout: float) -> requests.Response:
+        if requests.get is not _DEFAULT_REQUESTS_GET:
+            return requests.get(url, params=params, timeout=timeout)
+        with self._rest_session_pool.borrow() as session:
+            return session.get(url, params=params, timeout=timeout)
+
     def _get_history_trades_page(
         self,
         instrument_id: str,
@@ -870,7 +888,7 @@ class OKXClient(MarketDataClient):
         url = f"{self._rest_base_url}/api/v5/market/history-trades"
 
         self._rate_limiter.wait()
-        response = requests.get(url, params=params, timeout=30.0)
+        response = self._rest_get(url, params=params, timeout=30.0)
         if response.status_code != 200:
             _raise_okx_http_error(
                 response.status_code,
@@ -924,7 +942,7 @@ class OKXClient(MarketDataClient):
         # Rate limit — dedicated history-candles bucket, not self._rate_limiter.
         self._history_candles_limiter.wait()
 
-        response = requests.get(url, params=params, timeout=30.0)
+        response = self._rest_get(url, params=params, timeout=30.0)
 
         if response.status_code != 200:
             _raise_okx_http_error(

@@ -8,8 +8,8 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 import requests
@@ -43,9 +43,11 @@ from rivus.adapters.kalshi.market_data.types import (
     KalshiMarketStatus,
     KalshiMarketSummary,
 )
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.market_data.fetch.errors import VenueRateLimitError
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
 
 _HTTP_OK = 200
 _HTTP_TOO_MANY_REQUESTS = 429
@@ -53,6 +55,8 @@ _IDENTITY_ENCODINGS = frozenset({"", "identity"})
 _VALID_TICKER_RE = re.compile(r"\A[A-Za-z0-9_-]{2,80}\Z")
 _VALID_STATUS_RE = re.compile(r"\A[a-z]{2,20}\Z")
 _NONNEGATIVE_FLOAT_RE = re.compile(r"\A\d+(?:\.\d+)?\Z")
+_DEFAULT_REQUESTS_GET = requests.get
+_KALSHI_SESSION_POOL_MAX_SIZE = 4
 
 HttpGet = Callable[..., requests.Response]
 
@@ -220,19 +224,93 @@ class KalshiPublicMarketDataClient:
         self,
         *,
         base_url: str = KALSHI_PUBLIC_API_BASE_URL,
-        http_get: HttpGet = requests.get,
+        http_get: HttpGet | None = None,
         min_interval_seconds: float = KALSHI_MIN_REQUEST_INTERVAL_SECONDS,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._http_get = http_get
+        self._session_pool: BoundedClientLeasePool[requests.Session] | None = (
+            BoundedClientLeasePool(
+                factory=create_stateless_http_session,
+                close=lambda session: session.close(),
+                max_size=_KALSHI_SESSION_POOL_MAX_SIZE,
+                name="kalshi_public_market_data",
+            )
+            if http_get is None
+            else None
+        )
         self._min_interval_seconds = max(0.0, min_interval_seconds)
         self._monotonic = monotonic
         self._sleep = sleep
         self._pace_lock = threading.Lock()
         self._next_allowed_at = 0.0
         self._cutoff_cache: KalshiCutoff | None = None
+
+    def drain(self) -> None:
+        """Close all idle pooled HTTP sessions while leaving the client usable after reconnect."""
+        if self._session_pool is not None:
+            self._session_pool.drain()
+
+    def close(self) -> None:
+        """Close all pooled HTTP sessions owned by this client."""
+        if self._session_pool is not None:
+            self._session_pool.close()
+
+    def __enter__(self) -> KalshiPublicMarketDataClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @contextmanager
+    def _open_response(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, str] | None,
+    ) -> Iterator[requests.Response]:
+        headers = {"Accept-Encoding": "identity"}
+        if self._http_get is not None:
+            with closing(
+                self._http_get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=KALSHI_HTTP_TIMEOUT_SECONDS,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            ) as response:
+                yield response
+            return
+        if requests.get is not _DEFAULT_REQUESTS_GET:
+            with closing(
+                requests.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=KALSHI_HTTP_TIMEOUT_SECONDS,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            ) as response:
+                yield response
+            return
+        assert self._session_pool is not None
+        with self._session_pool.borrow() as session:
+            with closing(
+                session.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=KALSHI_HTTP_TIMEOUT_SECONDS,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            ) as response:
+                yield response
 
     def _pace(self) -> None:
         if self._min_interval_seconds <= 0.0:
@@ -298,16 +376,7 @@ class KalshiPublicMarketDataClient:
         label: str,
     ) -> tuple[dict[str, JsonValue], Mapping[str, str], int]:
         deadline = self._monotonic() + KALSHI_FETCH_DEADLINE_SECONDS
-        with closing(
-            self._http_get(
-                url,
-                params=params,
-                headers={"Accept-Encoding": "identity"},
-                timeout=KALSHI_HTTP_TIMEOUT_SECONDS,
-                allow_redirects=False,
-                stream=True,
-            )
-        ) as response:
+        with self._open_response(url, params=params) as response:
             headers = {k.lower(): v for k, v in response.headers.items()}
             if response.status_code == _HTTP_TOO_MANY_REQUESTS:
                 return {}, headers, _HTTP_TOO_MANY_REQUESTS

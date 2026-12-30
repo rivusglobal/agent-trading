@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import http.client
 import json
 import threading
 import time
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from typing import cast
 
 import requests
@@ -23,13 +24,57 @@ from rivus.adapters.espn.constant import (
 from rivus.adapters.espn.errors import EspnCoreOddsFetchError
 from rivus.adapters.espn.market_data.event_id import is_valid_espn_event_id
 from rivus.adapters.espn.types import EspnCoreOddsPayload
+from rivus.adapters.local.http import create_stateless_http_session
+from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.errors.code import stored_class_name
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
+from rivus.core.prediction_markets.game_market.constant import LIVE_TRADE_FETCH_MAX_WORKERS
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 
 _HTTP_OK = 200
 _IDENTITY_ENCODINGS = frozenset({"", "identity"})
 _IN_FLIGHT: dict[str, threading.Thread] = {}
 _IN_FLIGHT_LOCK = threading.Lock()
+_DEFAULT_REQUESTS_GET = requests.get
+_HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+    factory=create_stateless_http_session,
+    close=lambda session: session.close(),
+    max_size=max(8, LIVE_TRADE_FETCH_MAX_WORKERS * 2),
+    name="espn_core_odds_fetch",
+)
+atexit.register(_HTTP_SESSION_POOL.close)
+register_process_cache(
+    "rivus.adapters.espn.core_odds_fetch._HTTP_SESSION_POOL",
+    _HTTP_SESSION_POOL.drain,
+)
+
+
+@contextmanager
+def _pooled_get(url: str) -> Iterator[requests.Response]:
+    headers = {"Accept-Encoding": "identity"}
+    if requests.get is not _DEFAULT_REQUESTS_GET:
+        with closing(
+            requests.get(
+                url,
+                headers=headers,
+                timeout=ESPN_CORE_ODDS_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        ) as response:
+            yield response
+        return
+    with _HTTP_SESSION_POOL.borrow() as session:
+        with closing(
+            session.get(
+                url,
+                headers=headers,
+                timeout=ESPN_CORE_ODDS_HTTP_TIMEOUT_SECONDS,
+                allow_redirects=False,
+                stream=True,
+            )
+        ) as response:
+            yield response
 
 
 def fetch_espn_core_odds(
@@ -70,6 +115,10 @@ def fetch_espn_core_odds(
                 outcome.append(_fetch_blocking(url, league.code, event_id, monotonic))
             except (OSError, urllib3.exceptions.HTTPError) as exc:
                 outcome.append(exc)
+            finally:
+                with _IN_FLIGHT_LOCK:
+                    if _IN_FLIGHT.get(key) is threading.current_thread():
+                        del _IN_FLIGHT[key]
 
         thread = threading.Thread(target=work, name="espn-core-odds-fetch", daemon=True)
         _IN_FLIGHT[key] = thread
@@ -100,15 +149,7 @@ def _fetch_blocking(
     monotonic: Callable[[], float],
 ) -> EspnCoreOddsPayload:
     deadline = monotonic() + ESPN_CORE_ODDS_FETCH_DEADLINE_SECONDS
-    with closing(
-        requests.get(
-            url,
-            headers={"Accept-Encoding": "identity"},
-            timeout=ESPN_CORE_ODDS_HTTP_TIMEOUT_SECONDS,
-            allow_redirects=False,
-            stream=True,
-        )
-    ) as response:
+    with _pooled_get(url) as response:
         if response.status_code != _HTTP_OK:
             raise EspnCoreOddsFetchError(
                 f"ESPN core odds {league_code} {event_id}: HTTP {response.status_code}",

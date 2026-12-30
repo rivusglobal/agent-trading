@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import re
 from dataclasses import dataclass
@@ -11,15 +12,47 @@ from typing import Mapping
 import requests
 
 from rivus.adapters.espn.nba_game_event_resolver import resolve_game_event
+from rivus.adapters.local.http import create_stateless_http_session
 from rivus.adapters.polymarket.game_markets.nba_errors import NbaMarketUnmappableError
 from rivus.adapters.polymarket.game_markets.nba_teams import match_tricode
+from rivus.core.infra.process.state import register_process_cache
+from rivus.core.market_data.http_pool import BoundedClientLeasePool
+from rivus.core.prediction_markets.data.constant import NBA_TRADE_FETCH_MAX_WORKERS
 
 logger = logging.getLogger(__name__)
 
 _CLOB_API = "https://clob.polymarket.com"
 _GAMMA_API = "https://gamma-api.polymarket.com"
+_USER_AGENT = "Mozilla/5.0"
+# Retained for tests that monkeypatch ``nba_helpers._SESSION`` or ``_SESSION.get``.
 _SESSION = requests.Session()
-_SESSION.headers["User-Agent"] = "Mozilla/5.0"
+_SESSION.headers["User-Agent"] = _USER_AGENT
+_DEFAULT_SESSION = _SESSION
+_DEFAULT_SESSION_GET = _SESSION.get
+
+
+def _make_session() -> requests.Session:
+    return create_stateless_http_session(user_agent=_USER_AGENT)
+
+
+_HTTP_SESSION_POOL: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+    factory=_make_session,
+    close=lambda session: session.close(),
+    max_size=NBA_TRADE_FETCH_MAX_WORKERS,
+    name="polymarket_nba_helpers",
+)
+atexit.register(_HTTP_SESSION_POOL.close)
+register_process_cache(
+    "rivus.adapters.polymarket.game_markets.nba_helpers._HTTP_SESSION_POOL",
+    _HTTP_SESSION_POOL.drain,
+)
+
+
+def _session_get(url: str, params: dict | None = None, timeout: int = 30) -> requests.Response:
+    if _SESSION is not _DEFAULT_SESSION or _SESSION.get != _DEFAULT_SESSION_GET:
+        return _SESSION.get(url, params=params, timeout=timeout)
+    with _HTTP_SESSION_POOL.borrow() as session:
+        return session.get(url, params=params, timeout=timeout)
 
 
 CONDITION_ID_PATTERN = r"0x[0-9a-fA-F]{64}"
@@ -29,14 +62,14 @@ MAX_TICK_SIZE = Decimal("1")
 
 def _clob_get(path: str, params: dict | None = None) -> dict:
     """GET from the Polymarket CLOB API."""
-    resp = _SESSION.get(f"{_CLOB_API}{path}", params=params, timeout=30)
+    resp = _session_get(f"{_CLOB_API}{path}", params=params, timeout=30)
     resp.raise_for_status()
     return resp.json()
 
 
 def _gamma_get(path: str, params: dict | None = None) -> dict:
     """GET from the Polymarket Gamma API."""
-    resp = _SESSION.get(f"{_GAMMA_API}{path}", params=params, timeout=30)
+    resp = _session_get(f"{_GAMMA_API}{path}", params=params, timeout=30)
     resp.raise_for_status()
     return resp.json()
 
