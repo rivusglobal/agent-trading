@@ -167,6 +167,7 @@ class EngineUniverseFields(TradingEngineState):
                 self._field_health_instruments,
                 today_utc,
                 pit_exclusions=pit_exclusions or None,
+                instruments_by_field=self._field_health_instruments_by_field or None,
             )
         return self._field_health
 
