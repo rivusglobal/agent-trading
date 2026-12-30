@@ -446,6 +446,363 @@ def test_atomic_funder_lease_short_ttl_renews_before_margin() -> None:
         too_short.acquire()
 
 
+@pytest.mark.parametrize(
+    "transient_exc",
+    [
+        RuntimeError("lease_renew_http_502"),
+        RuntimeError("lease_renew_http_503"),
+        RuntimeError("lease_renew_http_504"),
+        RuntimeError("lease_renew_http_429"),
+        RuntimeError("lease_renew_http_error:ReadTimeout"),
+        TimeoutError("polygon rpc timed out"),
+        ConnectionResetError("connection reset by peer"),
+    ],
+)
+def test_atomic_funder_lease_retries_transient_errors_and_recovers_without_killing(
+    transient_exc: Exception,
+) -> None:
+    fake_thread = MagicMock()
+    fake_thread.is_alive.return_value = False
+    set_thread_spawner(lambda _target, _name: fake_thread)
+
+    class _FlakyBackend:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def claim_lease(self, funder: str, *, holder_id: str) -> AtomicLeaseGrant:
+            return AtomicLeaseGrant(
+                funder=funder, holder_id=holder_id, holder_generation=5, ttl_seconds=180.0
+            )
+
+        def renew_lease(
+            self, funder: str, *, holder_id: str, holder_generation: int
+        ) -> AtomicLeaseGrant | None:
+            self.attempts += 1
+            if self.attempts <= 2:
+                raise transient_exc
+            return AtomicLeaseGrant(
+                funder=funder,
+                holder_id=holder_id,
+                holder_generation=holder_generation,
+                ttl_seconds=180.0,
+            )
+
+        def release_lease(self, funder: str, *, holder_id: str, holder_generation: int) -> bool:
+            return True
+
+    clock = [1000.0]
+    lost_events: list[str] = []
+    backend = _FlakyBackend()
+    lease = AtomicPolymarketFunderLease(
+        backend,
+        _FUNDER,
+        "holder-transient",
+        on_lost=lambda: lost_events.append("lost"),
+    )
+    lease._monotonic = lambda: clock[0]
+    lease.acquire()
+    initial_expires_at = lease._expires_at_monotonic
+
+    # First transient failure at +60s (120s TTL left > 15s margin): keep held, do not extend TTL.
+    clock[0] = 1060.0
+    lease._renew_once()
+    assert lease.held is True
+    assert lost_events == []
+    assert lease._expires_at_monotonic == initial_expires_at
+    first_backoff = lease._next_wait_seconds()
+    assert first_backoff == pytest.approx(1.0)
+
+    # Second transient failure doubles backoff (2.0s) and still does not extend TTL.
+    clock[0] += first_backoff
+    lease._renew_once()
+    assert lease.held is True
+    assert lost_events == []
+    assert lease._expires_at_monotonic == initial_expires_at
+    second_backoff = lease._next_wait_seconds()
+    assert second_backoff == pytest.approx(2.0)
+
+    # Third attempt recovers, extends TTL from server grant, and resets normal cadence.
+    clock[0] += second_backoff
+    lease._renew_once()
+    assert backend.attempts == 3
+    assert lease.held is True
+    assert lease.loss_reason is None
+    assert lost_events == []
+    assert lease._expires_at_monotonic == pytest.approx(clock[0] + 180.0)
+    assert lease._next_wait_seconds() == pytest.approx(60.0)
+
+
+def test_atomic_funder_lease_persistent_transient_errors_terminate_at_margin() -> None:
+    fake_thread = MagicMock()
+    fake_thread.is_alive.return_value = False
+    set_thread_spawner(lambda _target, _name: fake_thread)
+
+    class _Always503Backend:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def claim_lease(self, funder: str, *, holder_id: str) -> AtomicLeaseGrant:
+            return AtomicLeaseGrant(
+                funder=funder, holder_id=holder_id, holder_generation=9, ttl_seconds=180.0
+            )
+
+        def renew_lease(
+            self, funder: str, *, holder_id: str, holder_generation: int
+        ) -> AtomicLeaseGrant | None:
+            self.attempts += 1
+            raise RuntimeError("lease_renew_http_503")
+
+        def release_lease(self, funder: str, *, holder_id: str, holder_generation: int) -> bool:
+            return True
+
+    clock = [0.0]
+    lost_events: list[str] = []
+    backend = _Always503Backend()
+    lease = AtomicPolymarketFunderLease(
+        backend,
+        _FUNDER,
+        "holder-outage",
+        on_lost=lambda: lost_events.append("lost"),
+    )
+    lease._monotonic = lambda: clock[0]
+    lease.acquire()
+    initial_expires_at = lease._expires_at_monotonic
+    margin_deadline = initial_expires_at - 15.0
+
+    # Drive the renewal schedule through a sustained outage until the 15s termination margin.
+    clock[0] = 60.0
+    while lease.held:
+        lease._renew_once()
+        if not lease.held:
+            break
+        assert clock[0] < margin_deadline
+        assert lease._expires_at_monotonic == initial_expires_at
+        wait_s = lease._next_wait_seconds()
+        assert 0.0 < wait_s <= 10.0
+        clock[0] += wait_s
+
+    assert clock[0] == pytest.approx(margin_deadline)
+    assert backend.attempts > 1
+    assert lost_events == ["lost"]
+    assert lease.loss_reason == "renew_expiry_margin_reached:RuntimeError"
+    with pytest.raises(
+        PolymarketFunderInUseError, match="renew_expiry_margin_reached:RuntimeError"
+    ):
+        lease.assert_held()
+
+
+def test_atomic_funder_lease_inflight_timeout_crossing_margin_terminates_immediately() -> None:
+    fake_thread = MagicMock()
+    fake_thread.is_alive.return_value = False
+    set_thread_spawner(lambda _target, _name: fake_thread)
+
+    clock = [0.0]
+
+    class _SlowTimeoutBackend:
+        def claim_lease(self, funder: str, *, holder_id: str) -> AtomicLeaseGrant:
+            return AtomicLeaseGrant(
+                funder=funder, holder_id=holder_id, holder_generation=4, ttl_seconds=180.0
+            )
+
+        def renew_lease(
+            self, funder: str, *, holder_id: str, holder_generation: int
+        ) -> AtomicLeaseGrant | None:
+            clock[0] += 5.0
+            raise TimeoutError("read timed out")
+
+        def release_lease(self, funder: str, *, holder_id: str, holder_generation: int) -> bool:
+            return True
+
+    lost_events: list[str] = []
+    lease = AtomicPolymarketFunderLease(
+        _SlowTimeoutBackend(),
+        _FUNDER,
+        "holder-slow-timeout",
+        on_lost=lambda: lost_events.append("lost"),
+    )
+    lease._monotonic = lambda: clock[0]
+    lease.acquire()
+
+    # Started 3s before margin, 5s timeout crosses the 15s margin -> terminate immediately.
+    clock[0] = 162.0
+    lease._renew_once()
+    assert lease.held is False
+    assert lost_events == ["lost"]
+    assert lease.loss_reason == "renew_expiry_margin_reached:TimeoutError"
+
+
+@pytest.mark.parametrize(
+    ("auth_failure", "expected_reason"),
+    [
+        (None, "renew_denied"),
+        (RuntimeError("lease_renew_http_401"), "renew_error:RuntimeError"),
+        (RuntimeError("lease_renew_http_403"), "renew_error:RuntimeError"),
+        (RuntimeError("lease_renew_http_404"), "renew_error:RuntimeError"),
+        (RuntimeError("lease_renew_http_409"), "renew_error:RuntimeError"),
+        (PermissionError("grant revoked"), "renew_error:PermissionError"),
+        (ValueError("malformed renew grant"), "renew_error:ValueError"),
+    ],
+)
+def test_atomic_funder_lease_hard_auth_denial_terminates_immediately_without_retry(
+    auth_failure: Exception | None,
+    expected_reason: str,
+) -> None:
+    fake_thread = MagicMock()
+    fake_thread.is_alive.return_value = False
+    set_thread_spawner(lambda _target, _name: fake_thread)
+
+    class _DeniedBackend:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def claim_lease(self, funder: str, *, holder_id: str) -> AtomicLeaseGrant:
+            return AtomicLeaseGrant(
+                funder=funder, holder_id=holder_id, holder_generation=6, ttl_seconds=180.0
+            )
+
+        def renew_lease(
+            self, funder: str, *, holder_id: str, holder_generation: int
+        ) -> AtomicLeaseGrant | None:
+            self.attempts += 1
+            if auth_failure is not None:
+                raise auth_failure
+            return None
+
+        def release_lease(self, funder: str, *, holder_id: str, holder_generation: int) -> bool:
+            return True
+
+    clock = [0.0]
+    lost_events: list[str] = []
+    backend = _DeniedBackend()
+    lease = AtomicPolymarketFunderLease(
+        backend,
+        _FUNDER,
+        "holder-auth-denied",
+        on_lost=lambda: lost_events.append("lost"),
+    )
+    lease._monotonic = lambda: clock[0]
+    lease.acquire()
+
+    # Even with 120s of TTL left, hard 401/403 denial terminates immediately on first attempt.
+    clock[0] = 60.0
+    lease._renew_once()
+    assert backend.attempts == 1
+    assert lease.held is False
+    assert lost_events == ["lost"]
+    assert lease.loss_reason == expected_reason
+    with pytest.raises(PolymarketFunderInUseError, match=expected_reason):
+        lease.assert_held()
+
+
+def test_atomic_funder_lease_background_loop_retries_transient_503_and_recovers() -> None:
+    def _spawn(target: Callable[[], None], name: str) -> threading.Thread:
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        thread.start()
+        return thread
+
+    set_thread_spawner(_spawn)
+    recovered = threading.Event()
+
+    class _LoopFlakyBackend:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def claim_lease(self, funder: str, *, holder_id: str) -> AtomicLeaseGrant:
+            return AtomicLeaseGrant(
+                funder=funder, holder_id=holder_id, holder_generation=2, ttl_seconds=1.0
+            )
+
+        def renew_lease(
+            self, funder: str, *, holder_id: str, holder_generation: int
+        ) -> AtomicLeaseGrant | None:
+            self.attempts += 1
+            if self.attempts <= 2:
+                raise RuntimeError("lease_renew_http_503")
+            recovered.set()
+            return AtomicLeaseGrant(
+                funder=funder,
+                holder_id=holder_id,
+                holder_generation=holder_generation,
+                ttl_seconds=1.0,
+            )
+
+        def release_lease(self, funder: str, *, holder_id: str, holder_generation: int) -> bool:
+            return True
+
+    lost_events: list[str] = []
+    backend = _LoopFlakyBackend()
+    lease = AtomicPolymarketFunderLease(
+        backend,
+        _FUNDER,
+        "holder-loop",
+        timing=AtomicLeaseTiming(
+            renew_interval_seconds=0.05,
+            termination_margin_seconds=0.15,
+            retry_backoff_base_seconds=0.01,
+            retry_backoff_max_seconds=0.03,
+        ),
+        on_lost=lambda: lost_events.append("lost"),
+    )
+    try:
+        lease.acquire()
+        assert recovered.wait(timeout=2.0)
+        assert backend.attempts >= 3
+        assert lease.held is True
+        assert lost_events == []
+    finally:
+        lease.release()
+
+
+def test_atomic_funder_lease_background_loop_terminates_cleanly_at_margin_on_outage() -> None:
+    def _spawn(target: Callable[[], None], name: str) -> threading.Thread:
+        thread = threading.Thread(target=target, name=name, daemon=True)
+        thread.start()
+        return thread
+
+    set_thread_spawner(_spawn)
+    lost_event = threading.Event()
+
+    class _OutageBackend:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def claim_lease(self, funder: str, *, holder_id: str) -> AtomicLeaseGrant:
+            return AtomicLeaseGrant(
+                funder=funder, holder_id=holder_id, holder_generation=12, ttl_seconds=0.35
+            )
+
+        def renew_lease(
+            self, funder: str, *, holder_id: str, holder_generation: int
+        ) -> AtomicLeaseGrant | None:
+            self.attempts += 1
+            raise TimeoutError("upstream rpc timeout")
+
+        def release_lease(self, funder: str, *, holder_id: str, holder_generation: int) -> bool:
+            return True
+
+    backend = _OutageBackend()
+    lease = AtomicPolymarketFunderLease(
+        backend,
+        _FUNDER,
+        "holder-loop-outage",
+        timing=AtomicLeaseTiming(
+            renew_interval_seconds=0.05,
+            termination_margin_seconds=0.15,
+            retry_backoff_base_seconds=0.01,
+            retry_backoff_max_seconds=0.03,
+        ),
+        on_lost=lost_event.set,
+    )
+    try:
+        lease.acquire()
+        assert lost_event.wait(timeout=2.0)
+        assert backend.attempts >= 2
+        assert lease.held is False
+        assert lease.loss_reason == "renew_expiry_margin_reached:TimeoutError"
+    finally:
+        lease.release()
+
+
 def test_gateway_cancel_fails_closed_on_missing_raw_response_non_accepted_and_non_deployed_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
