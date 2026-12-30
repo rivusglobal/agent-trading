@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ from rivus.core.market_data.fields.ingestion.field.types import FieldJobScope
 from rivus.core.market_data.fields.ingestion.field.writer import FieldSeriesWriteMode
 from rivus.core.market_data.fields.types import CarryRoute
 from rivus.core.prediction_markets.game_market.constant import GAMMA_BASE_URL
+from rivus.core.prediction_markets.game_market.errors import GameMarketFetchError
 from tests.adapters.espn.test_nba_pbp_features import _InMemoryCoverageLedger
 from tests.v3.fields.ingestion.conftest import InMemoryCatalogBackend
 
@@ -186,6 +188,8 @@ _CLE = _TeamSpec("5", "CLE", "Cavaliers")
 _MEM = _TeamSpec("29", "MEM", "Grizzlies")
 _CHI = _TeamSpec("4", "CHI", "Bulls")
 _ATL = _TeamSpec("1", "ATL", "Hawks")
+_BOS = _TeamSpec("2", "BOS", "Celtics")
+_DAL = _TeamSpec("6", "DAL", "Mavericks")
 
 
 @dataclass(frozen=True)
@@ -236,12 +240,17 @@ def _event(day: date, status: str, opts: _EventOpts | None = None) -> dict[str, 
     }
 
 
-def _gamma_event(slug: str, team_names: tuple[str, str], end_date: str) -> dict[str, JsonValue]:
+def _gamma_event(
+    slug: str, team_names: tuple[str, ...] | None, end_date: str
+) -> dict[str, JsonValue]:
+    teams: list[JsonValue] | None = (
+        None if team_names is None else [{"name": name} for name in team_names]
+    )
     return {
         "id": f"gamma-{slug}",
         "slug": slug,
         "endDate": end_date,
-        "teams": [{"name": name} for name in team_names],
+        "teams": teams,
     }
 
 
@@ -1205,3 +1214,186 @@ def test_invalid_instrument_rejected_before_network_and_explicit_slug_narrows_qu
     )
     assert narrow_result.targets_discovered == 1
     assert set(queried_dates) <= {"20251027", "20251028", "20251029", "20251030"}
+
+
+def test_legacy_2023_24_non_canonical_and_teamless_gamma_events_are_skipped_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Legacy 2023-24 non-canonical props/futures and teamless slugs skip cleanly with warning."""
+    prop_day = date(2023, 12, 26)
+    prop_espn = _event(
+        prop_day,
+        "post",
+        _EventOpts(season_type=2, season_year=2024, home=_CLE, away=_MEM, event_id="401585040"),
+    )
+    prop_gamma = [
+        _gamma_event(
+            "detroit-pistons-longest-single-season-losing-streak-in-nba-history-26-games",
+            None,
+            "2023-12-26T00:00:00Z",
+        )
+    ]
+    prop_ports = EspnNbaPbpFeaturesPorts(
+        get_json=_stub_get_json({prop_day: [prop_espn]}, prop_gamma),
+        fetch_summary=lambda eid: _summary_for_teams(eid, (_CLE, _MEM), (5, -5)),
+        load_cached_summary=lambda _slug, _eid: None,
+        store_cached_summary=lambda _slug, _s: None,
+        sleep=lambda _s: None,
+    )
+    with caplog.at_level(logging.WARNING, logger="rivus.adapters.espn.nba_plus_minus_job"):
+        prop_result = run_espn_nba_plus_minus_job(
+            scope=_new_scope(tmp_path / "sub1", prop_day, prop_day),
+            ports=prop_ports,
+        )
+    assert prop_result.games_ingested == ("polymarket_sports:nba-mem-cle-2023-12-26",)
+    sub1_logs = [
+        r for r in caplog.records if r.message == "espn_nba_plus_minus_gamma_events_skipped"
+    ]
+    assert len(sub1_logs) >= 1
+    assert sub1_logs[0].__dict__["skipped_non_canonical_slugs"] == 1
+    assert sub1_logs[0].__dict__["skipped_missing_team_names"] == 0
+    assert sub1_logs[0].__dict__["canonical_games_kept"] == 0
+
+    caplog.clear()
+    sub2_start = date(2024, 4, 20)
+    finals_day = date(2024, 6, 6)
+    finals_espn = _event(
+        finals_day,
+        "post",
+        _EventOpts(
+            tipoff_iso="2024-06-07T00:30Z",
+            season_type=3,
+            season_year=2024,
+            home=_BOS,
+            away=_DAL,
+            event_id="401656359",
+        ),
+    )
+    legacy_sub2_gamma = [
+        _gamma_event("nba-play-in-lakers-vs-pelicans", None, "2024-04-20T00:00:00Z"),
+        _gamma_event("nba-play-in-2024-04-20", None, "2024-04-20T00:00:00Z"),
+        _gamma_event("nba-dailies-2024-04-20", None, "2024-04-21T00:00:00Z"),
+        _gamma_event("bucks-vs-pacers-series-winner", None, "2024-05-03T00:00:00Z"),
+        _gamma_event("nba-bos-dal-series-winner-1", None, "2024-06-06T12:00:00Z"),
+        _gamma_event("nba-bos-dal-2024-04-31", ("Celtics", "Mavericks"), "2024-05-01T12:00:00Z"),
+        _gamma_event(
+            "nba-kys-cgs-2024-05-01",
+            ("Chuck's Global Stars", "Kenny's Young Stars"),
+            "2024-05-01T12:00:00Z",
+        ),
+        _gamma_event("nba-bos-dal-2024-06-06", None, "2024-06-06T12:00:00Z"),
+    ]
+    sub2_ports = EspnNbaPbpFeaturesPorts(
+        get_json=_stub_get_json({finals_day: [finals_espn]}, legacy_sub2_gamma),
+        fetch_summary=lambda eid: _summary_for_teams(eid, (_BOS, _DAL), (18, -18)),
+        load_cached_summary=lambda _slug, _eid: None,
+        store_cached_summary=lambda _slug, _s: None,
+        sleep=lambda _s: None,
+    )
+    sub2_scope = _new_scope(tmp_path / "sub2", sub2_start, finals_day)
+    with caplog.at_level(logging.WARNING, logger="rivus.adapters.espn.nba_plus_minus_job"):
+        sub2_result = run_espn_nba_plus_minus_job(scope=sub2_scope, ports=sub2_ports)
+
+    expected_id = "polymarket_sports:nba-dal-bos-2024-06-06"
+    assert sub2_result.games_ingested == (expected_id,)
+    assert sub2_scope.store.series_exists(ESPN_NBA_HOME_ON_COURT_PLUS_MINUS, expected_id)
+    sub2_logs = [
+        r for r in caplog.records if r.message == "espn_nba_plus_minus_gamma_events_skipped"
+    ]
+    assert len(sub2_logs) >= 1
+    first_sub2_log = sub2_logs[0].__dict__
+    assert first_sub2_log["skipped_non_canonical_slugs"] == 7
+    assert first_sub2_log["skipped_missing_team_names"] == 1
+    assert first_sub2_log["canonical_games_kept"] == 0
+
+
+def test_real_canonical_utc_shifted_slug_still_joins_alongside_non_canonical_gamma_events(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Non-canonical props/futures alongside a real UTC-shifted game do not affect its join."""
+    et_day = date(2025, 10, 27)
+    utc_day = date(2025, 10, 28)
+    espn_event = _event(
+        et_day,
+        "post",
+        _EventOpts(tipoff_iso="2025-10-28T00:00Z", home=_CHI, away=_ATL, event_id="401809970"),
+    )
+    gamma = [
+        _gamma_event(
+            "detroit-pistons-longest-single-season-losing-streak-in-nba-history-26-games",
+            None,
+            "2025-10-28T00:00:00Z",
+        ),
+        _gamma_event("nba-play-in-lakers-vs-pelicans", None, "2025-10-28T00:00:00Z"),
+        _gamma_event("nba-dailies-2025-10-28", None, "2025-10-28T00:00:00Z"),
+        _gamma_event("bucks-vs-pacers-series-winner", None, "2025-10-28T00:00:00Z"),
+        _gamma_event("nba-cle-wsh-2025-10-28", None, "2025-10-28T00:00:00Z"),
+        _gamma_event("nba-atl-chi-2025-10-28", ("Hawks", "Bulls"), "2025-10-28T04:00:00Z"),
+    ]
+    ports = EspnNbaPbpFeaturesPorts(
+        get_json=_stub_get_json({et_day: [espn_event]}, gamma),
+        fetch_summary=lambda eid: _summary_for_teams(eid, (_CHI, _ATL), (6, -6)),
+        load_cached_summary=lambda _slug, _eid: None,
+        store_cached_summary=lambda _slug, _s: None,
+        sleep=lambda _s: None,
+    )
+    scope = _new_scope(tmp_path, utc_day, utc_day)
+    with caplog.at_level(logging.WARNING, logger="rivus.adapters.espn.nba_plus_minus_job"):
+        result = run_espn_nba_plus_minus_job(scope=scope, ports=ports)
+
+    expected_id = "polymarket_sports:nba-atl-chi-2025-10-28"
+    assert result.games_ingested == (expected_id,)
+    assert scope.store.series_exists(ESPN_NBA_HOME_ON_COURT_PLUS_MINUS, expected_id)
+    skip_logs = [
+        r for r in caplog.records if r.message == "espn_nba_plus_minus_gamma_events_skipped"
+    ]
+    assert skip_logs[0].__dict__["skipped_non_canonical_slugs"] == 5
+    assert skip_logs[0].__dict__["skipped_missing_team_names"] == 0
+    assert skip_logs[0].__dict__["canonical_games_kept"] == 1
+
+
+def test_real_canonical_game_slug_with_unmatched_or_failing_espn_window_still_fails_loudly(
+    tmp_path: Path,
+) -> None:
+    """A real canonical NBA game slug still raises GameMarketFetchError when ESPN cannot match."""
+    day = date(2025, 10, 28)
+    gamma = [
+        _gamma_event("nba-dailies-2025-10-28", None, "2025-10-28T00:00:00Z"),
+        _gamma_event("nba-atl-chi-2025-10-28", ("Hawks", "Bulls"), "2025-10-28T04:00:00Z"),
+    ]
+    unmatched_ports = EspnNbaPbpFeaturesPorts(
+        get_json=_stub_get_json({}, gamma),
+        fetch_summary=lambda eid: _summary_for_teams(eid, (_CHI, _ATL), (0, 0)),
+        load_cached_summary=lambda _slug, _eid: None,
+        store_cached_summary=lambda _slug, _s: None,
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(GameMarketFetchError) as exc_info:
+        run_espn_nba_plus_minus_job(
+            scope=_new_scope(tmp_path / "unmatched", day, day),
+            ports=unmatched_ports,
+        )
+    assert exc_info.value.check == "no_usable_scoreboard_day"
+
+    base_get = _stub_get_json({}, gamma)
+
+    def failing_espn_get(
+        url: str, params: Mapping[str, str]
+    ) -> dict[str, JsonValue] | list[JsonValue]:
+        if url.startswith(GAMMA_BASE_URL):
+            return base_get(url, params)
+        raise GameMarketFetchError("espn scoreboard HTTP 503")
+
+    failing_ports = EspnNbaPbpFeaturesPorts(
+        get_json=failing_espn_get,
+        fetch_summary=lambda eid: _summary_for_teams(eid, (_CHI, _ATL), (0, 0)),
+        load_cached_summary=lambda _slug, _eid: None,
+        store_cached_summary=lambda _slug, _s: None,
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(GameMarketFetchError) as fail_info:
+        run_espn_nba_plus_minus_job(
+            scope=_new_scope(tmp_path / "espn_down", day, day),
+            ports=failing_ports,
+        )
+    assert fail_info.value.check == "no_usable_scoreboard_day"

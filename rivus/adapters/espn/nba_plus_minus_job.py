@@ -12,7 +12,9 @@ games (never preseason or All-Star). Only FINAL games are processed. Summaries s
 
 from __future__ import annotations
 
+import calendar
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -29,6 +31,12 @@ from rivus.adapters.espn.constant import (
 )
 from rivus.adapters.espn.errors import EspnNbaPlusMinusError
 from rivus.adapters.espn.market_data.constant import ESPN_NBA_SCOREBOARD_URL
+from rivus.adapters.espn.market_data.scoreboard_games import espn_scoreboard_games
+from rivus.adapters.espn.market_data.types import EspnDayFailure
+from rivus.adapters.espn.market_data.window_outcome import (
+    report_espn_window,
+    require_usable_espn_window,
+)
 from rivus.adapters.espn.nba_pbp_features import (
     change_compressed_observations,
     parse_nba_pbp_features,
@@ -57,10 +65,12 @@ from rivus.adapters.local.field_job_events import (
     emit_window_done_event,
     emit_window_plan_event,
 )
-from rivus.adapters.polymarket.game_markets.join_game_window import join_game_window
-from rivus.adapters.polymarket.game_markets.league_window_join import join_league_window
+from rivus.adapters.polymarket.game_markets.events_games import fetch_league_gamma_events
+from rivus.adapters.polymarket.game_markets.game_join_types import MatchedGame
+from rivus.adapters.polymarket.game_markets.join import join_games
 from rivus.adapters.polymarket.game_markets.memoized_json_get import memoized_json_get
 from rivus.adapters.polymarket.game_markets.sports_bar_ingest import slug_day
+from rivus.adapters.polymarket.game_markets.types import GammaGame
 from rivus.adapters.polymarket.instrument_prefix import SPORTS_PREFIX
 from rivus.core.market_data.constant import NBA_TRICODES, SCOREBOARD_EVENT_UNPARSEABLE_REASON
 from rivus.core.market_data.fields.field.types import FieldObservation
@@ -79,7 +89,9 @@ from rivus.core.market_data.fields.ingestion.source_manifest import (
     windowed_job_scope,
 )
 from rivus.core.prediction_markets.data.nba_schedule_constant import NbaGameStatus
+from rivus.core.prediction_markets.game_market.constant import VENUE_WINDOW_PAD_DAYS
 from rivus.core.prediction_markets.game_market.json_get import JsonGet
+from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 from rivus.core.prediction_markets.game_market.league_table import league_spec
 from rivus.core.prediction_markets.game_market.nba_slug import game_slug, parse_game_slug
 
@@ -87,6 +99,7 @@ logger = logging.getLogger(__name__)
 
 _LEAGUE_CODE = "nba"
 _GAMMA_CHUNK_DAYS = 180
+_CANONICAL_NBA_SLUG_RE = re.compile(r"nba-([a-z]{3})-([a-z]{3})-(20[0-9]{2})-([0-9]{2})-([0-9]{2})")
 
 
 @dataclass(frozen=True)
@@ -113,12 +126,15 @@ class EspnNbaPlusMinusRunResult:
 
 
 def _is_canonical_nba_slug(slug: str) -> bool:
-    parts = slug.split("-")
-    if len(parts) != 6 or parts[0] != _LEAGUE_CODE:
+    match = _CANONICAL_NBA_SLUG_RE.fullmatch(slug)
+    if match is None:
         return False
-    away = parts[1].upper()
-    home = parts[2].upper()
-    return away in NBA_TRICODES and home in NBA_TRICODES and away != home
+    away = match.group(1).upper()
+    home = match.group(2).upper()
+    if away not in NBA_TRICODES or home not in NBA_TRICODES or away == home:
+        return False
+    year, month, day = int(match.group(3)), int(match.group(4)), int(match.group(5))
+    return 1 <= month <= 12 and 1 <= day <= calendar.monthrange(year, month)[1]
 
 
 def _parse_and_validate_nba_slug(raw_id: str) -> str:
@@ -228,28 +244,84 @@ def _scoreboard_range(
     return games
 
 
+def _join_canonical_gamma_window(
+    league: LeagueSpec,
+    first_day: date,
+    last_day: date,
+    get_json: JsonGet,
+    *,
+    require_usable: bool,
+) -> tuple[MatchedGame, ...]:
+    """Join only structured canonical NBA Gamma games in ``[first_day, last_day]`` to ESPN.
+
+    Non-canonical props/futures/play-in/dailies/series-winner/All-Star slugs and legacy
+    pre-structured Gamma events without two team names (which cannot match ESPN's two-team
+    scoreboard index) are skipped with a structured warning count instead of aborting
+    ``require_usable_espn_window``. Genuine match or scoreboard failures on real canonical
+    NBA game slugs still fail loudly when ``require_usable`` is True.
+    """
+    gamma = fetch_league_gamma_events(league, first_day, last_day, get_json)
+    canonical_games: list[GammaGame] = []
+    skipped_non_canonical = 0
+    skipped_missing_teams = 0
+    for game in gamma.games:
+        if not _is_canonical_nba_slug(game.slug):
+            skipped_non_canonical += 1
+        elif len(game.team_names) != 2:
+            skipped_missing_teams += 1
+        else:
+            canonical_games.append(game)
+    if skipped_non_canonical or skipped_missing_teams:
+        logger.warning(
+            "espn_nba_plus_minus_gamma_events_skipped",
+            extra={
+                "window_start": first_day.isoformat(),
+                "window_end": last_day.isoformat(),
+                "gamma_events_total": len(gamma.games),
+                "canonical_games_kept": len(canonical_games),
+                "skipped_non_canonical_slugs": skipped_non_canonical,
+                "skipped_missing_team_names": skipped_missing_teams,
+            },
+        )
+    if not canonical_games:
+        return ()
+    pad = timedelta(days=VENUE_WINDOW_PAD_DAYS)
+    unavailable_days: list[EspnDayFailure] = []
+    espn = espn_scoreboard_games(
+        league, first_day - pad, last_day + pad, get_json, unavailable_days
+    )
+    joined = join_games(league, canonical_games, espn, unavailable_days)
+    report_espn_window(league, first_day, last_day, unavailable_days, joined)
+    if require_usable:
+        require_usable_espn_window(league, first_day, last_day, unavailable_days, joined)
+    return joined.matched
+
+
 def _matched_polymarket_slugs(start: date, end: date, get_json: JsonGet) -> dict[str, str]:
     """Map ``espn_event_id -> matched Polymarket slug`` over ``[start, end]`` plus ``end + 1d``.
 
-    Wide windows are chunked to stay well under Gamma's page cap. The single-day ``end + 1d``
-    lookahead uses ``join_game_window`` (non-fatal on unmatched ``end + 1d`` Gamma events) so an
-    ET-day game on ``end`` whose Polymarket slug carries UTC date ``end + 1d`` is not emitted under
-    an orphan ET slug, without letting an out-of-window unmatched event abort ``[start, end]``.
+    Wide windows are chunked to stay well under Gamma's page cap. Only structured canonical NBA
+    game events enter the ESPN join so legacy 2023-24 props/futures and teamless events never
+    abort historical seasons while genuine failures on real canonical game slugs still raise.
+    The single-day ``end + 1d`` lookahead stays non-fatal on unmatched ``end + 1d`` events so
+    an ET-day game on ``end`` whose Polymarket slug carries UTC date ``end + 1d`` is not emitted
+    under an orphan ET slug.
     """
     league = league_spec(_LEAGUE_CODE)
     matched: dict[str, str] = {}
     cursor = start
     while cursor <= end:
         chunk_end = min(cursor + timedelta(days=_GAMMA_CHUNK_DAYS - 1), end)
-        joined, _ = join_league_window(league, cursor, chunk_end, get_json)
-        for match in joined.matched:
-            if _is_canonical_nba_slug(match.slug):
-                matched[match.espn_event_id] = match.slug
+        for match in _join_canonical_gamma_window(
+            league, cursor, chunk_end, get_json, require_usable=True
+        ):
+            matched[match.espn_event_id] = match.slug
         cursor = chunk_end + timedelta(days=1)
     next_day = end + timedelta(days=1)
-    lookahead_matches, _ = join_game_window(league, next_day, next_day, get_json)
-    for match in lookahead_matches:
-        if _is_canonical_nba_slug(match.slug) and match.espn_event_id not in matched:
+    for match in _join_canonical_gamma_window(
+        league, next_day, next_day, get_json, require_usable=False
+    ):
+        if slug_day(match.slug) == next_day and match.espn_event_id not in matched:
             matched[match.espn_event_id] = match.slug
     return matched
 
