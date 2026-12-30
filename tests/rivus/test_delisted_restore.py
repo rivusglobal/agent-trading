@@ -2021,6 +2021,111 @@ def test_truncated_tiingo_rebase_refuses_unsafe_inputs_and_outages(
             now=now,
         )
 
+    # Refuses single-day overlap (never skips split-ratio constancy check).
+    single_day_tail = {
+        _day(2026, 12, 28): 999.0,
+        _day(2026, 12, 29): 1.0,
+    }
+    with pytest.raises(restore.DelistedRestoreError, match="lacks >= 2 stored days"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 28),
+            ledger=ledger,
+            tiingo=_Source(single_day_tail),
+            now=now,
+        )
+
+    # Refuses single-day price glitch on newest stored day where median ratio stays 1.0.
+    glitch_only = {
+        **{ts: c for ts, c in stored_closes.items() if ts.date() >= date(2026, 12, 17)},
+        _day(2026, 12, 28): stored_closes[_day(2026, 12, 28)] * 1.035,
+        _day(2026, 12, 29): 0.26,
+    }
+    with pytest.raises(restore.DelistedRestoreError, match="within basis tolerance of 1.0"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(glitch_only),
+            now=now,
+        )
+
+    # Refuses when no stored days are actually truncated (pre_truncated_days == 0).
+    with pytest.raises(restore.DelistedRestoreError, match="no stored bars before"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 11, 16),
+            ledger=ledger,
+            tiingo=_Source(stitched),
+            now=now,
+        )
+
+    # Refuses malformed US equity symbol to prevent slug collision.
+    with pytest.raises(restore.DelistedRestoreError, match="invalid US equity symbol"):
+        restore.plan_truncated_tiingo_rebase(
+            "us_equity:BRK/B",
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(post_split),
+            now=now,
+        )
+
+
+def test_truncated_rebase_unverified_rollback_toctou_and_key_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UNVERIFIED pin rolls back cleanly, TOCTOU moved pin aborts before snapshot/shard write,
+    and invalid run_id / tampered manifest keys are refused."""
+    backend, ledger, _stored_closes, post_split = _seed_jem_tiingo_series(tmp_path, monkeypatch)
+    jem_id = "us_equity:JEM"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    ledger.pin_row = SeriesPin("tiingo_iex", 0, SeriesConvention.UNVERIFIED)
+    before_shards = _shards(backend)
+    before_pin = ledger.pin_row
+
+    plan = restore.plan_truncated_tiingo_rebase(
+        jem_id,
+        truncated_from=date(2026, 12, 17),
+        ledger=ledger,
+        tiingo=_Source(post_split),
+        now=now,
+    )
+
+    # Invalid run_id tokens are rejected before touching storage.
+    for bad_run_id in ("", "../escape", "a/b", "run with space"):
+        with pytest.raises(restore.DelistedRestoreError, match="invalid restore run_id"):
+            restore.execute_restore(plan, ledger=ledger, run_id=bad_run_id, now=now)
+        with pytest.raises(restore.DelistedRestoreError, match="invalid restore run_id"):
+            restore.rollback_restore(jem_id, bad_run_id, ledger=ledger)
+
+    # TOCTOU: concurrent epoch bump between plan and execute aborts before snapshot or shard write.
+    ledger.pin_row = SeriesPin("tiingo_iex", 1, SeriesConvention.VERIFIED)
+    with pytest.raises(restore.DelistedRestoreError, match="moved on before execute"):
+        restore.execute_restore(plan, ledger=ledger, run_id="toctou-1", now=now)
+    assert _shards(backend) == before_shards
+    assert backend.list_keys("bar/restore_snapshots/toctou-1/") == []
+    ledger.pin_row = before_pin
+
+    # UNVERIFIED pin -> execute commits VERIFIED epoch 1 -> rollback restores UNVERIFIED epoch 0.
+    restore.execute_restore(plan, ledger=ledger, run_id="unver-1", now=now)
+    assert ledger.pin_row == SeriesPin("tiingo_iex", 1, SeriesConvention.VERIFIED)
+    restore.rollback_restore(jem_id, "unver-1", ledger=ledger)
+    assert ledger.pin_row == before_pin
+    assert _shards(backend) == before_shards
+
+    # Tampered manifest referencing a foreign series key is refused on rollback.
+    series = SeriesId(jem_id, "1d")
+    manifest_key = restore._manifest_key("unver-1", series)
+    tampered = restore.SnapshotManifest.model_validate_json(backend.read_bytes(manifest_key))
+    bad_manifest = tampered.model_copy(
+        update={
+            "files": {**tampered.files, "bar/consolidated/us_equity_AAPL_1d_202612_M.feather": "0"}
+        }
+    )
+    backend.write_bytes(manifest_key, bad_manifest.model_dump_json().encode())
+    with pytest.raises(restore.DelistedRestoreError, match="unexpected key"):
+        restore.rollback_restore(jem_id, "unver-1", ledger=ledger)
+
 
 def test_basis_refetch_refused_cooldown_marks_suppressed_by_cooldown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
