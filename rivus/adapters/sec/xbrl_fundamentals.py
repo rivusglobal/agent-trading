@@ -31,6 +31,21 @@ from rivus.adapters.sec.submission_filings import CikSubmissionsSweep, Submissio
 from rivus.adapters.sec.symbol_ledger import FilerWindow
 from rivus.adapters.sec.types import SecCompanyFacts, SecFactEntry, SecTrailingTotal
 from rivus.adapters.sec.xbrl_client import SecXbrlClient
+from rivus.adapters.sec.xbrl_equity import (
+    EQUITY_PARENT_TAG as _EQUITY_PARENT_TAG,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    EQUITY_TOTAL_TAG as _EQUITY_TOTAL_TAG,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    TEMPORARY_EQUITY_TAGS as _TEMPORARY_EQUITY_TAGS,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    derived_parent_equity_by_filing,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    has_noncontrolling_interest as _has_noncontrolling_interest,
+)
 from rivus.adapters.sec.xbrl_filing_facts import (
     FilingTagSpec,
     OmittedFilingRequest,
@@ -60,7 +75,6 @@ from rivus.adapters.sec.xbrl_job import (
     _filing_key,
     _filings_disagree,
     _first_filed_spans,
-    _has_noncontrolling_interest,
     _latest_filed_near_before,
     _merge_facts,
     _merge_raw_facts,
@@ -433,13 +447,6 @@ _CURRENT_LIABILITIES_TAGS: tuple[str, ...] = ("LiabilitiesCurrent",)
 _TOTAL_LIABILITIES_DIRECT_TAGS: tuple[str, ...] = ("Liabilities",)
 _NONCURRENT_LIABILITIES_TAGS: tuple[str, ...] = ("LiabilitiesNoncurrent",)
 _LIAB_AND_EQUITY_TAGS: tuple[str, ...] = ("LiabilitiesAndStockholdersEquity",)
-_EQUITY_PARENT_TAG = "StockholdersEquity"
-_EQUITY_TOTAL_TAG = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
-_TEMPORARY_EQUITY_TAGS: tuple[str, ...] = (
-    "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
-    "TemporaryEquityCarryingAmountAttributableToParent",
-    "RedeemableNoncontrollingInterestEquityCarryingAmount",
-)
 
 # Debt tags: structured to avoid double-counting current maturities of long-term debt.
 _SHORT_TERM_BORROWINGS_TAG = "ShortTermBorrowings"
@@ -1532,6 +1539,23 @@ def _derive_cash_and_st_investments(
     return cash + st_inv
 
 
+def _derive_balance_sheet_equity(
+    tag_map: Mapping[str, float],
+    derived_entry: tuple[datetime, SecFactEntry] | None,
+    *,
+    allow_wholly_owned_total: bool,
+) -> float | None:
+    """Resolve parent equity: direct SE -> same-filing SE_NCI - MI -> wholly-owned SE_NCI."""
+    direct = tag_map.get(_EQUITY_PARENT_TAG)
+    if direct is not None:
+        return direct
+    if derived_entry is not None:
+        return float(derived_entry[1]["val"])
+    if allow_wholly_owned_total:
+        return tag_map.get(_EQUITY_TOTAL_TAG)
+    return None
+
+
 def _balance_sheet_for_period(
     facts: dict[str, list[SecFactEntry]],
     period_end: str,
@@ -1541,8 +1565,17 @@ def _balance_sheet_for_period(
 ) -> dict[str, _StampedValue]:
     """Resolve all 8 instant balance-sheet fields at ``period_end`` (earliest filing per field)."""
     filings = _instant_by_filing(facts, period_end, acceptance_by_accn, required_form=required_form)
+    derived_equity_by_filing = derived_parent_equity_by_filing(
+        facts, period_end, acceptance_by_accn, required_form=required_form
+    )
     out: dict[str, _StampedValue] = {}
+    seen_total_equity = False
     for acc, filed, fkey, tag_map in filings:
+        allow_wholly_owned = (
+            _EQUITY_TOTAL_TAG in tag_map
+            and not seen_total_equity
+            and not _has_noncontrolling_interest(facts, period_end, acc, acceptance_by_accn)
+        )
         computed: dict[str, float | None] = {
             "current_assets": _first_in_map(tag_map, _CURRENT_ASSETS_TAGS),
             "total_assets": _first_in_map(tag_map, _TOTAL_ASSETS_TAGS),
@@ -1558,8 +1591,14 @@ def _balance_sheet_for_period(
                     facts, fkey, period_end, acc, acceptance_by_accn
                 ),
             ),
-            "equity": _first_in_map(tag_map, _EQUITY_TAGS),
+            "equity": _derive_balance_sheet_equity(
+                tag_map,
+                derived_equity_by_filing.get(fkey),
+                allow_wholly_owned_total=allow_wholly_owned,
+            ),
         }
+        if _EQUITY_TOTAL_TAG in tag_map:
+            seen_total_equity = True
         for name, val in computed.items():
             if val is not None and name not in out:
                 out[name] = _StampedValue(val, filed, acc)

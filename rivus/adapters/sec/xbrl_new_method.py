@@ -30,6 +30,15 @@ from rivus.adapters.sec.types import (
     SecTrailingTotal,
 )
 from rivus.adapters.sec.xbrl_client import SecXbrlClient
+from rivus.adapters.sec.xbrl_equity import (
+    book_value_equity_for_period,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    equity_for_roe_basis as _equity_for_roe_basis,
+)
+from rivus.adapters.sec.xbrl_equity import (
+    has_noncontrolling_interest as _has_noncontrolling_interest,
+)
 from rivus.adapters.sec.xbrl_filing_facts import (
     FilingTagSpec,
     OmittedFilingRequest,
@@ -65,12 +74,9 @@ from rivus.adapters.sec.xbrl_job import (
     _days_between,
     _differs,
     _entry_accepted_at,
-    _entry_for_period,
-    _equity_for_roe_basis,
     _filing_key,
     _filings_disagree,
     _first_filed_spans,
-    _has_noncontrolling_interest,
     _HolderFacts,
     _latest_filed_near_before,
     _merge_facts,
@@ -756,10 +762,11 @@ def _period_values_with_refusals(
         ),
         default=None,
     )
-    bv_equity_entry = (
-        basis.equity
-        if basis is not None and not basis.derived_equity
-        else _entry_for_period(facts, _EQUITY_TAGS, period_end, acceptance_by_accn)
+    bv_equity_entry = book_value_equity_for_period(
+        facts,
+        period_end,
+        None if basis is None else basis.equity,
+        acceptance_by_accn,
     )
     if (
         bv_equity_entry is not None

@@ -1,4 +1,4 @@
-"""Regression tests for same-filing parent-equity ROE derivation (SE_NCI - MinorityInterest)."""
+"""Regression tests for same-filing parent-equity derivation (SE_NCI - MinorityInterest)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,12 @@ from typing import Protocol, cast
 
 import pytest
 
-from rivus.adapters.sec import xbrl_job, xbrl_new_method
+from rivus.adapters.sec import xbrl_equity, xbrl_fundamentals, xbrl_job, xbrl_new_method
 from rivus.adapters.sec.types import SecCompanyFacts, SecFactEntry
-from rivus.core.market_data.fields.ingestion.sec.types import SecXbrlRecord
+from rivus.core.market_data.fields.ingestion.sec.types import (
+    FundamentalPeriodType,
+    SecXbrlRecord,
+)
 
 
 class _XbrlBuilder(Protocol):
@@ -136,15 +139,15 @@ def _hood_facts() -> tuple[SecCompanyFacts, dict[str, datetime]]:
 
 
 @pytest.mark.parametrize("mod", (xbrl_job, xbrl_new_method))
-def test_hood_fy25_and_q1_to_q3_2026_parent_roe_and_unchanged_bvps(mod: _XbrlBuilder) -> None:
+def test_hood_fy25_and_q1_to_q3_2026_parent_roe_and_derived_bvps(mod: _XbrlBuilder) -> None:
     cf, acceptance = _hood_facts()
     facts = mod.filter_us_gaap_facts(cf)
 
     expected = (
-        ("2025-12-31", date(2026, 2, 18), 1_883e6 / 9_140e6, 9_151e6 / 888.5e6),
-        ("2026-03-31", date(2026, 4, 29), 1_897e6 / 9_319e6, 9_688e6 / 895.0e6),
-        ("2026-06-30", date(2026, 7, 30), 2_072e6 / 9_480e6, 9_541e6 / 897.0e6),
-        ("2026-09-30", date(2026, 10, 28), 1_984e6 / 10_001e6, 10_078e6 / 899.0e6),
+        ("2025-12-31", date(2026, 2, 18), 1_883e6 / 9_140e6, 9_140e6 / 888.5e6),
+        ("2026-03-31", date(2026, 4, 29), 1_897e6 / 9_319e6, 9_319e6 / 895.0e6),
+        ("2026-06-30", date(2026, 7, 30), 2_072e6 / 9_480e6, 9_480e6 / 897.0e6),
+        ("2026-09-30", date(2026, 10, 28), 1_984e6 / 10_001e6, 10_001e6 / 899.0e6),
     )
     for period_end, expected_filed, expected_roe, expected_bvps in expected:
         rec = mod.build_period_record(facts, "us_equity:HOOD", period_end, acceptance)
@@ -183,7 +186,7 @@ def test_csx_q3_2026_parent_equity_derivation(mod: _XbrlBuilder) -> None:
     assert rec is not None
     assert rec.filing_date == date(2026, 10, 21)
     assert rec.roe == pytest.approx((2_861e6 + 3_500e6 - 2_600e6) / (14_382e6 - 6e6))
-    assert rec.book_value_ps == pytest.approx(14_382e6 / 1_850e6)
+    assert rec.book_value_ps == pytest.approx((14_382e6 - 6e6) / 1_850e6)
 
 
 @pytest.mark.parametrize("mod", (xbrl_job, xbrl_new_method))
@@ -367,3 +370,216 @@ def test_pit_invariance_zero_derived_equity_subsequent_mezzanine_and_refusal(
     vals, refusals = mod._period_values_with_refusals(ref_facts, "us_equity:REFZERO", "2026-03-31")
     assert "roe" not in vals
     assert refusals["roe"][0] == date(2026, 5, 1)
+
+
+def test_shared_xbrl_equity_helper_direct_derived_and_refusals() -> None:
+    acc_10k = "0009000001-26-000010"
+    acc_10q = "0009000001-26-000020"
+
+    # Direct StockholdersEquity wins over same-filing derived SE_NCI - MinorityInterest.
+    direct_facts: dict[str, list[SecFactEntry]] = {
+        _SE: [_entry(2_400e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        _SE_NCI: [_entry(2_700e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        _MI: [_entry(150e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+    }
+    direct = xbrl_equity.parent_equity_for_period(direct_facts, "2025-12-31")
+    assert direct is not None
+    assert direct["val"] == pytest.approx(2_400e6)
+
+    # Same-filing SE_NCI - MinorityInterest succeeds when direct StockholdersEquity is absent.
+    derived_facts: dict[str, list[SecFactEntry]] = {
+        _SE_NCI: [_entry(2_700e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        _MI: [_entry(150e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+    }
+    derived = xbrl_equity.derived_parent_equity_for_period(derived_facts, "2025-12-31")
+    assert derived is not None
+    assert derived["val"] == pytest.approx(2_550e6)
+    parent = xbrl_equity.parent_equity_for_period(derived_facts, "2025-12-31")
+    assert parent is not None
+    assert parent["val"] == pytest.approx(2_550e6)
+
+    # Missing MinorityInterest refuses derived_parent_equity_for_period outright.
+    missing_mi_facts: dict[str, list[SecFactEntry]] = {
+        _SE_NCI: [_entry(2_700e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+    }
+    assert xbrl_equity.derived_parent_equity_for_period(missing_mi_facts, "2025-12-31") is None
+
+    # Missing MinorityInterest with income-statement NCI proof refuses unadjusted SE_NCI.
+    missing_mi_with_nci: dict[str, list[SecFactEntry]] = {
+        _SE_NCI: [_entry(2_700e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+        "ProfitLoss": [_entry(340e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+    }
+    assert xbrl_equity.derived_parent_equity_for_period(missing_mi_with_nci, "2025-12-31") is None
+    assert xbrl_equity.parent_equity_for_period(missing_mi_with_nci, "2025-12-31") is None
+
+    # Comparative-only MinorityInterest (only prior period end) is refused without subtracting
+    # prior-year NCI or falling back to unadjusted SE_NCI.
+    comparative_only: dict[str, list[SecFactEntry]] = {
+        _SE_NCI: [
+            _entry(2_700e6, "2025-12-31", "2026-02-20", acc_10k, "10-K"),
+            _entry(2_700e6, "2025-12-31", "2026-05-05", acc_10q, "10-Q"),
+        ],
+        _MI: [_entry(120e6, "2024-12-31", "2026-02-20", acc_10k, "10-K")],
+    }
+    assert xbrl_equity.derived_parent_equity_for_period(comparative_only, "2025-12-31") is None
+    assert xbrl_equity.parent_equity_for_period(comparative_only, "2025-12-31") is None
+
+
+@pytest.mark.parametrize("mod", (xbrl_job, xbrl_new_method))
+def test_bvps_uses_derived_equity_without_income_and_refuses_comparative_or_missing_mi(
+    mod: _XbrlBuilder,
+) -> None:
+    acc = "0009000002-26-000010"
+    shares = [_entry(50e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc, "10-K")]
+
+    # Direct StockholdersEquity takes precedence over SE_NCI - MinorityInterest for BVPS.
+    direct_cf = _companyfacts(
+        {
+            _SE: [_entry(1_000e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+            _SE_NCI: [_entry(1_250e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+            _MI: [_entry(100e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+        },
+        shares=shares,
+    )
+    direct_rec = mod.build_period_record(
+        mod.filter_us_gaap_facts(direct_cf), "us_equity:SYNDIR", "2025-12-31"
+    )
+    assert direct_rec is not None
+    assert direct_rec.book_value_ps == pytest.approx(1_000e6 / 50e6)
+
+    # Derived SE_NCI - MinorityInterest builds BVPS even when NetIncomeLoss is absent.
+    derived_cf = _companyfacts(
+        {
+            _SE_NCI: [_entry(1_250e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+            _MI: [_entry(100e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+        },
+        shares=shares,
+    )
+    derived_rec = mod.build_period_record(
+        mod.filter_us_gaap_facts(derived_cf), "us_equity:SYNDER", "2025-12-31"
+    )
+    assert derived_rec is not None
+    assert derived_rec.book_value_ps == pytest.approx(1_150e6 / 50e6)
+
+    # Comparative-only non-zero MinorityInterest refuses BVPS instead of returning SE_NCI / shares.
+    comp_cf = _companyfacts(
+        {
+            _NI: [_entry(180e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc, "10-K")],
+            _SE_NCI: [_entry(1_250e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+            _MI: [_entry(100e6, "2024-12-31", "2026-02-20", acc, "10-K")],
+        },
+        shares=shares,
+    )
+    comp_rec = mod.build_period_record(
+        mod.filter_us_gaap_facts(comp_cf), "us_equity:SYNCOMP", "2025-12-31"
+    )
+    assert comp_rec is not None
+    assert comp_rec.roe is None
+    assert comp_rec.book_value_ps is None
+
+    # Missing MinorityInterest with duplicated mezzanine / ambiguous NCI also refuses BVPS.
+    mezz_dup_cf = _companyfacts(
+        {
+            _SE_NCI: [_entry(1_250e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+            _MI: [_entry(200e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+            _RNCI_EQ: [_entry(200e6, "2025-12-31", "2026-02-20", acc, "10-K")],
+        },
+        shares=shares,
+    )
+    mezz_rec = mod.build_period_record(
+        mod.filter_us_gaap_facts(mezz_dup_cf), "us_equity:SYNMEZZ", "2025-12-31"
+    )
+    assert mezz_rec is not None
+    assert mezz_rec.book_value_ps is None
+
+
+def test_fundamentals_balance_sheet_equity_direct_derived_and_refusals() -> None:
+    acc_10k = "0009000003-26-000010"
+    acc_10q = "0009000003-26-000020"
+    acc_later_10k = "0009000003-27-000010"
+
+    def _annual_equity(cf: SecCompanyFacts) -> float | None:
+        facts = xbrl_fundamentals.filter_fundamental_facts(cf)
+        periods, _ = xbrl_fundamentals.extract_fundamental_periods(
+            facts, "us_equity:SYN", date(2025, 1, 1), date(2026, 12, 31)
+        )
+        annual = next(
+            p
+            for p in periods
+            if p.period_type is FundamentalPeriodType.ANNUAL
+            and p.fiscal_period_end == date(2025, 12, 31)
+        )
+        return annual.equity
+
+    # 1. Direct StockholdersEquity wins over SE_NCI - MinorityInterest.
+    direct_cf = _companyfacts(
+        {
+            _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+            "Assets": [_entry(5_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE: [_entry(2_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE_NCI: [_entry(2_300e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _MI: [_entry(250e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        }
+    )
+    assert _annual_equity(direct_cf) == pytest.approx(2_000e6)
+
+    # 2. Derived SE_NCI - MinorityInterest (both positive NCI and negative credit-balance deficit)
+    # and PIT invariance when a later 10-K adds direct StockholdersEquity.
+    derived_cf = _companyfacts(
+        {
+            _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+            "Assets": [_entry(5_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE_NCI: [_entry(2_300e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _MI: [_entry(250e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE: [_entry(1_900e6, "2025-12-31", "2027-02-20", acc_later_10k, "10-K")],
+        }
+    )
+    assert _annual_equity(derived_cf) == pytest.approx(2_050e6)
+
+    deficit_cf = _companyfacts(
+        {
+            _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+            "Assets": [_entry(5_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE_NCI: [_entry(2_300e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _MI: [_entry(-40e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        }
+    )
+    assert _annual_equity(deficit_cf) == pytest.approx(2_340e6)
+
+    # 3. Comparative-only MinorityInterest is refused even if a later 10-Q repeats SE_NCI alone.
+    comp_cf = _companyfacts(
+        {
+            _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+            "Assets": [_entry(5_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE_NCI: [
+                _entry(2_300e6, "2025-12-31", "2026-02-20", acc_10k, "10-K"),
+                _entry(2_300e6, "2025-12-31", "2026-05-05", acc_10q, "10-Q"),
+            ],
+            _MI: [_entry(250e6, "2024-12-31", "2026-02-20", acc_10k, "10-K")],
+        }
+    )
+    assert _annual_equity(comp_cf) is None
+
+    # 4. Missing MinorityInterest when NetIncomeLoss != ProfitLoss is refused.
+    missing_mi_cf = _companyfacts(
+        {
+            _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+            "ProfitLoss": [
+                _entry(345e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")
+            ],
+            "Assets": [_entry(5_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE_NCI: [_entry(2_300e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        }
+    )
+    assert _annual_equity(missing_mi_cf) is None
+
+    # 5. Wholly-owned SE_NCI (no NCI anywhere) is preserved.
+    wholly_owned_cf = _companyfacts(
+        {
+            _NI: [_entry(300e6, ("2025-01-01", "2025-12-31"), "2026-02-20", acc_10k, "10-K")],
+            "Assets": [_entry(5_000e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+            _SE_NCI: [_entry(2_300e6, "2025-12-31", "2026-02-20", acc_10k, "10-K")],
+        }
+    )
+    assert _annual_equity(wholly_owned_cf) == pytest.approx(2_300e6)
