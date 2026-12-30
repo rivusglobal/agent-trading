@@ -11,12 +11,15 @@
 For the ready-to-use app and advanced agent autoresearch, visit <a href="https://rivus.global"><img src="docs/assets/rivus-logo.svg" alt="" width="16" height="16" align="absmiddle"> rivus.global</a>.
 
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/pytest-5%2C943%20passed-2EA043?style=flat-square)](Makefile)
-[![Typecheck](https://img.shields.io/badge/mypy-1%2C793%20files%20clean-007ACC?style=flat-square)](Makefile)
+[![Tests](https://img.shields.io/badge/pytest-6%2C169%20passed-2EA043?style=flat-square)](Makefile)
+[![Typecheck](https://img.shields.io/badge/mypy-1%2C798%20files%20clean-007ACC?style=flat-square)](Makefile)
 [![Lint](https://img.shields.io/badge/ruff-lint%20%26%20format%20clean-6E40C9?style=flat-square)](Makefile)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-57606A?style=flat-square)](LICENSE)
 
-`agent-trading` is a Python 3.13+ quantitative trading system built so AI agents and quantitative developers share one deterministic pipeline — source-available for personal and non-commercial research under [PolyForm Noncommercial 1.0.0](LICENSE).
+`agent-trading` is a Python 3.13+ quantitative trading system built so AI agents and quantitative developers share one deterministic pipeline.
+
+> **License:** **Source-available** under [PolyForm Noncommercial 1.0.0](LICENSE) — free for personal and non-commercial research use, **zero commercial use**.<br>
+> For commercial licensing inquiries, reach out via [rivus.global](https://rivus.global).
 
 ```bash
 pip install agent-trading                       # Python 3.13+ on macOS and Linux (extras: '[ml]', '[adapters]')
@@ -96,7 +99,7 @@ Every core quantitative discipline is inspectable directly in this repository:
 - **Multi-venue broker & exchange connectors** — execution and data adapters under [`rivus/adapters/`](rivus/adapters/) covering US stocks (`Alpaca`, `Robinhood`), crypto (`OKX`, `Coinbase`, plus `Binance.US` spot market data), and prediction markets (`Polymarket`, `Polymarket US`), alongside market-data and fundamental feeds (`Tiingo`, `Polygon`, `Yahoo Finance`, `SEC`, `FRED`, `Databento`, and more). Only Binance.US spot bars and Yahoo Finance US equity daily bars were exercised live for this release — see [`CONNECTORS.md`](CONNECTORS.md) for exact per-venue capabilities, standalone caveats (including OKX), and API key setup.
 - **Cryptographic RFC 3161 decision time-stamping** — SHA-256 hash-chained JSONL logs anchored to public RFC 3161 timestamps via `rivus-judge`, independently verifiable with raw `openssl`.
 
-Verified continuously in CI on Python 3.13: **5,943 passing tests** (`make test`), **`mypy` clean across 1,793 source files** (`make typecheck`), and **`ruff` lint & format clean** (`make lint`, `make format-check`).
+Verified continuously in CI on Python 3.13: **6,169 passing tests** (`make test`), **`mypy` clean across 1,798 source files** (`make typecheck`), and **`ruff` lint & format clean** (`make lint`, `make format-check`).
 
 ## This Repository vs. Hosted Cloud ([rivus.global](https://rivus.global))
 
