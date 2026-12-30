@@ -36,10 +36,16 @@ class EspnCompetitionType(TypedDict, total=False):
     abbreviation: str
 
 
+class EspnNote(TypedDict, total=False):
+    type: str
+    headline: str
+
+
 class EspnCompetition(TypedDict, total=False):
     id: str
     date: str
     type: EspnCompetitionType
+    notes: list[EspnNote]
     status: EspnStatus
     competitors: list[EspnCompetitor]
 

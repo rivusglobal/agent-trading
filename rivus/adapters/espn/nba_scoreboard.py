@@ -26,6 +26,7 @@ from rivus.adapters.espn.market_data.constant import (
 )
 from rivus.adapters.espn.market_data.errors import EspnRequestError
 from rivus.adapters.espn.types import (
+    EspnCompetition,
     EspnCompetitor,
     EspnEvent,
     EspnScoreboard,
@@ -100,26 +101,64 @@ def _competitor_score(event_id: str, competitor: EspnCompetitor, *, required: bo
         raise EspnNbaScoreboardError(event_id, f"score {raw!r} is not an integer") from exc
 
 
-def _tricode(event_id: str, espn_abbreviation: str, *, preseason: bool) -> str | None:
-    """The NBA or exhibition tricode of an ESPN abbreviation; ``None`` for a preseason club.
+def _tricode(event_id: str, espn_abbreviation: str, *, allow_non_nba: bool) -> str | None:
+    """The NBA or exhibition tricode of an ESPN abbreviation; ``None`` for a non-NBA club/roster.
 
-    An abbreviation outside both sets is a non-NBA club only in a preseason event
-    (season type 1; foreign sides, some with an empty abbreviation). Outside preseason
-    an unknown or empty abbreviation is a mapping gap and raises, failing the whole
-    window: a counted NBA game is never dropped silently. Trade-off: a real NBA team
-    missing from ``ESPN_TO_NBA_TRICODE`` has its preseason games dropped with only the
-    ``espn_nba_scoreboard_non_nba_team_event_skipped`` ERROR log.
+    An abbreviation outside both sets is tolerated only in preseason events (season type 1:
+    foreign clubs, some with an empty abbreviation) and All-Star / Rising Stars exhibition events
+    (historical and future non-NBA exhibition rosters such as ``EAST``/``WEST``, ``LEB``/``GIA``,
+    ``DUR``, ``STE``, or ``USA``). Outside those exhibition segments an unknown or empty
+    abbreviation is a mapping gap and raises, failing the whole window so a competitive NBA game
+    is never dropped silently.
     """
     tricode = ESPN_TO_NBA_TRICODE.get(espn_abbreviation, espn_abbreviation)
     if tricode in NBA_TRICODES or tricode in ESPN_NBA_EXHIBITION_ABBREVIATIONS:
         return tricode
-    if preseason:
+    if allow_non_nba:
         return None
     raise EspnNbaScoreboardError(event_id, f"unknown team abbreviation {espn_abbreviation!r}")
 
 
 _SKIP_REASON_MAX_CHARS = 200
 _SEASON_TYPE_MAX_CHARS = 20
+_ESPN_SEASON_TYPE_REGULAR = 2
+_ESPN_COMPETITION_TYPE_STANDARD = "STD"
+_RISING_STARS_HEADLINE_MARKER = "rising stars"
+
+
+def _is_rising_stars_competition(competition: EspnCompetition) -> bool:
+    """True when ESPN tags a season-type-2 ``STD`` Rising Stars game via competition event notes."""
+    notes = competition.get("notes")
+    if not isinstance(notes, list):
+        return False
+    for note in notes:
+        if not isinstance(note, dict):
+            continue
+        note_type = note.get("type")
+        if note_type is not None and note_type != "event":
+            continue
+        headline = note.get("headline")
+        if isinstance(headline, str) and _RISING_STARS_HEADLINE_MARKER in headline.casefold():
+            return True
+    return False
+
+
+def _resolve_game_type(
+    season_type: int,
+    competition_type: str,
+    competition: EspnCompetition,
+) -> NbaGameType | None:
+    if competition_type in ESPN_NBA_GAME_TYPE_BY_COMPETITION_TYPE:
+        return ESPN_NBA_GAME_TYPE_BY_COMPETITION_TYPE[competition_type]
+    if (
+        season_type == _ESPN_SEASON_TYPE_REGULAR
+        and competition_type == _ESPN_COMPETITION_TYPE_STANDARD
+        and _is_rising_stars_competition(competition)
+    ):
+        return NbaGameType.ALL_STAR
+    if season_type in ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE:
+        return ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE[season_type]
+    return None
 
 
 def games_from_espn_scoreboard(payload: EspnScoreboard, et_date: str) -> list[NbaFeedGame]:
@@ -132,9 +171,11 @@ def games_from_espn_scoreboard(payload: EspnScoreboard, et_date: str) -> list[Nb
     is skipped with an ERROR naming it (its type is never guessed, and one odd card must not
     hide the day's other games). So is a PRESEASON event (``NbaGameType.PRESEASON``) of an NBA
     team against a non-NBA club (an international side, whatever its abbreviation, even an empty
-    one: not in the NBA universe). An unmapped status state, any unknown or empty abbreviation
-    outside preseason, or an unknown team facing an exhibition or unknown team raises
-    :class:`EspnNbaScoreboardError`.
+    one: not in the NBA universe), and an All-Star or Rising Stars exhibition event
+    (``NbaGameType.ALL_STAR``) with non-NBA roster abbreviations outside
+    ``ESPN_NBA_EXHIBITION_ABBREVIATIONS``. An unmapped status state, any unknown or empty
+    abbreviation on a regular-season, playoff, play-in, or Cup final game, or a preseason unknown
+    team facing an exhibition or unknown team raises :class:`EspnNbaScoreboardError`.
     """
     games: list[NbaFeedGame] = []
     for event in payload["events"]:
@@ -181,11 +222,8 @@ def _parse_event(event: EspnEvent, et_date: str) -> ParsedScoreboardEvent:
         )
     season_type = int(event["season"]["type"])
     competition_type = competition["type"]["abbreviation"]
-    if competition_type in ESPN_NBA_GAME_TYPE_BY_COMPETITION_TYPE:
-        game_type = ESPN_NBA_GAME_TYPE_BY_COMPETITION_TYPE[competition_type]
-    elif season_type in ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE:
-        game_type = ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE[season_type]
-    else:
+    game_type = _resolve_game_type(season_type, competition_type, competition)
+    if game_type is None:
         logger.error(
             "espn_nba_scoreboard_event_type_unmapped",
             extra={
@@ -203,16 +241,17 @@ def _parse_event(event: EspnEvent, et_date: str) -> ParsedScoreboardEvent:
         raise EspnNbaScoreboardError(event_id, f"unmapped ESPN status state {status['state']!r}")
     by_side = {c["homeAway"]: c for c in competition["competitors"]}
     # ESPN omits the ``abbreviation`` key entirely for a club it has no code for (e.g. event
-    # 401717012, preseason "Ulm" at Portland). Absent is the same as the empty
-    # abbreviation: a preseason non-NBA side is skipped with an ERROR, anywhere else raises.
+    # 401717012, preseason "Ulm" at Portland). Absent is the same as the empty abbreviation:
+    # preseason non-NBA clubs and All-Star/Rising Stars non-NBA rosters are skipped with an ERROR,
+    # while competitive NBA games raise loudly.
     home_abbreviation = by_side["home"]["team"].get("abbreviation", "")
     away_abbreviation = by_side["away"]["team"].get("abbreviation", "")
-    preseason = game_type is NbaGameType.PRESEASON
-    home = _tricode(event_id, home_abbreviation, preseason=preseason)
-    away = _tricode(event_id, away_abbreviation, preseason=preseason)
+    allow_non_nba = game_type in (NbaGameType.PRESEASON, NbaGameType.ALL_STAR)
+    home = _tricode(event_id, home_abbreviation, allow_non_nba=allow_non_nba)
+    away = _tricode(event_id, away_abbreviation, allow_non_nba=allow_non_nba)
     if home is None or away is None:
         nba_side = away if home is None else home
-        if nba_side not in NBA_TRICODES:
+        if game_type is not NbaGameType.ALL_STAR and nba_side not in NBA_TRICODES:
             unknown = home_abbreviation if home is None else away_abbreviation
             raise EspnNbaScoreboardError(event_id, f"unknown team abbreviation {unknown!r}")
         logger.error(
