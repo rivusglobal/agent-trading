@@ -46,7 +46,7 @@ from rivus.core.trading.engine.constant import (
     SNAPSHOT_MIN_INTERVAL,
 )
 from rivus.core.trading.engine.contract.terms_adapter import contract_terms_from_spec
-from rivus.core.trading.engine.field.health_check import check_field_health
+from rivus.core.trading.engine.field.health_check import FieldHealthScope, check_field_health
 from rivus.core.trading.engine.field.pit_exclusions_file import read_pit_exclusions_from_env
 from rivus.core.trading.engine.field_store import build_engine_field_store
 from rivus.core.trading.engine.read.storage_read_errors_hook import require_storage_read_errors
@@ -161,13 +161,25 @@ class EngineUniverseFields(TradingEngineState):
             self._field_health = None
         else:
             pit_exclusions = read_pit_exclusions_from_env()
+            static_scopes = tuple(
+                (name, scoped)
+                for name, scoped in self._field_health_instruments_by_field
+                if name not in self._inline_live_field_names
+            )
+            health_scope: tuple[str, ...] | FieldHealthScope = (
+                FieldHealthScope(
+                    instruments=self._field_health_instruments,
+                    instruments_by_field=static_scopes,
+                )
+                if static_scopes
+                else self._field_health_instruments
+            )
             self._field_health = check_field_health(
                 self._ensure_field_store(),
                 static_fields,
-                self._field_health_instruments,
+                health_scope,
                 today_utc,
                 pit_exclusions=pit_exclusions or None,
-                instruments_by_field=self._field_health_instruments_by_field or None,
             )
         return self._field_health
 

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import logging
+import pickle
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
+from typing import cast
 
 import pytest
 
@@ -30,8 +34,13 @@ from rivus.core.strategies.pipeline.trading_intent import TradingIntent
 from rivus.core.trading.engine.attachments import EngineAttachments
 from rivus.core.trading.engine.config import EngineConfig
 from rivus.core.trading.engine.execution.adapter import SimulatedAdapter, SimulatedFillSettings
-from rivus.core.trading.engine.field.health_check import check_field_health
-from rivus.core.trading.engine.run_spec import NO_RUN_SPEC, RunSpec
+from rivus.core.trading.engine.field import health_check as health_check_mod
+from rivus.core.trading.engine.field.health_check import FieldHealthScope, check_field_health
+from rivus.core.trading.engine.run_spec import (
+    NO_RUN_SPEC,
+    RunSpec,
+    freeze_field_health_scopes,
+)
 from rivus.core.trading.engine.trading_engine import TradingEngine
 
 _UTC = timezone.utc
@@ -44,6 +53,8 @@ _CRYPTO_FIELD = FieldDefinition(
     description="synthetic daily perpetual basis field for scoping tests",
 )
 _MACRO_ACTUAL_DEF = next(d for d in MACRO_SOURCE.field_definitions if d.name == MACRO_ACTUAL)
+
+_ScopePairs = tuple[tuple[str, tuple[str, ...]], ...]
 
 
 class _NoopStrategy:
@@ -70,7 +81,9 @@ def test_mixed_market_scoped_equity_field_no_false_alert_and_alerts_when_stale(
     store.append_many("MSFT", XBRL_ROE, [FieldObservation(fresh_obs, 0.34)])
 
     all_instruments = ("okx_perp:BTC-USDT", "us_equity:AAPL", "us_equity:MSFT")
-    equity_scope = {XBRL_ROE: ("us_equity:AAPL", "us_equity:MSFT")}
+    equity_scope = FieldHealthScope.from_mapping(
+        all_instruments, {XBRL_ROE: ("us_equity:AAPL", "us_equity:MSFT")}
+    )
 
     # Without scoping, okx_perp:BTC-USDT has no XBRL parquet and alerts.
     unscoped = check_field_health(store, declared, all_instruments, today)
@@ -80,32 +93,20 @@ def test_mixed_market_scoped_equity_field_no_false_alert_and_alerts_when_stale(
     # With per-field scoping, equity refs are monitored without false-alerting on okx_perp:*.
     with caplog.at_level(logging.ERROR):
         caplog.clear()
-        assert (
-            check_field_health(
-                store,
-                declared,
-                all_instruments,
-                today,
-                instruments_by_field=equity_scope,
-            )
-            is None
-        )
+        assert check_field_health(store, declared, equity_scope, today) is None
         assert not [r for r in caplog.records if r.message == "engine_declared_fields_not_fresh"]
 
     # Also works when fallback instruments is empty (e.g., schedule-driven universe + equity refs).
-    assert check_field_health(store, declared, (), today, instruments_by_field=equity_scope) is None
+    empty_fallback_scope = FieldHealthScope.from_mapping(
+        (), {XBRL_ROE: ("us_equity:AAPL", "us_equity:MSFT")}
+    )
+    assert check_field_health(store, declared, empty_fallback_scope, today) is None
 
     # Staleness on a scoped us_equity:* instrument still alerts loudly.
     store.replace_series("MSFT", XBRL_ROE, [FieldObservation(stale_obs, 0.30)])
     with caplog.at_level(logging.ERROR):
         caplog.clear()
-        stale_health = check_field_health(
-            store,
-            declared,
-            all_instruments,
-            today,
-            instruments_by_field=equity_scope,
-        )
+        stale_health = check_field_health(store, declared, equity_scope, today)
         assert stale_health is not None
         assert f"{XBRL_ROE}/us_equity:MSFT stale" in stale_health.summary
         assert "okx_perp:BTC-USDT" not in stale_health.summary
@@ -126,7 +127,9 @@ def test_mixed_market_distinct_crypto_equity_and_broadcast_scopes(tmp_path: Path
     }
     store = _make_store(tmp_path, declared)
     store.append_many(
-        "okx_perp:BTC-USDT", _CRYPTO_FIELD.name, [FieldObservation(fresh_daily, 0.01)]
+        "okx_perp:BTC-USDT",
+        _CRYPTO_FIELD.name,
+        [FieldObservation(fresh_daily, 0.01)],
     )
     store.append_many("AAPL", XBRL_ROE, [FieldObservation(fresh_quarterly, 0.25)])
     write_field_series(
@@ -136,29 +139,26 @@ def test_mixed_market_distinct_crypto_equity_and_broadcast_scopes(tmp_path: Path
         [FieldObservation(datetime(2026, 12, 15, 13, 30, tzinfo=_UTC), 2.8)],
     )
 
-    scopes = {
-        _CRYPTO_FIELD.name: ("okx_perp:BTC-USDT",),
-        XBRL_ROE: ("us_equity:AAPL",),
-    }
-    all_instruments = ("okx_perp:BTC-USDT", "us_equity:AAPL")
-    assert (
-        check_field_health(store, declared, all_instruments, today, instruments_by_field=scopes)
-        is None
+    scope = FieldHealthScope.from_mapping(
+        ("okx_perp:BTC-USDT", "us_equity:AAPL"),
+        {
+            _CRYPTO_FIELD.name: ("okx_perp:BTC-USDT",),
+            XBRL_ROE: ("us_equity:AAPL",),
+        },
     )
+    assert check_field_health(store, declared, scope, today) is None
 
     store.replace_series(
         "okx_perp:BTC-USDT", _CRYPTO_FIELD.name, [FieldObservation(stale_daily, 0.02)]
     )
-    health = check_field_health(
-        store, declared, all_instruments, today, instruments_by_field=scopes
-    )
+    health = check_field_health(store, declared, scope, today)
     assert health is not None
     assert f"{_CRYPTO_FIELD.name}/okx_perp:BTC-USDT stale" in health.summary
     assert "AAPL" not in health.summary
 
 
 def test_default_none_preserves_legacy_cartesian_single_market_behavior(tmp_path: Path) -> None:
-    """Default instruments_by_field=None preserves full-cartesian checks verbatim."""
+    """Plain tuple or FieldHealthScope(..., None) preserves full-Cartesian checks verbatim."""
     today = date(2026, 12, 29)
     fresh_obs = datetime(2026, 11, 15, 20, 0, tzinfo=_UTC)
     declared = {XBRL_ROE: _XBRL_DEFS[XBRL_ROE], XBRL_SALES_PS: _XBRL_DEFS[XBRL_SALES_PS]}
@@ -173,6 +173,10 @@ def test_default_none_preserves_legacy_cartesian_single_market_behavior(tmp_path
     assert missing_health is not None
     assert "1 of 4 field cells not fresh" in missing_health.summary
     assert f"{XBRL_SALES_PS}/us_equity:MSFT missing" in missing_health.summary
+    assert (
+        check_field_health(store, declared, FieldHealthScope(instruments, None), today)
+        == missing_health
+    )
 
     store.append_many("MSFT", XBRL_SALES_PS, [FieldObservation(fresh_obs, 15.0)])
     assert check_field_health(store, declared, instruments, today) is None
@@ -181,10 +185,10 @@ def test_default_none_preserves_legacy_cartesian_single_market_behavior(tmp_path
     assert check_field_health(store, declared, (), today) is None
 
 
-def test_empty_and_missing_scope_edge_cases_alert_without_false_green_silence(
+def test_empty_missing_and_typo_scope_edge_cases_alert_without_false_green_silence(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Explicit empty scopes and unscoped fallback empties fail loudly instead of returning None."""
+    """Empty scopes, omitted fallback empties, bare strings, and typo keys fail loudly."""
     today = date(2026, 12, 29)
     fresh_obs = datetime(2026, 11, 15, 20, 0, tzinfo=_UTC)
     declared = {XBRL_ROE: _XBRL_DEFS[XBRL_ROE], XBRL_SALES_PS: _XBRL_DEFS[XBRL_SALES_PS]}
@@ -198,9 +202,11 @@ def test_empty_and_missing_scope_edge_cases_alert_without_false_green_silence(
         empty_one = check_field_health(
             store,
             declared,
-            ("us_equity:AAPL",),
+            FieldHealthScope.from_mapping(
+                ("us_equity:AAPL",),
+                {XBRL_ROE: (), XBRL_SALES_PS: ("us_equity:AAPL",)},
+            ),
             today,
-            instruments_by_field={XBRL_ROE: (), XBRL_SALES_PS: ("us_equity:AAPL",)},
         )
         assert empty_one is not None
         assert XBRL_ROE in empty_one.summary
@@ -210,9 +216,8 @@ def test_empty_and_missing_scope_edge_cases_alert_without_false_green_silence(
     empty_only = check_field_health(
         store,
         {XBRL_ROE: _XBRL_DEFS[XBRL_ROE]},
-        ("us_equity:AAPL",),
+        FieldHealthScope.from_mapping(("us_equity:AAPL",), {XBRL_ROE: ()}),
         today,
-        instruments_by_field={XBRL_ROE: ()},
     )
     assert empty_only is not None
     assert XBRL_ROE in empty_only.summary
@@ -221,9 +226,11 @@ def test_empty_and_missing_scope_edge_cases_alert_without_false_green_silence(
     missing_key_fallback = check_field_health(
         store,
         declared,
-        ("okx_perp:BTC-USDT", "us_equity:AAPL"),
+        FieldHealthScope.from_mapping(
+            ("okx_perp:BTC-USDT", "us_equity:AAPL"),
+            {XBRL_ROE: ("us_equity:AAPL",)},
+        ),
         today,
-        instruments_by_field={XBRL_ROE: ("us_equity:AAPL",)},
     )
     assert missing_key_fallback is not None
     assert f"{XBRL_SALES_PS}/okx_perp:BTC-USDT missing" in missing_key_fallback.summary
@@ -232,9 +239,8 @@ def test_empty_and_missing_scope_edge_cases_alert_without_false_green_silence(
     missing_key_empty_fallback = check_field_health(
         store,
         declared,
-        (),
+        FieldHealthScope.from_mapping((), {XBRL_ROE: ("us_equity:AAPL",)}),
         today,
-        instruments_by_field={XBRL_ROE: ("us_equity:AAPL",)},
     )
     assert missing_key_empty_fallback is not None
     assert XBRL_SALES_PS in missing_key_empty_fallback.summary
@@ -243,54 +249,157 @@ def test_empty_and_missing_scope_edge_cases_alert_without_false_green_silence(
     empty_both = check_field_health(
         store,
         {XBRL_ROE: _XBRL_DEFS[XBRL_ROE]},
-        (),
+        FieldHealthScope.from_mapping((), {}),
         today,
-        instruments_by_field={},
     )
     assert empty_both is not None
     assert XBRL_ROE in empty_both.summary
 
+    # 6. Unknown/typo key in instruments_by_field alerts loudly even when all declared cells fresh.
+    with caplog.at_level(logging.ERROR):
+        caplog.clear()
+        typo_health = check_field_health(
+            store,
+            {XBRL_ROE: _XBRL_DEFS[XBRL_ROE]},
+            FieldHealthScope.from_mapping(("us_equity:AAPL",), {"xbrl_roee": ("us_equity:AAPL",)}),
+            today,
+        )
+        assert typo_health is not None
+        assert "unknown field health scope key(s): xbrl_roee" in typo_health.summary
+        assert any(r.message == "engine_declared_fields_not_fresh" for r in caplog.records)
 
-def test_run_spec_field_health_scopes_are_immutable_and_strictly_validated() -> None:
-    """RunSpec freezes field_health_instruments_by_field and rejects invalid/empty shapes."""
-    assert isinstance(NO_RUN_SPEC.field_health_instruments_by_field, MappingProxyType)
-    assert NO_RUN_SPEC.field_health_instruments_by_field == {}
+    # 7. Bare strings are rejected immediately rather than iterating character-by-character.
     with pytest.raises(TypeError):
-        NO_RUN_SPEC.field_health_instruments_by_field["x"] = ("us_equity:AAPL",)  # type: ignore[index]
+        check_field_health(store, declared, cast(tuple[str, ...], "us_equity:AAPL"), today)
+    with pytest.raises(TypeError):
+        FieldHealthScope.from_mapping(
+            ("us_equity:AAPL",),
+            cast(dict[str, tuple[str, ...]], {XBRL_ROE: "us_equity:AAPL"}),
+        )
+    with pytest.raises(TypeError):
+        FieldHealthScope(
+            instruments=("us_equity:AAPL",),
+            instruments_by_field=cast(_ScopePairs, ((XBRL_ROE, "us_equity:AAPL"),)),
+        )
+    with pytest.raises(ValueError):
+        FieldHealthScope(
+            instruments=("us_equity:AAPL",),
+            instruments_by_field=(
+                (XBRL_ROE, ("us_equity:AAPL",)),
+                (XBRL_ROE, ("us_equity:MSFT",)),
+            ),
+        )
 
-    caller_dict = {XBRL_ROE: ("us_equity:AAPL", "us_equity:AAPL", "us_equity:MSFT")}
-    spec = RunSpec(field_health_instruments_by_field=caller_dict)
-    caller_dict["injected"] = ("okx_perp:BTC-USDT",)
 
-    assert isinstance(spec.field_health_instruments_by_field, MappingProxyType)
-    assert spec.field_health_instruments_by_field == {
-        XBRL_ROE: ("us_equity:AAPL", "us_equity:MSFT")
+def test_read_failure_still_reports_concurrent_unscoped_and_unknown_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A store read failure does not mask concurrent empty-scope or typo-key alerts."""
+    today = date(2026, 12, 29)
+    declared = {XBRL_ROE: _XBRL_DEFS[XBRL_ROE], XBRL_SALES_PS: _XBRL_DEFS[XBRL_SALES_PS]}
+    store = _make_store(tmp_path, declared)
+
+    def _boom(_store: FieldStore, _instrument: str, _field: str) -> datetime | None:
+        raise OSError("disk read failed")
+
+    monkeypatch.setattr(health_check_mod, "latest_observation_timestamp", _boom)
+    scope = FieldHealthScope.from_mapping(
+        ("us_equity:AAPL",),
+        {
+            XBRL_ROE: ("us_equity:AAPL",),
+            XBRL_SALES_PS: (),
+            "xbrl_typo": ("us_equity:AAPL",),
+        },
+    )
+    with caplog.at_level(logging.ERROR):
+        caplog.clear()
+        health = check_field_health(store, declared, scope, today)
+        assert health is not None
+        assert "field health check failed: OSError" in health.summary
+        assert f"empty field health scope for: {XBRL_SALES_PS}" in health.summary
+        assert "unknown field health scope key(s): xbrl_typo" in health.summary
+        assert any(r.message == "engine_declared_fields_not_fresh" for r in caplog.records)
+
+
+def test_run_spec_field_health_scopes_are_immutable_serializable_and_strictly_validated() -> None:
+    """RunSpec detaches backing dicts, stays asdict/deepcopy/pickle-safe, and validates strictly."""
+    assert NO_RUN_SPEC.field_health_instruments_by_field == ()
+    assert dataclasses.fields(RunSpec)[-1].name == "field_health_instruments_by_field"
+
+    # Empty MappingProxyType(backing) must detach so mutating backing cannot mutate RunSpec.
+    empty_backing: dict[object, object] = {}
+    empty_proxy = MappingProxyType(empty_backing)
+    empty_spec = RunSpec(field_health_instruments_by_field=cast(_ScopePairs, empty_proxy))
+    empty_backing["injected"] = ()
+    empty_backing[123] = "not_a_tuple"
+    assert empty_spec.field_health_instruments_by_field == ()
+
+    # Non-empty MappingProxyType(backing) and plain dict must also detach cleanly.
+    non_empty_backing: dict[str, tuple[str, ...]] = {
+        XBRL_ROE: ("us_equity:AAPL", "us_equity:AAPL", "us_equity:MSFT")
     }
-    with pytest.raises(TypeError):
-        spec.field_health_instruments_by_field["injected"] = ("okx_perp:BTC-USDT",)  # type: ignore[index]
+    non_empty_proxy = MappingProxyType(non_empty_backing)
+    proxy_spec = RunSpec(field_health_instruments_by_field=cast(_ScopePairs, non_empty_proxy))
+    non_empty_backing["injected"] = ()
+    assert proxy_spec.field_health_instruments_by_field == (
+        (XBRL_ROE, ("us_equity:AAPL", "us_equity:MSFT")),
+    )
+
+    caller_dict: dict[str, tuple[str, ...]] = {XBRL_ROE: ("us_equity:AAPL", "us_equity:MSFT")}
+    dict_spec = RunSpec(
+        field_health_instruments_by_field=freeze_field_health_scopes(caller_dict),
+    )
+    caller_dict["injected"] = ("okx_perp:BTC-USDT",)
+    assert dict_spec.field_health_instruments_by_field == (
+        (XBRL_ROE, ("us_equity:AAPL", "us_equity:MSFT")),
+    )
+
+    # RunSpec and FieldHealthScope both support asdict, deepcopy, and pickle round-trips.
+    for spec_sample in (NO_RUN_SPEC, proxy_spec):
+        as_dict = dataclasses.asdict(spec_sample)
+        assert (
+            as_dict["field_health_instruments_by_field"]
+            == spec_sample.field_health_instruments_by_field
+        )
+        assert copy.deepcopy(spec_sample) == spec_sample
+        assert pickle.loads(pickle.dumps(spec_sample)) == spec_sample
+
+    scope_sample = FieldHealthScope(
+        instruments=("okx_perp:BTC-USDT", "us_equity:AAPL"),
+        instruments_by_field=((XBRL_ROE, ("us_equity:AAPL",)),),
+    )
+    assert dataclasses.asdict(scope_sample)["instruments_by_field"] == (
+        (XBRL_ROE, ("us_equity:AAPL",)),
+    )
+    assert copy.deepcopy(scope_sample) == scope_sample
+    assert pickle.loads(pickle.dumps(scope_sample)) == scope_sample
 
     bad_type_cases: list[object] = [
         [("xbrl_roe", ("us_equity:AAPL",))],
+        ("not_a_pair",),
+        (("xbrl_roe", ("us_equity:AAPL",), "extra"),),
         {123: ("us_equity:AAPL",)},
         {XBRL_ROE: ["us_equity:AAPL"]},
         {XBRL_ROE: {"us_equity:AAPL"}},
         {XBRL_ROE: "us_equity:AAPL"},
         {XBRL_ROE: (123,)},
+        ((XBRL_ROE, "us_equity:AAPL"),),
     ]
     for bad in bad_type_cases:
         with pytest.raises(TypeError):
-            RunSpec(field_health_instruments_by_field=bad)  # type: ignore[arg-type]
+            RunSpec(field_health_instruments_by_field=cast(_ScopePairs, bad))
 
-    bad_value_cases: list[dict[str, tuple[str, ...]]] = [
+    bad_value_cases: list[object] = [
         {"": ("us_equity:AAPL",)},
         {" xbrl_roe": ("us_equity:AAPL",)},
         {XBRL_ROE: ()},
         {XBRL_ROE: ("",)},
         {XBRL_ROE: (" us_equity:AAPL ",)},
+        ((XBRL_ROE, ("us_equity:AAPL",)), (XBRL_ROE, ("us_equity:MSFT",))),
     ]
     for bad_val in bad_value_cases:
         with pytest.raises(ValueError):
-            RunSpec(field_health_instruments_by_field=bad_val)
+            RunSpec(field_health_instruments_by_field=cast(_ScopePairs, bad_val))
 
 
 def test_trading_engine_threads_field_health_instruments_by_field(
@@ -330,8 +439,12 @@ def test_trading_engine_threads_field_health_instruments_by_field(
     scoped_engine = _make_engine(
         RunSpec(
             effective_fields=declared,
+            inline_live_field_names=frozenset({"sg_live"}),
             field_health_instruments=("okx_perp:BTC-USDT", "us_equity:AAPL"),
-            field_health_instruments_by_field={XBRL_ROE: ("us_equity:AAPL",)},
+            field_health_instruments_by_field=(
+                (XBRL_ROE, ("us_equity:AAPL",)),
+                ("sg_live", ("polymarket_sports:sample-game",)),
+            ),
         )
     )
     try:

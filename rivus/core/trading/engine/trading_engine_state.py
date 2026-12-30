@@ -256,7 +256,7 @@ class TradingEngineState:
     _effective_fields: Mapping[str, FieldDefinition]
     _inline_live_field_names: frozenset[str]
     _field_health_instruments: tuple[str, ...]
-    _field_health_instruments_by_field: Mapping[str, tuple[str, ...]]
+    _field_health_instruments_by_field: tuple[tuple[str, tuple[str, ...]], ...]
     _field_store_seed: Callable[[FieldStore], None] | None
     _reference_instrument_ids: frozenset[str]
     _hedge_instrument_ids: frozenset[str]

@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional
 
 if TYPE_CHECKING:
@@ -36,16 +35,31 @@ def _validate_non_empty_token(value: object, label: str) -> str:
     return value
 
 
-def _freeze_field_health_scopes(
-    raw: Mapping[str, tuple[str, ...]],
-) -> Mapping[str, tuple[str, ...]]:
-    if not isinstance(raw, Mapping):
-        raise TypeError("field_health_instruments_by_field must be a mapping")
-    if isinstance(raw, MappingProxyType) and not raw:
-        return raw
+def freeze_field_health_scopes(
+    raw: Mapping[str, tuple[str, ...]] | tuple[tuple[str, tuple[str, ...]], ...],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Validate and detach per-field health scopes into an immutable sorted tuple of pairs."""
+    entries: tuple[object, ...]
+    if isinstance(raw, Mapping):
+        entries = tuple(raw.items())
+    elif isinstance(raw, tuple):
+        entries = raw
+    else:
+        raise TypeError(
+            "field_health_instruments_by_field must be a mapping or tuple of (field, tuple) pairs"
+        )
+    if not entries:
+        return ()
     validated: dict[str, tuple[str, ...]] = {}
-    for field_name, instruments in raw.items():
+    for entry in entries:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise TypeError(
+                "field_health_instruments_by_field entries must be (field_name, instruments) pairs"
+            )
+        field_name, instruments = entry
         name = _validate_non_empty_token(field_name, "field_health_instruments_by_field key")
+        if name in validated:
+            raise ValueError(f"duplicate field_health_instruments_by_field key: {name!r}")
         if not isinstance(instruments, tuple):
             raise TypeError(
                 f"field_health_instruments_by_field[{name!r}] must be a tuple of strings"
@@ -61,7 +75,7 @@ def _freeze_field_health_scopes(
             )
         )
         validated[name] = checked
-    return MappingProxyType({name: validated[name] for name in sorted(validated)})
+    return tuple(sorted(validated.items()))
 
 
 @dataclass(frozen=True)
@@ -75,12 +89,12 @@ class RunSpec:
     effective_fields: Mapping[str, FieldDefinition] = field(default_factory=dict)
     inline_live_field_names: frozenset[str] = frozenset()
     field_health_instruments: tuple[str, ...] = ()
-    field_health_instruments_by_field: Mapping[str, tuple[str, ...]] = MappingProxyType({})
     field_store_seed: Optional[Callable[[FieldStore], None]] = None
     reference_instrument_ids: frozenset[str] = frozenset()
     hedge_instrument_ids: frozenset[str] = frozenset()
     venue_resolution_store: Optional[VenueResolutionStore] = None
     independent_batch_settlement_end: Optional[datetime] = None
+    field_health_instruments_by_field: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         end = self.independent_batch_settlement_end
@@ -89,7 +103,7 @@ class RunSpec:
         object.__setattr__(
             self,
             "field_health_instruments_by_field",
-            _freeze_field_health_scopes(self.field_health_instruments_by_field),
+            freeze_field_health_scopes(self.field_health_instruments_by_field),
         )
 
 
