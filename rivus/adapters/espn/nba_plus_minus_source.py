@@ -79,7 +79,8 @@ SOURCE = IngestionSource(
     cli_name=ESPN_NBA_PLUS_MINUS_CLI_NAME,
     description=(
         "Backfill-only free ESPN NBA plus-minus: in-game on-court mean from play-by-play and the "
-        "pre-tipoff rolling mean of the previous game's starters, discovered from the ESPN "
-        "scoreboard; never reads summary.injuries[]."
+        "pre-tipoff rolling mean of the previous game's starters, keyed via the Polymarket Gamma "
+        "+ ESPN scoreboard join with ET-date fallback for pre-Polymarket and unmatched games; "
+        "never reads summary.injuries[]."
     ),
 )
