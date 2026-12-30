@@ -1765,3 +1765,290 @@ def test_wave2_min_repin_date_negative_controls_fail_closed(
             now=live_now,
             options=restore.LiveRepinOptions(min_repin_date=date(2026, 11, 1)),
         )
+
+
+def _seed_jem_tiingo_series(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[LocalStorageBackend, _Ledger, dict[datetime, float], dict[datetime, float]]:
+    """Seed epoch-0 Tiingo-pinned ``us_equity:JEM`` across Nov+Dec 2026 pre-split and return
+    (backend, ledger, stored_closes, post_split_truncated_closes)."""
+    jem_id = "us_equity:JEM"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    nov_days = [
+        _day(2026, 11, 16),
+        _day(2026, 11, 17),
+        _day(2026, 11, 20),
+        _day(2026, 11, 30),
+    ]
+    dec_pre_cutoff = [
+        _day(2026, 12, 1),
+        _day(2026, 12, 10),
+        _day(2026, 12, 16),
+    ]
+    dec_overlap = [
+        _day(2026, 12, 17),
+        _day(2026, 12, 18),
+        _day(2026, 12, 21),
+        _day(2026, 12, 22),
+        _day(2026, 12, 23),
+        _day(2026, 12, 24),
+        _day(2026, 12, 28),
+    ]
+    stored_closes = {
+        **{d: 2.50 for d in nov_days},
+        **{d: 0.40 for d in dec_pre_cutoff},
+        _day(2026, 12, 17): 0.30,
+        _day(2026, 12, 18): 0.29,
+        _day(2026, 12, 21): 0.28,
+        _day(2026, 12, 22): 0.27,
+        _day(2026, 12, 23): 0.26,
+        _day(2026, 12, 24): 0.25,
+        _day(2026, 12, 28): 0.2476,
+    }
+    post_split = {
+        **{d: round(stored_closes[d] * 20.0, 2) for d in dec_overlap},
+        _day(2026, 12, 29): 5.88,
+    }
+
+    ledger = _Ledger()
+    ledger.pin_row = SeriesPin("tiingo_iex", 0, SeriesConvention.VERIFIED)
+    ledger.rows = {
+        0: (
+            CoverageInterval(
+                _day(2026, 11, 16),
+                _day(2026, 12, 29),
+                CoverageKind.PRESENT,
+                "tiingo_iex",
+                now,
+                None,
+            ),
+        )
+    }
+    backend = LocalStorageBackend(root_dir=tmp_path)
+    monkeypatch.setattr(provider, "_get_cold_store_backend", lambda: backend)
+    monkeypatch.setattr(backend_hook, "_factory", lambda _pk: None)
+    monkeypatch.setattr(coverage_ledger_hook, "_factory", lambda: ledger)
+
+    by_month: dict[str, list[dict[str, object]]] = {"202611": [], "202612": []}
+    for ts, close in stored_closes.items():
+        bar = Bar(
+            instrument_id=jem_id,
+            timestamp=ts,
+            open=close,
+            high=close,
+            low=close,
+            close=close,
+            volume=1_000_000.0,
+        )
+        by_month[ts.strftime("%Y%m")].append(
+            provider._bar_shard_row(bar, jem_id, restore.pd.Timestamp(ts), "tiingo_iex")
+        )
+    for month, rows in by_month.items():
+        backend.write_bytes(
+            f"bar/consolidated/us_equity_JEM_1d_{month}_M.feather",
+            provider._dedup_shard_frame_to_feather_bytes(restore.pd.DataFrame(rows), jem_id, 0),
+        )
+    provider._invalidate_cold_store_list_cache()
+    return backend, ledger, stored_closes, post_split
+
+
+def test_truncated_tiingo_rebase_rebuilds_epoch_and_supports_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit operator truncated-rebase bumps epoch 0 -> 1 from the vendor start date after
+    snapshot, writes post-split bars, deletes stale epoch-0 shards, and rolls back byte-for-byte."""
+    backend, ledger, stored_closes, post_split = _seed_jem_tiingo_series(tmp_path, monkeypatch)
+    jem_id = "us_equity:JEM"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    before_shards = _shards(backend)
+    before_pin = ledger.pin_row
+    before_coverage = ledger.current_coverage("")
+
+    # Normal basis-refetch month check STILL refuses and preserves epoch-0 shards untouched.
+    post_bars = _Source(post_split).fetch_window(
+        instrument_id=jem_id,
+        start=_day(2026, 12, 17),
+        end=now,
+        frequency="1d",
+    )
+    with pytest.raises(provider.RebasedHistoryIncompleteError) as exc_info:
+        provider._require_every_stored_month(jem_id, "1d", tmp_path / "hot", post_bars)
+    assert exc_info.value.instrument_id == jem_id
+    assert exc_info.value.suppressed_by_cooldown is False
+    assert _shards(backend) == before_shards
+    assert ledger.pin_row == before_pin
+
+    # Explicit operator plan + execute succeeds cleanly.
+    plan = restore.plan_truncated_tiingo_rebase(
+        jem_id,
+        truncated_from=date(2026, 12, 17),
+        ledger=ledger,
+        tiingo=_Source(post_split),
+        now=now,
+    )
+    assert plan.pin == before_pin
+    assert plan.min_repin_date == date(2026, 12, 17)
+    assert plan.pre_min_repin_days_dropped == sum(
+        1 for ts in stored_closes if ts.date() < date(2026, 12, 17)
+    )
+    assert [bar.timestamp for bar in plan.bars] == sorted(post_split)
+    assert _shards(backend) == before_shards
+
+    restore.execute_restore(plan, ledger=ledger, run_id="jem-cusip-1", now=now)
+
+    assert ledger.pin_row == SeriesPin("tiingo_iex", 1, SeriesConvention.VERIFIED)
+    after_shards = _shards(backend)
+    assert sorted(after_shards) == ["bar/consolidated/us_equity_JEM_1d_e1_202612_M.feather"]
+    rebuilt = restore.pd.read_feather(restore.io.BytesIO(next(iter(after_shards.values()))))
+    assert list(rebuilt["close"].astype(float)) == pytest.approx(
+        [post_split[d] for d in sorted(post_split)]
+    )
+    assert read_series_epoch(next(iter(after_shards.values()))) == 1
+    assert ledger.current_coverage("")[0].start == _day(2026, 12, 17)
+    assert ledger.current_coverage("")[0].end == _day(2026, 12, 30)
+
+    # Snapshot rollback restores exact epoch-0 shards, pin, and coverage.
+    restore.rollback_restore(jem_id, "jem-cusip-1", ledger=ledger)
+    assert _shards(backend) == before_shards
+    assert ledger.pin_row == before_pin
+    assert ledger.current_coverage("") == before_coverage
+
+
+def test_truncated_tiingo_rebase_refuses_unsafe_inputs_and_outages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard checks reject non-Tiingo pins, missing basis break, partial outages, earlier
+    vendor history, inconsistent split ratios, invalid OHLC bars, and future cutoffs."""
+    _backend, ledger, stored_closes, post_split = _seed_jem_tiingo_series(tmp_path, monkeypatch)
+    jem_id = "us_equity:JEM"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+
+    # Refuses non-Tiingo pin (never auto-switches vendors).
+    ledger.pin_row = SeriesPin("yfinance_equity", 0, SeriesConvention.VERIFIED)
+    with pytest.raises(restore.DelistedRestoreError, match="must be pinned to tiingo_iex"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(post_split),
+            now=now,
+        )
+    ledger.pin_row = SeriesPin("tiingo_iex", 0, SeriesConvention.VERIFIED)
+
+    # Refuses when no basis break occurred (identical closes on overlap).
+    same_basis = {
+        **{ts: c for ts, c in stored_closes.items() if ts.date() >= date(2026, 12, 17)},
+        _day(2026, 12, 29): 0.25,
+    }
+    with pytest.raises(restore.DelistedRestoreError, match="no adjustment basis change"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(same_basis),
+            now=now,
+        )
+
+    # Refuses partial vendor outage omitting stored days on or after truncated_from.
+    partial_outage = {
+        _day(2026, 12, 28): post_split[_day(2026, 12, 28)],
+        _day(2026, 12, 29): post_split[_day(2026, 12, 29)],
+    }
+    with pytest.raises(restore.DelistedRestoreError, match="omits 6 stored day"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(partial_outage),
+            now=now,
+        )
+
+    # Refuses when Tiingo actually serves bars earlier than truncated_from.
+    stitched = {**{ts: c * 20.0 for ts, c in stored_closes.items()}, _day(2026, 12, 29): 5.88}
+    with pytest.raises(restore.DelistedRestoreError, match="before truncated_from"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(stitched),
+            now=now,
+        )
+
+    # Refuses inconsistent overlap split ratios (unrelated/corrupt price series).
+    wild_ratios = dict(post_split)
+    wild_ratios[_day(2026, 12, 28)] = 99.0
+    with pytest.raises(restore.DelistedRestoreError, match="vary too widely"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_Source(wild_ratios),
+            now=now,
+        )
+
+    # Refuses future truncated_from past immutable cutoff.
+    with pytest.raises(restore.DelistedRestoreError, match="exceeds immutable cutoff"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 31),
+            ledger=ledger,
+            tiingo=_Source(post_split),
+            now=now,
+        )
+
+    # Refuses invalid OHLC bars returned by vendor.
+    class _BrokenOhlcSource(BarFetchSource):
+        def fetch_window(self, instrument_id, start, end, frequency, **kwargs) -> list[Bar]:
+            bars = _Source(post_split).fetch_window(instrument_id, start, end, frequency)
+            bad = bars[0]
+            bars[0] = Bar(
+                instrument_id=bad.instrument_id,
+                timestamp=bad.timestamp,
+                open=bad.open,
+                high=bad.close * 0.5,
+                low=bad.low,
+                close=bad.close,
+                volume=bad.volume,
+            )
+            return bars
+
+    with pytest.raises(restore.DelistedRestoreError, match="high below max"):
+        restore.plan_truncated_tiingo_rebase(
+            jem_id,
+            truncated_from=date(2026, 12, 17),
+            ledger=ledger,
+            tiingo=_BrokenOhlcSource(),
+            now=now,
+        )
+
+
+def test_basis_refetch_refused_cooldown_marks_suppressed_by_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active REFUSED cooldown raises RebasedHistoryIncompleteError tagged with instrument_id
+    and suppressed_by_cooldown=True so batch isolation never overwrites the real cause."""
+    from rivus.core.market_data.rate_limit_cooldown import (
+        HeadDepthRateLimitErrorClass,
+        RateLimitCooldown,
+        RefetchBranch,
+    )
+
+    jem_id = "us_equity:JEM"
+    now = datetime(2026, 12, 30, 6, 50, 11, tzinfo=timezone.utc)
+    cooldown = RateLimitCooldown(
+        branch=RefetchBranch.BASIS_REFETCH,
+        instrument_id=jem_id,
+        frequency="1d",
+        error_class=HeadDepthRateLimitErrorClass.REFUSED,
+        recorded_at=now - timedelta(seconds=1),
+        expires_at=now + timedelta(seconds=299),
+    )
+    monkeypatch.setattr(provider, "_read_rate_limit_cooldown", lambda *_a, **_k: cooldown)
+    monkeypatch.setattr(provider, "_now_utc", lambda: now)
+
+    with pytest.raises(provider.RebasedHistoryIncompleteError) as exc_info:
+        provider._raise_if_basis_refetch_cooling_down(jem_id, "1d")
+
+    assert exc_info.value.instrument_id == jem_id
+    assert exc_info.value.suppressed_by_cooldown is True
+    assert "suppressed by an active cooldown" in str(exc_info.value)

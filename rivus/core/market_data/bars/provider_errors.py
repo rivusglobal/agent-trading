@@ -300,6 +300,17 @@ class StaleEpochShardError(ValueError):
 class RebasedHistoryIncompleteError(RuntimeError):
     """A re-based series' history could not be had whole from the vendor; nothing was written."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        instrument_id: str | None = None,
+        suppressed_by_cooldown: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.instrument_id = instrument_id
+        self.suppressed_by_cooldown = suppressed_by_cooldown
+
 
 class RebaseRefusedError(RebasedHistoryIncompleteError):
     """The series has re-based and the caller forbade rewriting it; nothing was written."""

@@ -63,12 +63,14 @@ from rivus.core.market_data.coverage_ledger import (
     SeriesConvention,
     SeriesPin,
 )
+from rivus.core.market_data.equity_adjustment_resync import detect_adjustment_basis_change
 from rivus.core.market_data.fetch.coalescer import ClaimOutcome, fetch_claim
 from rivus.core.market_data.fetch.errors import VenueHTTPError, is_unknown_symbol_fault
 from rivus.core.market_data.series.identity import SeriesId
 from rivus.core.market_data.series.types import SeriesFamily
 from rivus.core.research.features.bar.shard_writer import BarShardWriter
 from rivus.core.research.features.bar.types import BarWriteStatus
+from rivus.core.research.features.bar.validation import BarValidationError
 
 FREQUENCY = "1d"
 SNAPSHOT_PREFIX = "bar/restore_snapshots/"
@@ -90,6 +92,9 @@ _FILLER_CLOSE_TOL = 1e-6
 #: Upper bound on volume share (relative to the final tradeable session's volume) for a flat
 #: post-delisting carry row pinned to the last session's close (e.g., WBD 40/435M, DISH 5326/50.8M).
 _MAX_POST_DELISTING_FILLER_VOLUME_SHARE = 0.001
+#: Max relative spread of ``fetched / stored`` close ratios across overlap days for a same-vendor
+#: truncated split/CUSIP re-base (tolerates penny-stock tick rounding while refusing corrupt data).
+_MAX_REBASE_RATIO_SPREAD = 0.05
 
 
 class DelistedRestoreError(RuntimeError):
@@ -892,6 +897,132 @@ def plan_live_repin(
         ledger=ledger,
         tiingo=tiingo,
         now=now,
+    )
+
+
+def _verify_truncated_rebase_overlap(
+    instrument_id: str,
+    truncated_from: date,
+    cutoff_date: date,
+    stored_in_range: dict[date, float],
+    fetched: dict[date, float],
+) -> None:
+    """Verify Tiingo-to-Tiingo basis break and ratio constancy on ``[truncated_from, cutoff]``."""
+    if not stored_in_range:
+        raise DelistedRestoreError(
+            f"{instrument_id} has no stored bars in [{truncated_from}, {cutoff_date}] "
+            "to verify basis change"
+        )
+    missing_in_range = sorted(set(stored_in_range) - set(fetched))
+    if missing_in_range:
+        raise DelistedRestoreError(
+            f"Tiingo omits {len(missing_in_range)} stored day(s) of {instrument_id} on or after "
+            f"{truncated_from}, first {missing_in_range[0]}"
+        )
+    if detect_adjustment_basis_change(instrument_id, FREQUENCY, stored_in_range, fetched) is None:
+        raise DelistedRestoreError(
+            f"{instrument_id} shows no adjustment basis change on [{truncated_from}, {cutoff_date}]"
+            "; truncated rebase is not needed"
+        )
+    ratios: list[float] = []
+    for day in sorted(stored_in_range):
+        stored_close = stored_in_range[day]
+        fetched_close = fetched[day]
+        if (
+            not math.isfinite(stored_close)
+            or stored_close <= 0.0
+            or not math.isfinite(fetched_close)
+            or fetched_close <= 0.0
+        ):
+            raise DelistedRestoreError(
+                f"{instrument_id} has non-positive or non-finite close on {day}"
+            )
+        ratios.append(fetched_close / stored_close)
+    if len(ratios) >= 2:
+        median_ratio = statistics.median(ratios)
+        max_spread = max(abs(ratio / median_ratio - 1.0) for ratio in ratios)
+        if max_spread > _MAX_REBASE_RATIO_SPREAD:
+            raise DelistedRestoreError(
+                f"{instrument_id} overlap close ratios vary too widely for a consistent split "
+                f"rebase (median ratio {median_ratio:.6g}, max spread {max_spread:.4%})"
+            )
+
+
+def plan_truncated_tiingo_rebase(
+    instrument_id: str,
+    *,
+    truncated_from: date,
+    ledger: RepinLedger,
+    tiingo: BarFetchSource,
+    now: datetime,
+) -> RestorePlan:
+    """Plan an explicit epoch-bump rebuild of a Tiingo-pinned live series whose active record
+    starts at ``truncated_from`` after a CUSIP-change split.
+
+    Verifies Tiingo-to-Tiingo self-consistency only (no cross-vendor price comparison): requires
+    an active ``tiingo_iex`` pin, valid OHLC bars starting no earlier than ``truncated_from``,
+    zero missing stored days on ``[truncated_from, cutoff_date]``, a real adjustment basis
+    change, and a consistent split ratio across the overlap.
+    """
+    series = _series(instrument_id)
+    pin = ledger.series(series.coverage_key)
+    if pin is None or pin.vendor != TIINGO_IEX:
+        raise DelistedRestoreError(
+            f"{instrument_id} must be pinned to {TIINGO_IEX} for truncated rebase: "
+            f"{pin and pin.vendor}"
+        )
+    stored = _stored_closes(_backend(), series)
+    if not stored:
+        raise DelistedRestoreError(f"{instrument_id} has no stored bars to rebase")
+    horizon = bar_immutability_horizon(instrument_id, now, FREQUENCY)
+    cutoff_date = horizon.date()
+    if truncated_from > cutoff_date:
+        raise DelistedRestoreError(
+            f"{instrument_id} truncated_from {truncated_from} exceeds immutable cutoff "
+            f"{cutoff_date}"
+        )
+    symbol = instrument_id.partition(":")[2]
+    fetch_end = daily_final_window_end(instrument_id, now)
+    history = _fetch_tiingo_history(tiingo, symbol, end=fetch_end)
+    immutable = tuple(
+        sorted(
+            (bar for bar in history if provider._as_utc(bar.timestamp) <= horizon),
+            key=lambda bar: provider._as_utc(bar.timestamp),
+        )
+    )
+    if not immutable:
+        raise TiingoUnservedError(f"Tiingo returned no history for {symbol}")
+    first_fetched = immutable[0].timestamp.date()
+    if first_fetched < truncated_from:
+        raise DelistedRestoreError(
+            f"{instrument_id} Tiingo history starts at {first_fetched}, before truncated_from "
+            f"{truncated_from}; use the vendor's actual start date or normal resync"
+        )
+    try:
+        provider.validate_bars(list(immutable), instrument_id, FREQUENCY, None, fetch_end)
+    except BarValidationError as exc:
+        raise DelistedRestoreError(str(exc)) from exc
+    stored_in_range = {
+        d: close for d, close in stored.items() if truncated_from <= d <= cutoff_date
+    }
+    fetched = {bar.timestamp.date(): float(bar.close) for bar in immutable}
+    _verify_truncated_rebase_overlap(
+        instrument_id, truncated_from, cutoff_date, stored_in_range, fetched
+    )
+    diffs = _relative_close_diffs(stored_in_range, fetched)
+    pre_truncated_days = sum(1 for d in stored if d < truncated_from)
+    return RestorePlan(
+        instrument_id=instrument_id,
+        delisting_date=None,
+        pin=pin,
+        bars=immutable,
+        stored_days=len(stored),
+        days_only_stored=tuple(sorted(set(stored) - set(fetched))),
+        median_close_diff=statistics.median(diffs) if diffs else None,
+        filler_dropped=(),
+        pre_listing_days_dropped=0,
+        min_repin_date=truncated_from,
+        pre_min_repin_days_dropped=pre_truncated_days,
     )
 
 
