@@ -3,6 +3,7 @@ field values."""
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import math
 import re
@@ -81,6 +82,11 @@ _CBB_REGULATION_PERIODS = 2
 _CBB_HALF_SECONDS = 1200
 _CBB_OT_SECONDS = 300
 MAX_CBB_RETROACTIVE_EDIT_FRACTION = 0.05
+# Floor the live (not-completed) denominator so early partial-game prefixes with a few
+# scorekeeper edits do not trip the 5% cap calibrated on full games (~450-550 plays),
+# while still capping the dropped share of the observed prefix so corrupted feeds fail closed.
+CBB_LIVE_MIN_PLAYS_DENOMINATOR = 200
+MAX_CBB_LIVE_RETROACTIVE_EDIT_FRACTION = 0.25
 _CBB_EXACT_TURNOVER_TYPES: frozenset[str] = frozenset(
     {
         "traveling",
@@ -1131,9 +1137,109 @@ def _accumulate_cbb_rows(
     return kept
 
 
+class _RankFenwick:
+    """1-indexed Fenwick tree over compressed timestamp ranks for O(log n) order statistics."""
+
+    __slots__ = ("_n", "_tree")
+
+    def __init__(self, size: int) -> None:
+        self._n = size
+        self._tree = [0] * (size + 1)
+
+    def add(self, idx: int, delta: int) -> None:
+        n = self._n
+        tree = self._tree
+        while idx <= n:
+            tree[idx] += delta
+            idx += idx & -idx
+
+    def prefix_sum(self, idx: int) -> int:
+        total = 0
+        tree = self._tree
+        while idx > 0:
+            total += tree[idx]
+            idx -= idx & -idx
+        return total
+
+    def kth(self, k: int) -> int:
+        idx = 0
+        acc = 0
+        bit = 1 << (self._n.bit_length() - 1) if self._n > 0 else 0
+        tree = self._tree
+        n = self._n
+        while bit > 0:
+            nxt = idx + bit
+            if nxt <= n and acc + tree[nxt] < k:
+                idx = nxt
+                acc += tree[nxt]
+            bit >>= 1
+        return idx + 1
+
+
+def _skew_valid_keep_mask(
+    wallclocks: list[datetime],
+    max_skew: timedelta,
+) -> list[bool]:
+    """Return the lexicographically first maximum-length skew-valid keep-mask in ``O(n log n)``.
+
+    A subsequence ``S`` is skew-valid iff ``wallclocks[i] - wallclocks[j] <= max_skew`` for all
+    ``i < j`` in ``S`` (equivalently every kept play is within ``max_skew`` of the running max).
+    Exact minimum-drop selection avoids cascading false positives from isolated clock-reset dips,
+    and forward reconstruction preserves earlier normal plays on equal-length ties.
+    """
+    if max_skew < timedelta(0):
+        raise ValueError(f"max_skew must be non-negative, got {max_skew}")
+    n = len(wallclocks)
+    if n <= 1:
+        return [True] * n
+    unique = sorted(set(wallclocks))
+    if unique[-1] - unique[0] <= max_skew:
+        return [True] * n
+    m = len(unique)
+    rev_rank_of = {wc: m - idx for idx, wc in enumerate(unique)}
+    rev_ranks = [rev_rank_of[wc] for wc in wallclocks]
+    min_safe = datetime.min.replace(tzinfo=unique[0].tzinfo) + max_skew
+    hi_rev_ranks = [
+        m if wc < min_safe else m - bisect.bisect_left(unique, wc - max_skew) for wc in wallclocks
+    ]
+
+    bit = _RankFenwick(m)
+    removed = [0] * n
+    cur_len = 0
+    for idx in range(n - 1, -1, -1):
+        cnt_le = bit.prefix_sum(hi_rev_ranks[idx])
+        if cnt_le < cur_len:
+            r_y = bit.kth(cnt_le + 1)
+            bit.add(r_y, -1)
+            removed[idx] = r_y
+        else:
+            cur_len += 1
+        bit.add(rev_ranks[idx], 1)
+
+    keep = [False] * n
+    rem = cur_len
+    upper_rev_rank = m
+    for idx in range(n):
+        r_x = rev_ranks[idx]
+        bit.add(r_x, -1)
+        r_y = removed[idx]
+        if r_y != 0:
+            bit.add(r_y, 1)
+        if r_x <= upper_rev_rank:
+            next_upper = min(upper_rev_rank, hi_rev_ranks[idx])
+            if bit.prefix_sum(next_upper) >= rem - 1:
+                keep[idx] = True
+                rem -= 1
+                upper_rev_rank = next_upper
+                if rem == 0:
+                    break
+    return keep
+
+
 def _timed_cbb_rows(
     plays: list[EspnPlay],
     *,
+    completed: bool = True,
     home_team_id: str | None = None,
     away_team_id: str | None = None,
 ) -> list[EspnPlayRow]:
@@ -1152,17 +1258,18 @@ def _timed_cbb_rows(
     if not raw_entries:
         return []
     total = len(raw_entries)
-    suffix_min: list[datetime] = [raw_entries[-1][0].wallclock] * total
-    for idx in range(total - 2, -1, -1):
-        cur_wc = raw_entries[idx][0].wallclock
-        next_min = suffix_min[idx + 1]
-        suffix_min[idx] = cur_wc if cur_wc < next_min else next_min
-    is_retro = [
-        idx + 1 < total and raw_entries[idx][0].wallclock - suffix_min[idx + 1] > MAX_WALLCLOCK_SKEW
-        for idx in range(total)
-    ]
+    keep = _skew_valid_keep_mask([row.wallclock for row, _ in raw_entries], MAX_WALLCLOCK_SKEW)
+    is_retro = [not flag for flag in keep]
     dropped = sum(1 for flag in is_retro if flag)
-    if dropped == total or dropped / total > MAX_CBB_RETROACTIVE_EDIT_FRACTION:
+    exceeds_cap = (
+        dropped / total > MAX_CBB_RETROACTIVE_EDIT_FRACTION
+        if completed
+        else (
+            dropped / max(total, CBB_LIVE_MIN_PLAYS_DENOMINATOR) > MAX_CBB_RETROACTIVE_EDIT_FRACTION
+            or dropped / total > MAX_CBB_LIVE_RETROACTIVE_EDIT_FRACTION
+        )
+    )
+    if exceeds_cap:
         raise ValueError(
             f"CBB summary has {dropped}/{total} retroactive-edit plays "
             f"(max fraction {MAX_CBB_RETROACTIVE_EDIT_FRACTION:.2f})"
@@ -1176,17 +1283,19 @@ def _timed_rows(
     plays: list[EspnPlay],
     parser_key: GamestateParserKey,
     *,
+    completed: bool = True,
     season_type: int | None = None,
-    home_team_id: str | None = None,
-    away_team_id: str | None = None,
+    team_ids: tuple[str | None, str | None] = (None, None),
 ) -> list[EspnPlayRow]:
     """The rows of the plays that carry a ``wallclock``. NFL/NHL: ordered by ESPN's sequence
     number. NBA/CBB: in ESPN's list order, numbered by list position, because the sequence number
     is reshuffled for late-added plays (measured: list order has 0-7 stamp regressions per game,
     the sequence order 12+)."""
+    home_team_id, away_team_id = team_ids
     if parser_key is GamestateParserKey.CBB_PLAYS:
         return _timed_cbb_rows(
             plays,
+            completed=completed,
             home_team_id=home_team_id,
             away_team_id=away_team_id,
         )
@@ -1257,10 +1366,15 @@ def parse_nfl_summary(summary: EspnSummary, parser_key: GamestateParserKey) -> l
     """
     try:
         completed = summary["header"]["competitions"][0]["status"]["type"]["completed"]
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError(f"malformed ESPN summary: {stored_repr(exc)}") from exc
+    if not isinstance(completed, bool):  # boundary check: ESPN JSON could carry "yes"/1
+        raise EspnSummaryInvalidError(f"status.type.completed must be bool, got {completed!r}")
+    try:
         season_type = (
             _header_season_type(summary) if parser_key is GamestateParserKey.NHL_PLAYS else None
         )
-        home_team_id, away_team_id = (
+        team_ids = (
             _competitor_team_ids(summary)
             if parser_key
             in (
@@ -1273,14 +1387,12 @@ def parse_nfl_summary(summary: EspnSummary, parser_key: GamestateParserKey) -> l
         rows = _timed_rows(
             _listed_plays(summary, parser_key),
             parser_key,
+            completed=completed,
             season_type=season_type,
-            home_team_id=home_team_id,
-            away_team_id=away_team_id,
+            team_ids=team_ids,
         )
     except (KeyError, TypeError, IndexError) as exc:
         raise ValueError(f"malformed ESPN summary: {stored_repr(exc)}") from exc
-    if not isinstance(completed, bool):  # boundary check: ESPN JSON could carry "yes"/1
-        raise EspnSummaryInvalidError(f"status.type.completed must be bool, got {completed!r}")
     if not rows:
         raise ValueError("ESPN summary has no plays")
     for prev, nxt in zip(rows, rows[1:], strict=False):
