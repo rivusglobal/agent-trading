@@ -37,12 +37,12 @@ TIINGO_SEED_LOOKBACK_DAYS = 400
 
 TIINGO_DAILY_MAX_WINDOW_DAYS = 120
 
-# Fixed first date of the ``tiingo`` fundamentals history. A rolling
-# lookback from today is the wrong shape: field_writer appends only strictly newer
-# observations, so a seed that starts at today-400d permanently forecloses older
+# Fixed first date of the ``tiingo`` and ``tiingo_statements`` fundamentals history.
+# A rolling lookback from today is the wrong shape: field_writer appends only strictly
+# newer observations, so a seed that starts at today-400d permanently forecloses older
 # history. One Tiingo fundamentals GET costs the same for any window, so the floor is
 # free. Used as ``IngestionSource.seed_start`` (mutually exclusive with
-# ``seed_lookback_days``); ``tiingo_statements`` still uses the rolling lookback.
+# ``seed_lookback_days``).
 TIINGO_HISTORY_FLOOR = date(2020, 1, 1)
 
 # Request budget of the scheduled `tiingo` fundamentals source. The two plan

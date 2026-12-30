@@ -21,7 +21,7 @@ import pytest
 
 from rivus.adapters.polygon.types import PolygonFundamentalRecord
 from rivus.adapters.sec.symbol_ledger import FilerWindow
-from rivus.adapters.tiingo.types import TiingoFundamentalRecord
+from rivus.adapters.tiingo.types import TiingoFundamentalRecord, TiingoStatementRecord
 from rivus.core.market_data.catalog.field_store import (
     FieldCatalogStore,
     builtin_bar_field_definitions,
@@ -107,6 +107,20 @@ class FixtureTiingoClient:
         self, instrument_id: str, start: date, end: date
     ) -> list[TiingoFundamentalRecord]:
         return [r for r in self._records.get(instrument_id, []) if start <= r.filing_date <= end]
+
+    def fetch_statements(
+        self, instrument_id: str, start: date, end: date
+    ) -> list[TiingoStatementRecord]:
+        return [
+            TiingoStatementRecord(
+                instrument_id=r.instrument_id,
+                fiscal_period_end=r.fiscal_period_end,
+                filing_date=r.filing_date,
+                statement_values=r.statement_values,
+            )
+            for r in self._records.get(instrument_id, [])
+            if start <= r.filing_date <= end
+        ]
 
 
 class FixtureSecXbrlClient:

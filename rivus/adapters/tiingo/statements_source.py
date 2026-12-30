@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from rivus.adapters.tiingo.constant import (
     TIINGO_DAILY_MAX_WINDOW_DAYS,
+    TIINGO_HISTORY_FLOOR,
     TIINGO_PLAN_UPGRADE_DATE,
-    TIINGO_SEED_LOOKBACK_DAYS,
     TIINGO_TOKEN_ENV,
 )
 from rivus.adapters.tiingo.statement_fields import TIINGO_STATEMENT_FIELDS
@@ -59,7 +59,8 @@ SOURCE = IngestionSource(
         ),
     ),
     shared_client=None,
-    seed_lookback_days=TIINGO_SEED_LOOKBACK_DAYS,
+    seed_lookback_days=None,
+    seed_start=TIINGO_HISTORY_FLOOR,
     daily_max_window_days=TIINGO_DAILY_MAX_WINDOW_DAYS,
     cli_name="tiingo-statements",
     description="Tiingo quarterly statement fields (manual BACKFILL first).",

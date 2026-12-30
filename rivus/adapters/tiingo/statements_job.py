@@ -12,11 +12,10 @@ from __future__ import annotations
 
 import logging
 
-from rivus.adapters.tiingo.client import HttpTiingoClient, TiingoClient
-from rivus.adapters.tiingo.job import dedup_tiingo_records
+from rivus.adapters.tiingo.client import HttpTiingoClient, TiingoStatementsClient
 from rivus.adapters.tiingo.statement_fields import TIINGO_STATEMENT_FIELDS
 from rivus.adapters.tiingo.statements_source import tiingo_statement_field_definitions
-from rivus.adapters.tiingo.types import TiingoFundamentalRecord
+from rivus.adapters.tiingo.types import TiingoStatementRecord
 from rivus.core.market_data.catalog.schema import AvailabilityStatus
 from rivus.core.market_data.fields.field.types import FieldObservation
 from rivus.core.market_data.fields.ingestion.catalog_writer import (
@@ -26,6 +25,7 @@ from rivus.core.market_data.fields.ingestion.catalog_writer import (
 )
 from rivus.core.market_data.fields.ingestion.constant import CLIENT_TIINGO_STATEMENTS
 from rivus.core.market_data.fields.ingestion.field.filing_observations import (
+    dedup_by_filing_date,
     end_of_filing_day_timestamp,
 )
 from rivus.core.market_data.fields.ingestion.field.types import FieldJobScope
@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 def _observations_for_field(
-    field_name: str, records: list[TiingoFundamentalRecord]
+    field_name: str, records: list[TiingoStatementRecord]
 ) -> list[FieldObservation]:
     """One observation per record carrying ``field_name``; an absent code yields none."""
     return [
@@ -57,15 +57,20 @@ def _observations_for_field(
 
 def run_tiingo_statements_job(
     *,
-    client: TiingoClient,
+    client: TiingoStatementsClient,
     scope: FieldJobScope,
 ) -> None:
     """Run Tiingo statement-field ingestion over ``scope``."""
     register_definitions(scope.catalog, tiingo_statement_field_definitions())
 
     for instrument_id in scope.instruments:
-        fetched = client.fetch_fundamentals(instrument_id, scope.start, scope.end)
-        records = dedup_tiingo_records(instrument_id, fetched)
+        fetched = client.fetch_statements(instrument_id, scope.start, scope.end)
+        records = dedup_by_filing_date(
+            instrument_id,
+            fetched,
+            logger=logger,
+            event="tiingo_duplicate_filing_date_superseded",
+        )
         logger.info(
             "tiingo_statements_job_fetched",
             extra={
