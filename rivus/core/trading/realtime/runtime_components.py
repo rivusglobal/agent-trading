@@ -67,6 +67,14 @@ from rivus.core.trading.engine.orders.lease_fence import (
     LeaseFencedAdmission,
     lease_validity_from_env,
 )
+from rivus.core.trading.engine.orders.loss_guard_fence import (
+    LOSS_GUARD_SYNC_FD_ENV,
+    LOSS_GUARD_SYNC_REQUIRED_ENV,
+    ClosableLossGuardSyncPort,
+    LossGuardFencedAdmission,
+    LossGuardSyncPort,
+    loss_guard_sync_from_env,
+)
 from rivus.core.trading.engine.perp_funding import PerpFundingCharger
 from rivus.core.trading.engine.risk.pre_trade_limits import PreTradeLimits
 from rivus.core.trading.engine.startup_instrument_reconciler import StartupInstrumentReconciler
@@ -187,6 +195,8 @@ class RealtimeRuntimeComponents:
     # Paper only: the wall clock each order is placed at, so it never fills from a bar that had
     # already closed. None: backtest semantics.
     placement_clock: Optional[Callable[[], datetime]] = None
+    # Live only: synchronous pre-send loss-guard persistence channel inherited from the parent.
+    loss_guard_sync: Optional[LossGuardSyncPort] = None
 
     @property
     def adapter_halt(self) -> Optional[AdapterHalt]:
@@ -379,16 +389,30 @@ class RealtimeRuntimeComponents:
         lease_validity = lease_validity_from_env(
             read_process_env(ENGINE_LEASE_FILE_ENV), read_process_env(ENGINE_LEASE_OWNER_UID_ENV)
         )
+        loss_guard_sync, loss_guard_sync_required = loss_guard_sync_from_env(
+            read_process_env(LOSS_GUARD_SYNC_FD_ENV),
+            read_process_env(LOSS_GUARD_SYNC_REQUIRED_ENV),
+        )
+        loss_guard_gate: Optional[LossGuardFencedAdmission] = (
+            LossGuardFencedAdmission(
+                venue.order_admission,
+                loss_guard_sync,
+                required=loss_guard_sync_required,
+            )
+            if (loss_guard_sync is not None or loss_guard_sync_required)
+            else None
+        )
+        admission: OrderAdmissionGate = (
+            venue.order_admission if loss_guard_gate is None else loss_guard_gate
+        )
+        if lease_validity is not None:
+            admission = LeaseFencedAdmission(
+                admission, lease_validity, lambda: datetime.now(timezone.utc)
+            )
         execution_adapter = LiveAdapter(
             execution_engine=execution_engine,
             state_manager=wiring.state_manager,
-            order_admission=(
-                venue.order_admission
-                if lease_validity is None
-                else LeaseFencedAdmission(
-                    venue.order_admission, lease_validity, lambda: datetime.now(timezone.utc)
-                )
-            ),
+            order_admission=admission,
             policy=venue.policy,
             pacing=LiveAdapterPacing(
                 fill_timeout_seconds=venue.fill_timeout_seconds,
@@ -399,12 +423,20 @@ class RealtimeRuntimeComponents:
         )
 
         def reconciler(engine: TradingEngine) -> None:
+            if loss_guard_gate is not None:
+                loss_guard_gate.bind_state_provider(engine.loss_guard_state)
+            if loss_guard_sync is not None:
+                engine.bind_loss_guard_sync(loss_guard_sync)
             execution_adapter.reconcile_at_startup(engine)
             startup_reconciler(engine)
             execution_adapter.bind_comparison_engine(engine, list(engine.account_comparisons))
             state_manager.save_customer_orders(
                 [order.exchange_order_id for order in engine.customer_orders]
             )
+
+        drain_then = wiring.drain_hook
+        if loss_guard_sync is not None:
+            drain_then = _close_sync_on_drain(loss_guard_sync, drain_then)
 
         return cls(
             order_rejections=order_rejections,
@@ -416,9 +448,7 @@ class RealtimeRuntimeComponents:
             execution_engine=execution_engine,
             startup_gate=wiring.startup_gate,
             startup_reconciler=reconciler,
-            drain_hook=resting_order_drain_hook(
-                execution_adapter.cancel_all_resting, wiring.drain_hook
-            ),
+            drain_hook=resting_order_drain_hook(execution_adapter.cancel_all_resting, drain_then),
             price_sync_hook=None,
             after_data_connect_hook=None,
             instrument_registration_hook=wiring.instrument_registration_hook,
@@ -428,11 +458,26 @@ class RealtimeRuntimeComponents:
                 else (WholeShareEquityConstraints() if venue.whole_share_only else None)
             ),
             periodic_venue_check=venue.periodic_venue_check,
+            loss_guard_sync=loss_guard_sync,
         )
 
     @property
     def requires_state_recovery(self) -> bool:
         return self.state_manager is not None
+
+
+def _close_sync_on_drain(
+    sync_client: ClosableLossGuardSyncPort,
+    then: Optional[EngineHook],
+) -> EngineHook:
+    def _drain(engine: TradingEngine) -> None:
+        try:
+            if then is not None:
+                then(engine)
+        finally:
+            sync_client.close()
+
+    return _drain
 
 
 def resting_order_drain_hook(

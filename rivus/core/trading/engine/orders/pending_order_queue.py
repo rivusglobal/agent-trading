@@ -1778,10 +1778,18 @@ class PendingOrderQueue:
     def _release_lapsed_entry(
         self, pending: PendingOrder, result: FillResult, closing: bool, run: _FillPass
     ) -> bool:
-        """Release an entry refused because the engine lease lapsed: sent on renewal it would
-        act on a stale signal. An order that also closes the held position (a flip) stays queued
-        as a closing order, so only its exit part is retried. Exits are never released here."""
-        if result.declined is not OrderDeclineReason.ENGINE_LEASE_UNPROVEN or closing:
+        """Release an entry refused by a send-time fence (lapsed lease or unsaved loss-guard
+        state): sent on recovery it would act on a stale signal. An order that also closes the
+        held position (a flip) stays queued as a closing order, so only its exit part is retried.
+        Exits are never released here."""
+        if (
+            result.declined
+            not in (
+                OrderDeclineReason.ENGINE_LEASE_UNPROVEN,
+                OrderDeclineReason.LOSS_GUARD_STATE_UNSAVED,
+            )
+            or closing
+        ):
             return False
         position = run.portfolio.get_position(pending.instrument_id)
         if position is not None and self._reduce_only_quantity(pending.quantity, position):
