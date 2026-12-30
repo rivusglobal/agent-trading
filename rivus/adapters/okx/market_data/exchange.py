@@ -11,7 +11,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import threading
 import time
 from collections.abc import Collection, Mapping, Sequence
@@ -1273,7 +1272,22 @@ class OKXExchangeAdapter:
                     f"{okx_inst_id} is a {info['ctType']} contract; only linear (coin-sized) "
                     "contracts are supported"
                 )
-            normalised["ctVal"] = Decimal(info["ctVal"])
+            raw_ct_val = info["ctVal"]
+            raw_ct_mult = info["ctMult"] if "ctMult" in info else "1"
+            try:
+                ct_val = Decimal(raw_ct_val)
+                ct_mult = Decimal(raw_ct_mult)
+            except InvalidOperation as exc:
+                raise OKXApiError(
+                    f"instrument {okx_inst_id} has unparseable ctVal={raw_ct_val!r} "
+                    f"or ctMult={raw_ct_mult!r}"
+                ) from exc
+            if not ct_val.is_finite() or ct_val <= 0 or not ct_mult.is_finite() or ct_mult <= 0:
+                raise OKXApiError(
+                    f"instrument {okx_inst_id} has non-positive or non-finite "
+                    f"ctVal={ct_val} / ctMult={ct_mult}"
+                )
+            normalised["ctVal"] = ct_val * ct_mult
         return normalised
 
     def _get_instrument_info(self, okx_inst_id: str, inst_type: str) -> Dict[str, Decimal]:
@@ -1293,9 +1307,7 @@ class OKXExchangeAdapter:
         """Convert a base-currency quantity to OKX SWAP contracts (``sz``), FLOORED to ``lot_sz``
         (never rounded up into a larger order). ``ct_val`` is base units per contract.
         """
-        contracts = base_qty / ct_val
-        lots = math.floor(float(contracts / lot_sz))
-        return Decimal(str(lots)) * lot_sz
+        return _floor_to_lot(base_qty / ct_val, lot_sz)
 
     def _spot_size(self, order: Order, inst_id: str) -> Decimal:
         """The size to send: a reduce-only sell takes at most the coins no other open order locks,

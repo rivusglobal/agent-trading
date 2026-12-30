@@ -12,6 +12,7 @@ import random
 import threading
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from functools import partial
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, Callable, Dict, Final, Iterator, List, Optional, Sequence, cast
@@ -35,11 +36,14 @@ from rivus.adapters.okx.instrument_id_parsing import parse_okx_instrument_id as 
 from rivus.adapters.okx.normalizer import OKXNormalizer
 from rivus.adapters.okx.types import OkxConnectionSettings
 from rivus.adapters.okx.volume_units import (
+    INST_TYPE_SPOT,
     INSTRUMENT_PREFIX_MAP,
+    OKX_CONTRACT_SIZE_BY_SYMBOL,
     OkxVolumeUnitError,
     okx_candle_base_volume,
     okx_candle_base_volume_or_none,
     okx_candle_quote_volume,
+    okx_swap_contract_size_from_instrument,
     okx_trade_base_size,
 )
 from rivus.core.contracts.market_event import EventType, MarketEvent
@@ -275,6 +279,7 @@ class OKXClient(MarketDataClient):
         self._subscriptions_sent = False
         self._event_queue: Queue = Queue(maxsize=10000)
         self._normalizer = OKXNormalizer()
+        self._runtime_contract_sizes: Dict[str, Decimal] = {}
         self._ws_thread: Optional[threading.Thread] = None
         self._ping_thread: Optional[threading.Thread] = None
         self._should_reconnect = True
@@ -415,6 +420,7 @@ class OKXClient(MarketDataClient):
         """
         # Parse and validate instrument IDs, grouping by type
         inst_ids = []
+        parsed_pairs: List[tuple[str, str]] = []
         instruments_by_type: Dict[str, List[str]] = {}
 
         for inst_id in instruments:
@@ -429,7 +435,10 @@ class OKXClient(MarketDataClient):
                 ) from exc
 
             inst_ids.append(okx_inst_id)
+            parsed_pairs.append((inst_type, okx_inst_id))
             instruments_by_type.setdefault(inst_type, []).append(okx_inst_id)
+
+        resolved_sizes = self._resolve_missing_contract_sizes(parsed_pairs)
 
         with self._subscription_lock:
             self._instruments = list(instruments)
@@ -445,6 +454,9 @@ class OKXClient(MarketDataClient):
                 for okx_id in ids:
                     inst_prefix_map[okx_id] = prefix
             self._normalizer.update_prefix_map(inst_prefix_map)
+            if resolved_sizes:
+                self._runtime_contract_sizes.update(resolved_sizes)
+                self._normalizer.update_contract_sizes(resolved_sizes)
 
         self._open_connection()
 
@@ -570,9 +582,21 @@ class OKXClient(MarketDataClient):
         Raises ``ValueError`` before changing anything for an invalid or already subscribed id.
         """
         parsed = [(inst, *parse_instrument_id(inst)[1:]) for inst in instruments]
+        requested = [okx_id for _, _, okx_id in parsed]
         with self._subscription_lock:
             known = set(self._inst_ids)
-            requested = [okx_id for _, _, okx_id in parsed]
+            repeated = sorted(
+                {okx_id for okx_id in requested if okx_id in known or requested.count(okx_id) > 1}
+            )
+            if repeated:
+                raise ValueError(f"already subscribed or repeated OKX instruments: {repeated}")
+
+        resolved_sizes = self._resolve_missing_contract_sizes(
+            [(inst_type, okx_id) for _, inst_type, okx_id in parsed]
+        )
+
+        with self._subscription_lock:
+            known = set(self._inst_ids)
             repeated = sorted(
                 {okx_id for okx_id in requested if okx_id in known or requested.count(okx_id) > 1}
             )
@@ -585,6 +609,9 @@ class OKXClient(MarketDataClient):
                 self._instruments_by_type.setdefault(inst_type, []).append(okx_id)
                 prefixes[okx_id] = _INST_TYPE_TO_PREFIX.get(inst_type, "okx_spot")
             self._normalizer.update_prefix_map(prefixes)
+            if resolved_sizes:
+                self._runtime_contract_sizes.update(resolved_sizes)
+                self._normalizer.update_contract_sizes(resolved_sizes)
             if not (self._subscriptions_sent and self._ws):
                 return
             for channel in self._channels:
@@ -877,13 +904,67 @@ class OKXClient(MarketDataClient):
         with self._rest_session_pool.borrow() as session:
             return session.get(url, params=params, timeout=timeout)
 
+    def _fetch_derivative_contract_size(self, inst_type: str, okx_inst_id: str) -> Decimal:
+        """Fetch linear USDT contract size (``ctVal * ctMult``) from OKX public instruments."""
+        url = f"{self._rest_base_url}/api/v5/public/instruments"
+        self._rate_limiter.wait()
+        response = self._rest_get(
+            url,
+            params={"instType": inst_type, "instId": okx_inst_id},
+            timeout=30.0,
+        )
+        if response.status_code != 200:
+            _raise_okx_http_error(
+                response.status_code,
+                response.text,
+                _parse_retry_after_seconds(response.headers.get("Retry-After")),
+            )
+        data = response.json()
+        if data.get("code") != OKX_CODE_SUCCESS:
+            _raise_okx_body_error(data.get("code"), data.get("msg", "unknown error"))
+        rows = data.get("data", [])
+        matching = [
+            row for row in rows if isinstance(row, dict) and row.get("instId") == okx_inst_id
+        ]
+        if not matching:
+            raise OkxVolumeUnitError(
+                f"OKX public instruments returned no metadata for {okx_inst_id!r} "
+                f"(instType={inst_type!r}); cannot determine contract size"
+            )
+        return okx_swap_contract_size_from_instrument(matching[0])
+
+    def _resolve_missing_contract_sizes(
+        self, parsed: Sequence[tuple[str, str]]
+    ) -> Dict[str, Decimal]:
+        """Resolve runtime ``ctVal * ctMult`` for USDT derivatives absent from the static table."""
+        resolved: Dict[str, Decimal] = {}
+        for inst_type, okx_inst_id in parsed:
+            if inst_type == INST_TYPE_SPOT:
+                continue
+            coin, _, rest = okx_inst_id.partition("-")
+            if rest.split("-", 1)[0] != "USDT" or coin in OKX_CONTRACT_SIZE_BY_SYMBOL:
+                continue
+            with self._subscription_lock:
+                cached = okx_inst_id in self._runtime_contract_sizes
+            if cached or okx_inst_id in resolved:
+                continue
+            resolved[okx_inst_id] = self._fetch_derivative_contract_size(inst_type, okx_inst_id)
+        return resolved
+
     def _get_history_trades_page(
         self,
         instrument_id: str,
         params: dict[str, str],
     ) -> List["TradeTick"]:
         """GET one page of ``/api/v5/market/history-trades``, newest first."""
-        from decimal import Decimal
+        _, inst_type, okx_inst_id = parse_instrument_id(instrument_id)
+        resolved_sizes = self._resolve_missing_contract_sizes([(inst_type, okx_inst_id)])
+        if resolved_sizes:
+            with self._subscription_lock:
+                self._runtime_contract_sizes.update(resolved_sizes)
+                self._normalizer.update_contract_sizes(resolved_sizes)
+        with self._subscription_lock:
+            contract_size = self._runtime_contract_sizes.get(okx_inst_id)
 
         url = f"{self._rest_base_url}/api/v5/market/history-trades"
 
@@ -905,7 +986,9 @@ class OKXClient(MarketDataClient):
         for row in rows:
             trade_id = str(row["tradeId"])
             side = str(row["side"])
-            size = okx_trade_base_size(instrument_id, Decimal(str(row["sz"])))
+            size = okx_trade_base_size(
+                instrument_id, Decimal(str(row["sz"])), contract_size=contract_size
+            )
             price = Decimal(str(row["px"]))
             ts_ms = int(row["ts"])
             ts = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)

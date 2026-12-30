@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Any, Final, Sequence
+from decimal import Decimal, InvalidOperation
+from typing import Any, Final
 
 import numpy as np
 import numpy.typing as npt
@@ -64,6 +65,26 @@ OKX_CONTRACT_SIZE_BY_SYMBOL: Final[dict[str, float]] = {
     "RUM": 1.0, "SECZ": 1.0, "SMR": 1.0, "SNPS": 1.0, "SOFI": 1.0, "SOXX": 1.0, "TEAM": 1.0,
     "TEM": 1.0, "TLT": 1.0, "TWST": 1.0, "TXN": 1.0, "UMC": 1.0, "V": 1.0, "VICR": 1.0,
     "VST": 1.0, "XLF": 1.0, "XLV": 1.0,
+    "AAPL": 1.0, "ADBE": 1.0, "AEHR": 1.0, "ALAB": 1.0, "AMC": 1.0, "AMD": 1.0, "AMZN": 1.0,
+    "APLD": 1.0, "APP": 1.0, "ASML": 1.0, "ASTS": 1.0, "AXTI": 1.0, "BB": 1.0, "BOT": 1.0,
+    "BRKB": 1.0, "BSP": 1.0, "BX": 1.0, "CGNX": 1.0, "CIEN": 1.0, "COIN": 1.0, "CRCL": 1.0,
+    "CRDO": 1.0, "CRM": 1.0, "CSOPSAMSUNG2L": 1.0, "CSOPSKHYNIX2L": 1.0, "CXMT": 1.0, "DDOG": 1.0,
+    "DKNG": 1.0, "EWJ": 1.0, "EWT": 1.0, "EWY": 1.0, "EWZ": 1.0, "FLNC": 1.0, "FLY": 1.0,
+    "FWDI": 1.0, "GOOGL": 1.0, "GPRO": 1.0, "HOOD": 1.0, "HPE": 1.0, "HYUNDAI": 1.0, "INTC": 1.0,
+    "INTW": 1.0, "IONQ": 1.0, "IREN": 1.0, "ISRG": 1.0, "JNJ": 1.0, "JP225": 1.0, "KIOXIA": 1.0,
+    "KLAC": 1.0, "KO": 1.0, "KORU": 1.0, "KR200": 1.0, "LRCX": 1.0, "LUNR": 1.0, "LYTE": 1.0,
+    "MARA": 1.0, "META": 1.0, "MINIMAX": 1.0, "MOONSHOT": 1.0, "MRK": 1.0, "MRNA": 1.0,
+    "MSTR": 1.0, "MU": 1.0, "MUU": 1.0, "MVLL": 1.0, "NET": 1.0, "NFLX": 1.0, "NOW": 1.0,
+    "NVDL": 1.0, "OKTA": 1.0, "ON": 1.0, "ONDS": 1.0, "ORCL": 1.0, "OSCR": 1.0, "OUST": 1.0,
+    "PENG": 1.0, "PLTR": 1.0, "POET": 1.0, "POPMART": 1.0, "PURR": 1.0, "PYPL": 1.0, "QNT": 1.0,
+    "QQQ": 1.0, "RAM": 1.0, "RDDT": 1.0, "RDW": 1.0, "RIOT": 1.0, "RIVN": 1.0, "ROK": 1.0,
+    "SAMSUNG": 1.0, "SHAZ": 1.0, "SHEIN": 1.0, "SHOP": 1.0, "SIMO": 1.0, "SKDD": 1.0, "SKHY": 1.0,
+    "SKHYNIX": 1.0, "SKUU": 1.0, "SMCI": 1.0, "SMH": 1.0, "SNDK": 1.0, "SNOW": 1.0, "SNXX": 1.0,
+    "SOFTBANK": 1.0, "SONY": 1.0, "SOXS": 1.0, "SPCH": 1.0, "SPY": 1.0, "SQQQ": 1.0, "STRC": 1.0,
+    "TER": 1.0, "TMF": 1.0, "TQQQ": 1.0, "TSEM": 1.0, "TSLA": 1.0, "TSLL": 1.0, "TSM": 1.0,
+    "TTMI": 1.0, "TTWO": 1.0, "TWLO": 1.0, "UNH": 1.0, "UNITREE": 1.0, "US100": 1.0, "US500": 1.0,
+    "UVXY": 1.0, "WEN": 1.0, "WMT": 1.0, "XBI": 1.0, "XIAOMI": 1.0, "XOM": 1.0, "ZHIPU": 1.0,
+    "ZHONGJI": 1.0, "ZM": 1.0,
 }  # fmt: skip
 
 # A pre-cutover OKX bar converted by contract size must land within this factor of
@@ -76,19 +97,68 @@ class OkxVolumeUnitError(BarVolumeUnitError):
     """A stored OKX derivative bar needs a contract-size conversion that cannot be made."""
 
 
-def okx_trade_base_size(instrument_id: str, venue_size: Decimal) -> Decimal:
+def _parse_positive_contract_decimal(raw: object, label: str, field: str) -> Decimal:
+    if not isinstance(raw, str) or not raw.strip():
+        raise OkxVolumeUnitError(f"OKX instrument {label!r} is missing positive {field}: {raw!r}")
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise OkxVolumeUnitError(
+            f"OKX instrument {label!r} has unparseable {field}={raw!r}"
+        ) from exc
+    if not value.is_finite() or value <= 0:
+        raise OkxVolumeUnitError(
+            f"OKX instrument {label!r} has non-positive or non-finite {field}={raw!r}"
+        )
+    return value
+
+
+def okx_swap_contract_size_from_instrument(instrument_row: Mapping[str, object]) -> Decimal:
+    """Return base units per contract (``ctVal * ctMult``) from an OKX ``/public/instruments`` row.
+
+    Raises:
+        OkxVolumeUnitError: If the instrument is not a linear USDT-margined contract or lacks
+            finite positive ``ctVal`` and ``ctMult`` fields.
+    """
+    raw_inst_id = instrument_row.get("instId")
+    label = raw_inst_id if isinstance(raw_inst_id, str) and raw_inst_id else "<unknown>"
+    ct_type = instrument_row.get("ctType")
+    if ct_type != "linear":
+        raise OkxVolumeUnitError(
+            f"OKX instrument {label!r} has ctType={ct_type!r}; only linear USDT contracts are "
+            "supported"
+        )
+    settle_ccy = instrument_row.get("settleCcy")
+    if settle_ccy != "USDT":
+        raise OkxVolumeUnitError(
+            f"OKX instrument {label!r} has settleCcy={settle_ccy!r}; only USDT-margined contracts "
+            "are supported"
+        )
+    ct_val = _parse_positive_contract_decimal(instrument_row.get("ctVal"), label, "ctVal")
+    ct_mult = _parse_positive_contract_decimal(instrument_row.get("ctMult"), label, "ctMult")
+    return ct_val * ct_mult
+
+
+def okx_trade_base_size(
+    instrument_id: str,
+    venue_size: Decimal,
+    *,
+    contract_size: Decimal | None = None,
+) -> Decimal:
     """Return an OKX trade print's size in BASE-currency units.
 
     OKX trade ``sz`` (WebSocket ``trades`` and REST ``history-trades``) is base currency for
     SPOT and the number of CONTRACTS for SWAP/FUTURES. This is the one place a trade print
     is converted, so every bar built from trades (engine fold, shared producer, tick replay)
     carries the same base-unit volume as an OKX candle's ``volCcy``
-    (``okx_candle_base_volume``). The conversion is exact: ``Decimal`` size times ``ctVal``.
+    (``okx_candle_base_volume``). The conversion is exact: ``Decimal`` size times ``ctVal``
+    (or an explicit ``contract_size`` resolved from OKX ``ctVal * ctMult``).
 
     Raises:
         ValueError: The prefix is not a known OKX instrument prefix.
-        OkxVolumeUnitError: A SWAP/FUTURES instrument is not a USDT-margined coin with an
-            ``OKX_CONTRACT_SIZE_BY_SYMBOL`` row.
+        OkxVolumeUnitError: A SWAP/FUTURES instrument is not USDT-margined, has an invalid
+            ``contract_size``, or has neither an ``OKX_CONTRACT_SIZE_BY_SYMBOL`` row nor an
+            explicit ``contract_size``.
     """
     prefix, _, native = instrument_id.partition(":")
     if prefix not in INSTRUMENT_PREFIX_MAP:
@@ -99,7 +169,19 @@ def okx_trade_base_size(instrument_id: str, venue_size: Decimal) -> Decimal:
     if INSTRUMENT_PREFIX_MAP[prefix] == INST_TYPE_SPOT:
         return venue_size
     coin, _, rest = native.partition("-")
-    if coin not in OKX_CONTRACT_SIZE_BY_SYMBOL or rest.split("-", 1)[0] != "USDT":
+    if rest.split("-", 1)[0] != "USDT":
+        raise OkxVolumeUnitError(
+            f"No contract size for {instrument_id!r}: OKX_CONTRACT_SIZE_BY_SYMBOL covers "
+            "USDT-margined coins only; add a measured row before trading this instrument"
+        )
+    if contract_size is not None:
+        if not contract_size.is_finite() or contract_size <= 0:
+            raise OkxVolumeUnitError(
+                f"Invalid contract size {contract_size!r} for {instrument_id!r}: must be finite "
+                "and positive"
+            )
+        return venue_size * contract_size
+    if coin not in OKX_CONTRACT_SIZE_BY_SYMBOL:
         raise OkxVolumeUnitError(
             f"No contract size for {instrument_id!r}: OKX_CONTRACT_SIZE_BY_SYMBOL covers "
             "USDT-margined coins only; add a measured row before trading this instrument"
