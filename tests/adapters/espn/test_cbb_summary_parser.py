@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 from rivus.adapters.espn.constant import ESPN_NFL_MAX_PLAYS_PER_PAYLOAD
 from rivus.adapters.espn.nfl_summary_parser import (
     CBB_LIVE_MIN_PLAYS_DENOMINATOR,
+    MAX_CBB_LIVE_RETROACTIVE_EDIT_FRACTION,
     MAX_CBB_RETROACTIVE_EDIT_FRACTION,
     MAX_WALLCLOCK_SKEW,
     _skew_valid_keep_mask,
@@ -725,17 +726,18 @@ def test_cbb_clock_reset_dip_drops_only_dip_play_without_cascading() -> None:
 
 
 def test_cbb_live_partial_prefix_floors_denominator_and_still_rejects_corruption() -> None:
-    """In-progress (completed=False) games floor the denominator at 200 plays so early partial
-    prefixes tolerate up to 10 retroactive edits, while completed games keep the strict 5% cap
-    and genuinely corrupted feeds fail loudly whether completed or live."""
+    """In-progress (completed=False) games floor the denominator at 200 plays while also enforcing
+    a 25% relative cap on the observed prefix so early live edits pass without accepting heavily
+    corrupted small prefixes; completed games keep the strict 5% cap."""
     assert CBB_LIVE_MIN_PLAYS_DENOMINATOR == 200
+    assert MAX_CBB_LIVE_RETROACTIVE_EDIT_FRACTION == pytest.approx(0.25)
     t0 = datetime(2026, 12, 29, 4, 0, 0, tzinfo=_UTC)
 
     def _build_plays(total: int, retro_indices: set[int]) -> list[EspnPlay]:
         out: list[EspnPlay] = []
         for idx in range(total):
             wc = (
-                t0 + timedelta(hours=3, seconds=idx)
+                t0 + timedelta(hours=12) - timedelta(seconds=idx * 120)
                 if idx in retro_indices
                 else t0 + timedelta(seconds=idx * 20)
             )
@@ -750,7 +752,7 @@ def test_cbb_live_partial_prefix_floors_denominator_and_still_rejects_corruption
             )
         return out
 
-    # Early partial prefix: 2 edits in 15 plays (13.3% > 5%, but 2/200 = 1.0% <= 5%).
+    # Realistic early partial prefixes pass live: 2/15 (13.3%) and 3/50 (6.0%).
     early_15 = _build_plays(15, {3, 4})
     live_rows = parse_nfl_summary(
         _cbb_summary(early_15, completed=False), GamestateParserKey.CBB_PLAYS
@@ -760,11 +762,36 @@ def test_cbb_live_partial_prefix_floors_denominator_and_still_rejects_corruption
     for prev, nxt in zip(live_rows, live_rows[1:], strict=False):
         assert nxt.wallclock >= prev.wallclock
 
+    early_50 = _build_plays(50, {5, 18, 32})
+    assert (
+        len(
+            parse_nfl_summary(_cbb_summary(early_50, completed=False), GamestateParserKey.CBB_PLAYS)
+        )
+        == 47
+    )
+
     # Same 15-play feed marked completed=True enforces exact 5% cap and rejects.
     with pytest.raises(ValueError, match="retroactive-edit plays"):
         parse_nfl_summary(_cbb_summary(early_15, completed=True), GamestateParserKey.CBB_PLAYS)
 
-    # Boundary at live floor (200 * 0.05 = 10 allowed, 11 rejected on total=50).
+    # Small corrupted live prefixes (dropped <= 10 but high fraction) fail closed.
+    for total, bad_count in ((11, 10), (10, 9), (12, 10), (20, 10), (2, 1), (39, 10)):
+        corrupted_small = _build_plays(total, set(range(bad_count)))
+        with pytest.raises(ValueError, match="retroactive-edit plays"):
+            parse_nfl_summary(
+                _cbb_summary(corrupted_small, completed=False), GamestateParserKey.CBB_PLAYS
+            )
+
+    # Exact boundaries: 10/40 (25.0% <= 25%, 10/200 = 5.0%) passes; 10/50 passes; 11/50 rejects.
+    live_10_of_40 = _build_plays(40, set(range(10)))
+    assert (
+        len(
+            parse_nfl_summary(
+                _cbb_summary(live_10_of_40, completed=False), GamestateParserKey.CBB_PLAYS
+            )
+        )
+        == 30
+    )
     live_10 = _build_plays(50, set(range(10)))
     assert (
         len(parse_nfl_summary(_cbb_summary(live_10, completed=False), GamestateParserKey.CBB_PLAYS))
@@ -790,11 +817,158 @@ def test_cbb_live_partial_prefix_floors_denominator_and_still_rejects_corruption
             )
 
 
-def _bruteforce_max_skew_valid_len(offsets: list[int], max_skew_s: int) -> int:
+def test_cbb_tie_breaking_preserves_earlier_normal_plays_and_live_boxscore_monotonicity() -> None:
+    """On equal-length optimal subsequences, tie-breaking must keep earlier normal plays rather
+    than dropping them for later downward dips, preventing live boxscore counter regressions."""
+    t0 = datetime(2026, 12, 29, 4, 0, 0, tzinfo=_UTC)
+
+    # Completed 25-play game: [0 (made FG), -100 (dip), 10, 20, ..., 230].
+    plays_single_tie: list[EspnPlay] = [
+        _box_play(
+            t0.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            (1, "19:50"),
+            (2, 0),
+            team_id="150",
+            type_text="LayUpShot",
+            shooting=True,
+            scoring=True,
+            points_attempted=2,
+            score_value=2,
+        ),
+        _box_play(
+            (t0 - timedelta(seconds=100)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            (1, "19:45"),
+            (2, 0),
+            team_id="251",
+            type_text="Defensive Rebound",
+        ),
+    ]
+    for idx in range(2, 25):
+        wc = t0 + timedelta(seconds=(idx - 1) * 10)
+        rem = 1180 - idx * 10
+        plays_single_tie.append(
+            _box_play(
+                wc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                (1, f"{rem // 60}:{rem % 60:02d}"),
+                (2, 0),
+                team_id="150",
+                type_text="Timeout",
+            )
+        )
+
+    rows = parse_nfl_summary(
+        _cbb_summary_with_teams(plays_single_tie, completed=True), GamestateParserKey.CBB_PLAYS
+    )
+    assert len(rows) == 24
+    assert rows[0].sequence == 1
+    assert rows[0].home_fgm == 1
+    assert 2 not in {r.sequence for r in rows}
+    assert rows[1].away_dreb == 1
+
+    # Equal-sized multi-play dip tie: [0, 10, -200, -190, 20, 30, ..., 410] keeps opening plays.
+    offsets_multi_tie = [0, 10, -200, -190, *[20 + 10 * i for i in range(40)]]
+    multi_plays = [
+        _play(
+            (t0 + timedelta(seconds=off)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            (1, f"{(1200 - idx * 10) // 60}:{(1200 - idx * 10) % 60:02d}"),
+            (idx, 0),
+        )
+        for idx, off in enumerate(offsets_multi_tie)
+    ]
+    multi_rows = parse_nfl_summary(
+        _cbb_summary(multi_plays, completed=True), GamestateParserKey.CBB_PLAYS
+    )
+    kept_multi = [r.sequence for r in multi_rows]
+    assert kept_multi[:2] == [1, 2]
+    assert 3 not in kept_multi and 4 not in kept_multi
+
+    # Live prefix monotonicity across polls: [p1(0, FG), p2..p4] -> +dip(-100) -> +p6(40).
+    live_base = [
+        plays_single_tie[0],
+        *[
+            _box_play(
+                (t0 + timedelta(seconds=10 * k)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                (1, f"19:{40 - 5 * k:02d}"),
+                (2, 0),
+                team_id="150",
+                type_text="Timeout",
+            )
+            for k in (1, 2, 3)
+        ],
+    ]
+    live_with_dip = [*live_base, plays_single_tie[1]]
+    live_after_dip = [
+        *live_with_dip,
+        _box_play(
+            (t0 + timedelta(seconds=40)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            (1, "19:15"),
+            (2, 0),
+            team_id="150",
+            type_text="Timeout",
+        ),
+    ]
+    for poll_plays, expected_len in ((live_base, 4), (live_with_dip, 4), (live_after_dip, 5)):
+        poll_rows = parse_nfl_summary(
+            _cbb_summary_with_teams(poll_plays, completed=False), GamestateParserKey.CBB_PLAYS
+        )
+        assert len(poll_rows) == expected_len
+        assert poll_rows[0].sequence == 1
+        assert poll_rows[-1].home_fgm == 1
+
+    # Direct mask tie check on minimal growing prefix [0] -> [0, -100] -> [0, -100, 10].
+    assert _skew_valid_keep_mask([t0, t0 - timedelta(seconds=100)], MAX_WALLCLOCK_SKEW) == [
+        True,
+        False,
+    ]
+    assert _skew_valid_keep_mask(
+        [t0, t0 - timedelta(seconds=100), t0 + timedelta(seconds=10)], MAX_WALLCLOCK_SKEW
+    ) == [True, False, True]
+
+
+def test_cbb_extreme_timestamps_and_negative_max_skew() -> None:
+    """Timestamps near datetime.max / datetime.min must never raise OverflowError, and negative
+    max_skew must fail loudly with ValueError."""
+    # Valid ISO timestamp within 60s of datetime.max as a retroactive spike in a 50-play game.
+    t0 = datetime(2026, 12, 29, 4, 0, 0, tzinfo=_UTC)
+    plays = [
+        _play(
+            "9999-12-31T23:59:30Z"
+            if idx == 10
+            else (t0 + timedelta(seconds=idx * 15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            (1, f"{(1200 - idx * 15) // 60}:{(1200 - idx * 15) % 60:02d}"),
+            (idx, 0),
+        )
+        for idx in range(50)
+    ]
+    rows = parse_nfl_summary(_cbb_summary(plays, completed=True), GamestateParserKey.CBB_PLAYS)
+    assert len(rows) == 49
+    assert 11 not in {r.sequence for r in rows}
+
+    # Timestamps near datetime.max and datetime.min directly in _skew_valid_keep_mask.
+    near_max = [
+        datetime(9999, 12, 31, 23, 59, 0, tzinfo=_UTC),
+        datetime(9999, 12, 31, 23, 59, 30, tzinfo=_UTC),
+    ]
+    assert _skew_valid_keep_mask(near_max, MAX_WALLCLOCK_SKEW) == [True, True]
+    near_min = [
+        datetime(1, 1, 1, 0, 0, 30, tzinfo=_UTC),
+        datetime(1, 1, 1, 0, 5, 0, tzinfo=_UTC),
+    ]
+    assert _skew_valid_keep_mask(near_min, MAX_WALLCLOCK_SKEW) == [True, True]
+
+    # Negative max_skew fails loudly even on empty or single-element inputs.
+    for sample in ([], [t0], [t0, t0 + timedelta(seconds=10)]):
+        with pytest.raises(ValueError, match="max_skew must be non-negative"):
+            _skew_valid_keep_mask(sample, timedelta(seconds=-1))
+
+
+def _bruteforce_lex_first_skew_valid_mask(offsets: list[int], max_skew_s: int) -> list[bool]:
     n = len(offsets)
-    best = 0
+    best_len = 0
+    best_keep = [False] * n
     for mask in range(1, 1 << n):
-        if mask.bit_count() <= best:
+        count = mask.bit_count()
+        if count < best_len:
             continue
         running_max = -(10**9)
         valid = True
@@ -807,9 +981,13 @@ def _bruteforce_max_skew_valid_len(offsets: list[int], max_skew_s: int) -> int:
             elif running_max - val > max_skew_s:
                 valid = False
                 break
-        if valid:
-            best = mask.bit_count()
-    return best
+        if not valid:
+            continue
+        candidate = [bool(mask & (1 << idx)) for idx in range(n)]
+        if count > best_len or candidate > best_keep:
+            best_len = count
+            best_keep = candidate
+    return best_keep
 
 
 @settings(max_examples=200, deadline=None)
@@ -817,12 +995,12 @@ def _bruteforce_max_skew_valid_len(offsets: list[int], max_skew_s: int) -> int:
     offsets=st.lists(st.integers(min_value=0, max_value=300), min_size=0, max_size=11),
 )
 def test_skew_valid_keep_mask_matches_exact_bruteforce_oracle(offsets: list[int]) -> None:
-    """Property check: _skew_valid_keep_mask always returns a skew-valid subsequence whose size
-    equals the exact global optimum (including non-transitive chains and duplicate timestamps)."""
+    """Property check: _skew_valid_keep_mask always returns the exact lexicographically first
+    maximum-length skew-valid subsequence (including non-transitive chains and ties)."""
     t0 = datetime(2026, 12, 29, 4, 0, 0, tzinfo=_UTC)
     wallclocks = [t0 + timedelta(seconds=off) for off in offsets]
     keep = _skew_valid_keep_mask(wallclocks, MAX_WALLCLOCK_SKEW)
-    assert len(keep) == len(wallclocks)
+    assert keep == _bruteforce_lex_first_skew_valid_mask(offsets, 60)
 
     kept_wcs = [wc for wc, flag in zip(wallclocks, keep, strict=True) if flag]
     if kept_wcs:
@@ -831,7 +1009,6 @@ def test_skew_valid_keep_mask_matches_exact_bruteforce_oracle(offsets: list[int]
             if wc > running_max:
                 running_max = wc
             assert running_max - wc <= MAX_WALLCLOCK_SKEW
-    assert len(kept_wcs) == _bruteforce_max_skew_valid_len(offsets, 60)
 
 
 def test_skew_valid_keep_mask_performance_on_large_play_count() -> None:

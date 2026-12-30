@@ -83,8 +83,10 @@ _CBB_HALF_SECONDS = 1200
 _CBB_OT_SECONDS = 300
 MAX_CBB_RETROACTIVE_EDIT_FRACTION = 0.05
 # Floor the live (not-completed) denominator so early partial-game prefixes with a few
-# scorekeeper edits do not trip the 5% cap calibrated on full games (~450-550 plays).
+# scorekeeper edits do not trip the 5% cap calibrated on full games (~450-550 plays),
+# while still capping the dropped share of the observed prefix so corrupted feeds fail closed.
 CBB_LIVE_MIN_PLAYS_DENOMINATOR = 200
+MAX_CBB_LIVE_RETROACTIVE_EDIT_FRACTION = 0.25
 _CBB_EXACT_TURNOVER_TYPES: frozenset[str] = frozenset(
     {
         "traveling",
@@ -1178,49 +1180,57 @@ def _skew_valid_keep_mask(
     wallclocks: list[datetime],
     max_skew: timedelta,
 ) -> list[bool]:
-    """Return a keep-mask for a maximum-length skew-valid subsequence in ``O(n log n)``.
+    """Return the lexicographically first maximum-length skew-valid keep-mask in ``O(n log n)``.
 
     A subsequence ``S`` is skew-valid iff ``wallclocks[i] - wallclocks[j] <= max_skew`` for all
     ``i < j`` in ``S`` (equivalently every kept play is within ``max_skew`` of the running max).
-    Exact minimum-drop selection avoids cascading false positives from isolated clock-reset dips.
+    Exact minimum-drop selection avoids cascading false positives from isolated clock-reset dips,
+    and forward reconstruction preserves earlier normal plays on equal-length ties.
     """
+    if max_skew < timedelta(0):
+        raise ValueError(f"max_skew must be non-negative, got {max_skew}")
     n = len(wallclocks)
     if n <= 1:
         return [True] * n
     unique = sorted(set(wallclocks))
+    if unique[-1] - unique[0] <= max_skew:
+        return [True] * n
     m = len(unique)
-    rank_of = {wc: idx for idx, wc in enumerate(unique, 1)}
-    ranks = [rank_of[wc] for wc in wallclocks]
-    hi_ranks = [bisect.bisect_right(unique, wc + max_skew) for wc in wallclocks]
+    rev_rank_of = {wc: m - idx for idx, wc in enumerate(unique)}
+    rev_ranks = [rev_rank_of[wc] for wc in wallclocks]
+    min_safe = datetime.min.replace(tzinfo=unique[0].tzinfo) + max_skew
+    hi_rev_ranks = [
+        m if wc < min_safe else m - bisect.bisect_left(unique, wc - max_skew) for wc in wallclocks
+    ]
 
     bit = _RankFenwick(m)
     removed = [0] * n
     cur_len = 0
-    for idx in range(n):
-        cnt_le = bit.prefix_sum(hi_ranks[idx])
+    for idx in range(n - 1, -1, -1):
+        cnt_le = bit.prefix_sum(hi_rev_ranks[idx])
         if cnt_le < cur_len:
             r_y = bit.kth(cnt_le + 1)
             bit.add(r_y, -1)
             removed[idx] = r_y
         else:
             cur_len += 1
-        bit.add(ranks[idx], 1)
+        bit.add(rev_ranks[idx], 1)
 
     keep = [False] * n
     rem = cur_len
-    upper_rank = m
-    for idx in range(n - 1, -1, -1):
-        r_x = ranks[idx]
+    upper_rev_rank = m
+    for idx in range(n):
+        r_x = rev_ranks[idx]
         bit.add(r_x, -1)
         r_y = removed[idx]
         if r_y != 0:
             bit.add(r_y, 1)
-        if r_x <= upper_rank:
-            next_upper = min(upper_rank, hi_ranks[idx])
+        if r_x <= upper_rev_rank:
+            next_upper = min(upper_rev_rank, hi_rev_ranks[idx])
             if bit.prefix_sum(next_upper) >= rem - 1:
                 keep[idx] = True
                 rem -= 1
-                upper_rank = next_upper
+                upper_rev_rank = next_upper
                 if rem == 0:
                     break
     return keep
@@ -1251,8 +1261,15 @@ def _timed_cbb_rows(
     keep = _skew_valid_keep_mask([row.wallclock for row, _ in raw_entries], MAX_WALLCLOCK_SKEW)
     is_retro = [not flag for flag in keep]
     dropped = sum(1 for flag in is_retro if flag)
-    denom = total if completed else max(total, CBB_LIVE_MIN_PLAYS_DENOMINATOR)
-    if dropped == total or dropped / denom > MAX_CBB_RETROACTIVE_EDIT_FRACTION:
+    exceeds_cap = (
+        dropped / total > MAX_CBB_RETROACTIVE_EDIT_FRACTION
+        if completed
+        else (
+            dropped / max(total, CBB_LIVE_MIN_PLAYS_DENOMINATOR) > MAX_CBB_RETROACTIVE_EDIT_FRACTION
+            or dropped / total > MAX_CBB_LIVE_RETROACTIVE_EDIT_FRACTION
+        )
+    )
+    if exceeds_cap:
         raise ValueError(
             f"CBB summary has {dropped}/{total} retroactive-edit plays "
             f"(max fraction {MAX_CBB_RETROACTIVE_EDIT_FRACTION:.2f})"
