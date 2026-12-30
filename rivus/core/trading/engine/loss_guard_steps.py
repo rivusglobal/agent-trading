@@ -22,6 +22,11 @@ from rivus.core.market_data.bars.bar_builder import Bar
 from rivus.core.trading.engine.account_comparison import closable_position_quantity
 from rivus.core.trading.engine.constant import LOSS_LIMIT_ORDER_ID_PREFIX
 from rivus.core.trading.engine.orders.errors import OrderCancelHeldError
+from rivus.core.trading.engine.orders.loss_guard_fence import (
+    LOSS_GUARD_SYNC_REQUIRED_ENV,
+    LossGuardSyncPort,
+    LossGuardSyncUnavailableError,
+)
 from rivus.core.trading.engine.risk.pre_trade_limits import (
     PreTradeLimits,
     default_pre_trade_limits,
@@ -77,6 +82,8 @@ class LossGuardState:
     #: Live bot restarted without its saved loss-limit record: opens no new positions; strategy
     #: may still close existing open positions until the owner stops it or confirms.
     close_only: bool = False
+    #: True once this state was durably acknowledged by the server sync channel.
+    server_synced: bool = False
 
     @property
     def stop(self) -> Optional[LossStop]:
@@ -94,6 +101,7 @@ class LossGuardState:
             "closing": dict(self.closing),
             "run": self.run,
             "close_only": self.close_only,
+            "server_synced": self.server_synced,
         }
 
     @classmethod
@@ -108,6 +116,7 @@ class LossGuardState:
             closing=_owed(data["closing"]),
             run=None if data["run"] is None else str(data["run"]),
             close_only=data.get("close_only") is True,
+            server_synced=data.get("server_synced") is True,
         )
 
 
@@ -197,6 +206,11 @@ class EngineLossGuardSteps(TradingEngineState):
     _loss_closes: tuple[dict[str, str], ...] = ()
     #: ``{instrument: limit name}``: owed closes whose failure the owner was already told.
     _loss_failed: Mapping[str, str] = MappingProxyType({})
+    _loss_sync: Optional[LossGuardSyncPort] = None
+
+    def bind_loss_guard_sync(self, sync: Optional[LossGuardSyncPort]) -> None:
+        """Attach the parent persistence link used to sync loss-limit state."""
+        self._loss_sync = sync
 
     @property
     def loss_closes(self) -> list[dict[str, str]]:
@@ -309,11 +323,23 @@ class EngineLossGuardSteps(TradingEngineState):
             or bool(self._loss_state.closing)
         )
 
-    def recover_loss_guard(self, store: "StateStore") -> None:
+    def recover_loss_guard(
+        self,
+        store: "StateStore",
+        *,
+        sync: Optional[LossGuardSyncPort] = None,
+    ) -> None:
         """Take up the limits where the last process left them, or refuse to run.
 
         A missing or damaged record would hand a stopped bot a fresh limit.
         """
+        if sync is not None:
+            self._loss_sync = sync
+        sync_required = bool((read_process_env(LOSS_GUARD_SYNC_REQUIRED_ENV) or "").strip())
+        if sync_required and has_loss_limit(self._config.limits) and self._loss_sync is None:
+            raise LossGuardSyncUnavailableError(
+                "loss-guard server sync is required for this run, but no sync port is bound"
+            )
         run = _current_run()
         saved = store.recover_loss_guard_state()
         restored = None
@@ -322,16 +348,21 @@ class EngineLossGuardSteps(TradingEngineState):
                 restored = LossGuardState.from_dict(saved)
             except (KeyError, TypeError, ValueError, ArithmeticError) as error:
                 raise StateCorruptionError(_LOST_STATE.format("cannot be read")) from error
-        if restored is not None and restored.run == run:
+        live_close_only = bool(read_process_env(LOSS_GUARD_LIVE_CLOSE_ONLY_ENV))
+        same_run = restored is not None and restored.run == run
+        if same_run and restored is not None:
+            if live_close_only and not restored.server_synced:
+                self._enter_live_close_only(run, store)
+                return
+            if sync_required and has_loss_limit(self._config.limits) and not restored.server_synced:
+                raise StateCorruptionError(_LOST_STATE.format("was not saved to the server"))
             self._loss_state = restored
             self._exchange.set_close_only(self._loss_state.close_only)
             return
         # Another run's record says nothing about this one; only the server's word does then.
         another_run = restored is not None
-        if read_process_env(LOSS_GUARD_LIVE_CLOSE_ONLY_ENV):
-            self._loss_state = LossGuardState(run=run, close_only=True)
-            self._exchange.set_close_only(True)
-            store.save_loss_guard_state(self._loss_state.to_dict())
+        if live_close_only:
+            self._enter_live_close_only(run, store)
             return
         if read_process_env(LOSS_GUARD_RAN_ENV) or (
             not another_run and store.loss_guard_was_saved()
@@ -339,9 +370,33 @@ class EngineLossGuardSteps(TradingEngineState):
             raise StateCorruptionError(_LOST_STATE.format("is missing"))
         self._loss_state.run = run
         if has_loss_limit(self._config.limits):
+            if self._loss_sync is not None:
+                self._sync_loss_state_strict()
             store.save_loss_guard_state(self._loss_state.to_dict())
 
+    def _enter_live_close_only(self, run: Optional[str], store: "StateStore") -> None:
+        self._loss_state = LossGuardState(run=run, close_only=True)
+        self._exchange.set_close_only(True)
+        store.save_loss_guard_state(self._loss_state.to_dict())
+
+    def _sync_loss_state_strict(self) -> None:
+        """Initial startup push: raises ``LossGuardSyncUnavailableError`` on failure."""
+        if self._loss_sync is None:
+            return
+        payload = {**self._loss_state.to_dict(), "server_synced": True}
+        self._loss_sync.persist(payload)
+        self._loss_state.server_synced = True
+
     def _persist_loss_state(self) -> None:
+        if self._loss_sync is not None:
+            payload = {**self._loss_state.to_dict(), "server_synced": True}
+            try:
+                self._loss_sync.persist(payload)
+            except LossGuardSyncUnavailableError as exc:
+                self._loss_state.server_synced = False
+                logger.exception("loss_guard_state_sync_failed", extra={"reason": str(exc)})
+            else:
+                self._loss_state.server_synced = True
         if self._state:
             self._state.save_loss_guard_state(self._loss_state.to_dict())
 

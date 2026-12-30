@@ -36,6 +36,10 @@ from rivus.core.trading.engine.loss_guard_steps import (
     LossStop,
 )
 from rivus.core.trading.engine.orders.errors import OrderCancelHeldError
+from rivus.core.trading.engine.orders.loss_guard_fence import (
+    LOSS_GUARD_SYNC_REQUIRED_ENV,
+    LossGuardSyncUnavailableError,
+)
 from rivus.core.trading.engine.orders.stop_types import StopFillModel, StopFillRequest
 from rivus.core.trading.engine.orders.types import SubmitOrder
 from rivus.core.trading.engine.risk.pre_trade_limits import (
@@ -1108,3 +1112,92 @@ def test_loss_limit_close_fires_after_crash_between_pending_orders_and_wal(
         assert restarted.trades[0].reason == TRADE_LOSS_REASON
         pos = restarted._tracker.portfolio.get_position(_BTC)
         assert pos is None or pos.is_flat
+
+
+def test_uncertified_timer_copied_file_cannot_bypass_live_close_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timer-copied on-disk loss record without server_synced=True cannot defeat close_only."""
+    monkeypatch.setenv("RIVUS_ENGINE_ID", "live-run-timer")
+    monkeypatch.setenv(LOSS_GUARD_LIVE_CLOSE_ONLY_ENV, "1")
+    with StateManager(tmp_path / "timer-disk") as store:
+        store.save_loss_guard_state(
+            LossGuardState(run="live-run-timer", close_only=False, server_synced=False).to_dict()
+        )
+        engine = _engine({_day(0): "100"}, max_trade_loss_pct="0.1")
+        engine.recover_loss_guard(store)
+        assert engine.loss_limits_record_lost is True
+        assert _run(engine, [_bar(_day(0), 100), _bar(_day(1), 100)]) == []
+
+
+def test_recover_loss_guard_requires_sync_and_fails_startup_on_initial_sync_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When server sync is required, missing sync or failed initial sync refuses startup."""
+    monkeypatch.setenv("RIVUS_ENGINE_ID", "live-synced-1")
+    monkeypatch.setenv(LOSS_GUARD_SYNC_REQUIRED_ENV, "1")
+
+    with StateManager(tmp_path / "no-sync") as store:
+        engine = _engine({_day(0): "100"}, max_trade_loss_pct="0.1")
+        with pytest.raises(LossGuardSyncUnavailableError):
+            engine.recover_loss_guard(store)
+
+    failing_sync = MagicMock()
+    failing_sync.persist.side_effect = LossGuardSyncUnavailableError("server down")
+    with StateManager(tmp_path / "fail-init") as store:
+        engine = _engine({_day(0): "100"}, max_trade_loss_pct="0.1")
+        with pytest.raises(LossGuardSyncUnavailableError, match="server down"):
+            engine.recover_loss_guard(store, sync=failing_sync)
+        assert store.recover_loss_guard_state() is None
+
+    # Uncertified local file on restart is refused when server sync is required.
+    ok_sync = MagicMock()
+    with StateManager(tmp_path / "uncertified") as store:
+        store.save_loss_guard_state(
+            LossGuardState(run="live-synced-1", server_synced=False).to_dict()
+        )
+        engine = _engine({_day(0): "100"}, max_trade_loss_pct="0.1")
+        with pytest.raises(StateCorruptionError, match="was not saved to the server"):
+            engine.recover_loss_guard(store, sync=ok_sync)
+
+    # Certified initial start persists server_synced=True and restarts cleanly.
+    with StateManager(tmp_path / "certified") as store:
+        engine = _engine({_day(0): "100"}, max_trade_loss_pct="0.1")
+        engine.recover_loss_guard(store, sync=ok_sync)
+        assert engine.loss_guard_state()["server_synced"] is True
+        ok_sync.persist.assert_called_once()
+        restarted = _engine({_day(0): "100"}, max_trade_loss_pct="0.1")
+        restarted.recover_loss_guard(store, sync=ok_sync)
+        assert restarted.loss_guard_state()["server_synced"] is True
+
+
+def test_loss_guard_sync_failure_on_step_does_not_block_loss_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If server sync fails when a limit triggers, the reduce-only loss close still executes."""
+    monkeypatch.setenv("RIVUS_ENGINE_ID", "live-outage-close")
+    sync = MagicMock()
+    with StateManager(tmp_path / "outage") as store:
+        limits = pre_trade_limits_from_dict(
+            {**default_pre_trade_limits().to_dict(), "max_trade_loss_pct": "0.1"}
+        )
+        engine = TradingEngine(
+            strategy=_Targets({_day(0): "100"}, timedelta(days=1)),
+            execution_adapter=SimulatedAdapter(
+                SimulatedFillSettings(fees_maker_bps=0.0, fees_taker_bps=0.0, slippage_bps=0.0)
+            ),
+            config=EngineConfig(
+                initial_capital=Decimal("100000"),
+                primary_frequency="1d",
+                frequencies=["1d"],
+                limits=limits,
+            ),
+            attachments=EngineAttachments(state_persistence=store),
+        )
+        engine.recover_loss_guard(store, sync=sync)
+        _run(engine, [_bar(_day(0), 100), _bar(_day(1), 100)])
+
+        sync.persist.side_effect = LossGuardSyncUnavailableError("store down")
+        trades = _run(engine, [_bar(_day(2), 85, low=80)])
+        assert trades[-1] == (Decimal("-100"), Decimal("85"), TRADE_LOSS_REASON)
+        assert engine.loss_guard_state()["server_synced"] is False

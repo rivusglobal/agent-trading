@@ -197,6 +197,10 @@ class OrderDeclineReason(StrEnum):
     # unreadable at the send. New risk is refused (a reduce-only order is never); nothing was
     # sent and the next bar retries.
     ENGINE_LEASE_UNPROVEN = "engine_lease_unproven"
+    # Live: the current loss-limit state could not be durably saved to the parent before sending,
+    # or the loss-guard state blocks new risk. Nothing was sent; the entry is released and never
+    # retried stale. Reduce-only exits are never blocked here.
+    LOSS_GUARD_STATE_UNSAVED = "loss_guard_state_unsaved"
     # Live, engine-signed venue: the order would take the account's gross exposure above the
     # strategy's ``max_gross_leverage`` times the account's own fresh equity. Declined whole,
     # never clipped: nothing was sent.
