@@ -37,7 +37,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
-from typing import Any, Sequence
+from typing import Any, Final, Sequence
 
 from rivus.adapters.polymarket.game_markets.bounded_json_get import (
     bounded_json_get,
@@ -256,6 +256,14 @@ def _record_scoreboard_live_meta(
         )
 
 
+_RETIRE_LISTENER_ERRORS: Final[tuple[type[Exception], ...]] = (
+    RuntimeError,
+    ValueError,
+    LookupError,
+    OSError,
+)
+
+
 def _recording_scoreboard_get(
     base_get: JsonGet,
     meta_by_event: dict[str, _ScoreboardLiveMeta],
@@ -418,7 +426,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         for listener in listeners:
             try:
                 listener(instrument_id)
-            except Exception as exc:
+            except _RETIRE_LISTENER_ERRORS as exc:
                 logger.exception(
                     "game_market_retire_listener_failed",
                     extra={
