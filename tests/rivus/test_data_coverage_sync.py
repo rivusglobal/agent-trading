@@ -15,6 +15,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from rivus.adapters.hyperliquid.catalog_seed import (
+    load_hyperliquid_crypto_perp_seed,
+    load_hyperliquid_tokenized_equity_seed,
+)
 from rivus.core.infra.process import env_hook
 from rivus.core.infra.storage.errors import PostgresInfrastructureError
 from rivus.core.market_data.bars import bar_resync, cold_store_sync
@@ -211,6 +215,9 @@ def test_env_flags_default_false_and_enable_on_truthy_values(env_vars: dict[str,
         ("us_equity:AAPL", "1d", DataCoverageKey("us_equity", "AAPL", "1d")),
         ("ashare_equity:600519.SH", "1d", DataCoverageKey("ashare_equity", "600519.SH", "1d")),
         ("okx_perp:BTC-USDT-SWAP", "1h", DataCoverageKey("okx_perp", "BTC-USDT-SWAP", "1h")),
+        ("hyperliquid_perp:io:ANTH", "1h", DataCoverageKey("hyperliquid_perp", "io:ANTH", "1h")),
+        ("hyperliquid_perp:io:OAI", "15m", DataCoverageKey("hyperliquid_perp", "io:OAI", "15m")),
+        ("hyperliquid_perp:BTC", "1h", DataCoverageKey("hyperliquid_perp", "BTC", "1h")),
         ("AAPL", "1d", None),
         (":AAPL", "1d", None),
         ("us_equity:", "1d", None),
@@ -233,6 +240,39 @@ def test_bar_coverage_key_from_instrument_id(
         ("ashare_equity_430047_BJ_1d", None, DataCoverageKey("ashare_equity", "430047.BJ", "1d")),
         ("okx_perp_BTC-USDT-SWAP_15m", None, DataCoverageKey("okx_perp", "BTC-USDT-SWAP", "15m")),
         ("twelve_data_equity_SPY_1d", None, DataCoverageKey("twelve_data_equity", "SPY", "1d")),
+        (
+            "hyperliquid_perp_io_ANTH_1h",
+            None,
+            DataCoverageKey("hyperliquid_perp", "io:ANTH", "1h"),
+        ),
+        (
+            "hyperliquid_perp_io_ANTH_1h",
+            "1h",
+            DataCoverageKey("hyperliquid_perp", "io:ANTH", "1h"),
+        ),
+        (
+            "hyperliquid_perp_io_OAI_1h",
+            "1h",
+            DataCoverageKey("hyperliquid_perp", "io:OAI", "1h"),
+        ),
+        (
+            "hyperliquid_perp_io_OAI_15m",
+            "15m",
+            DataCoverageKey("hyperliquid_perp", "io:OAI", "15m"),
+        ),
+        (
+            "hyperliquid_perp_vntl_OPENAI_1h",
+            None,
+            DataCoverageKey("hyperliquid_perp", "vntl:OPENAI", "1h"),
+        ),
+        ("hyperliquid_perp_BTC_1h", "1h", DataCoverageKey("hyperliquid_perp", "BTC", "1h")),
+        ("hyperliquid_perp_ETH_1d", None, DataCoverageKey("hyperliquid_perp", "ETH", "1d")),
+        ("hyperliquid_perp_kSHIB_1h", "1h", DataCoverageKey("hyperliquid_perp", "kSHIB", "1h")),
+        (
+            "gate_perp_OPENAI_USDT_1h",
+            "1h",
+            DataCoverageKey("gate_perp", "OPENAI_USDT", "1h"),
+        ),
         ("field:roe:AAPL", None, None),
         ("field-checked:tiingo:roe:AAPL", None, None),
         ("field-seed:roe:AAPL", None, None),
@@ -243,6 +283,26 @@ def test_parse_bar_series_key(
     series_key: str, freq: str | None, expected: DataCoverageKey | None
 ) -> None:
     assert parse_bar_series_key(series_key, frequency=freq) == expected
+
+
+def test_hyperliquid_series_key_round_trip_matches_instrument_id() -> None:
+    fetch_ids = [
+        *(entry.fetch_instrument_id for entry in load_hyperliquid_tokenized_equity_seed()),
+        *(entry.fetch_instrument_id for entry in load_hyperliquid_crypto_perp_seed()),
+        "hyperliquid_perp:vntl:OPENAI",
+    ]
+    assert "hyperliquid_perp:io:ANTH" in fetch_ids
+    assert "hyperliquid_perp:io:OAI" in fetch_ids
+    assert "hyperliquid_perp:BTC" in fetch_ids
+    assert "hyperliquid_perp:ETH" in fetch_ids
+
+    for fetch_id in fetch_ids:
+        for freq in ("1d", "4h", "1h", "15m"):
+            expected = bar_coverage_key_from_instrument_id(fetch_id, freq)
+            assert expected is not None
+            series_key = SeriesId(fetch_id, freq).coverage_key
+            assert parse_bar_series_key(series_key, frequency=freq) == expected
+            assert parse_bar_series_key(series_key) == expected
 
 
 @given(
