@@ -386,6 +386,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 self._games.clear()
                 self._tracked_meta.clear()
                 self._pending_kickoffs.clear()
+                self._retire_listeners.clear()
 
     @property
     def is_connected(self) -> bool:
@@ -403,11 +404,13 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
     def add_market_retire_listener(self, listener: Callable[[str], None]) -> None:
         """Call ``listener(instrument_id)`` once when a game market is retired.
 
-        Runs outside ``_games_lock`` after the game leaves ``_games``; a failing listener
-        is logged without aborting retirement or skipping sibling listeners.
+        Duplicate registrations of the same listener are ignored. Runs outside ``_games_lock``
+        after the game leaves ``_games``; a failing listener is logged without aborting
+        retirement or skipping sibling listeners.
         """
         with self._games_lock:
-            self._retire_listeners.append(listener)
+            if listener not in self._retire_listeners:
+                self._retire_listeners.append(listener)
 
     def _notify_retire_listeners(self, instrument_id: str) -> None:
         with self._games_lock:
@@ -545,9 +548,9 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
     ) -> bool:
         instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
         with self._games_lock:
-            tracked = instrument_id in self._games
+            known = instrument_id in self._games or instrument_id in self._retired
             pending = self._pending_kickoffs.get(instrument_id)
-        if tracked or instrument_id in self._retired:
+        if known:
             return False
         if pending is None:
             return True

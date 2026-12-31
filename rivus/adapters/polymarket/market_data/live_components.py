@@ -620,9 +620,10 @@ class _PolymarketLiveHooks:
             return InstrumentActivation.DEFERRED
         # ``runner._data_client`` is assigned after the components are built, so the
         # listener attaches on the first discovered market.
-        if not self._retire_listener_attached:
-            self._runner._data_client.add_market_retire_listener(self._retire_market)
-            self._retire_listener_attached = True
+        with self._fee_state_lock:
+            if not self._retire_listener_attached:
+                self._runner._data_client.add_market_retire_listener(self._retire_market)
+                self._retire_listener_attached = True
         # Protected before the adapter can resolve it, then routable, then reconciled.
         self._activate_fee_coverage(instrument_id)
         self._discovered_specs[instrument_id] = market

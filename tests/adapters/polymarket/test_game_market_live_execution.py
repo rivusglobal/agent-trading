@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
+from typing import Callable, cast
 
 import pytest
 
 from rivus.adapters.local.storage.local_backend import LocalStorageBackend
 from rivus.adapters.polymarket.descriptor import POLYMARKET_DESCRIPTOR, POLYMARKET_VENUE_ID
+from rivus.adapters.polymarket.game_markets.game_join_types import MatchedGame
 from rivus.adapters.polymarket.game_markets.game_market_feed_seams import GameMarketFeedSeams
 from rivus.adapters.polymarket.game_markets.open_game_market_spec import open_game_market_spec
 from rivus.adapters.polymarket.market_data import live_components as live_components_mod
@@ -375,7 +378,14 @@ def test_polymarket_live_hooks_registers_prices_reconciles_and_retires_game_mark
 
 @pytest.mark.parametrize(
     ("league_code", "frequency"),
-    [("cbb", "1m"), ("nba", "15s"), ("atp", "1m"), ("wta", "1m")],
+    [
+        ("cbb", "1m"),
+        ("nba", "15s"),
+        ("nfl", "1m"),
+        ("nhl", "1m"),
+        ("atp", "1m"),
+        ("wta", "1m"),
+    ],
 )
 def test_rivus_config_accepts_live_game_market_moneyline(league_code: str, frequency: str) -> None:
     cfg = _base_live_game_market_config(
@@ -384,6 +394,267 @@ def test_rivus_config_accepts_live_game_market_moneyline(league_code: str, frequ
         frequency=frequency,
     )
     cfg.validate()
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_rivus_config_refuses_game_market_mixed_with_static_or_reference_feeds(mode: str) -> None:
+    static_mix = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "nba"}],
+        mode=mode,
+        frequency="15s",
+        extra={"instruments": ["polymarket:event:btc-above-100k"]},
+    )
+    with pytest.raises(ConfigValidationError, match="static instruments"):
+        static_mix.validate()
+
+    ref_exchange_and_inst = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "nba"}],
+        mode=mode,
+        frequency="15s",
+        extra={
+            "reference_exchange": "okx",
+            "reference_instruments": ["okx_perp:BTC-USDT-SWAP"],
+        },
+    )
+    with pytest.raises(ConfigValidationError) as exc_info:
+        ref_exchange_and_inst.validate()
+    assert "reference_instruments" in str(exc_info.value)
+    assert "reference_exchange" in str(exc_info.value)
+
+    ref_inst_only = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "nba"}],
+        mode=mode,
+        frequency="15s",
+        extra={"reference_instruments": ["polymarket:event:btc-above-100k"]},
+    )
+    with pytest.raises(ConfigValidationError, match="reference_instruments"):
+        ref_inst_only.validate()
+
+    ref_exchange_only = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "nba"}],
+        mode=mode,
+        frequency="15s",
+        extra={"reference_exchange": "okx"},
+    )
+    with pytest.raises(ConfigValidationError, match="reference_exchange"):
+        ref_exchange_only.validate()
+
+    wrong_exchange = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "nba"}],
+        mode=mode,
+        frequency="15s",
+        extra={"exchange": "okx"},
+    )
+    with pytest.raises(ConfigValidationError, match="requires exchange 'polymarket'"):
+        wrong_exchange.validate()
+
+
+def test_rivus_config_refuses_game_market_in_confirm_mode() -> None:
+    confirm_cfg = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "nba"}],
+        mode="confirm",
+        frequency="15s",
+    )
+    with pytest.raises(ConfigValidationError, match="mode 'confirm'"):
+        confirm_cfg.validate()
+
+
+@pytest.mark.parametrize("mode", ["paper", "live", "backtest"])
+@pytest.mark.parametrize(
+    ("bad_filter", "expected_pattern"),
+    [
+        ({"asset_class": "game_market"}, "needs a string 'league'"),
+        ({"asset_class": "game_market", "league": ""}, "needs a string 'league'"),
+        ({"asset_class": "game_market", "league": "   "}, "needs a string 'league'"),
+        ({"asset_class": "game_market", "league": 123}, "needs a string 'league'"),
+        ({"asset_class": "game_market", "league": "mls"}, "no league row for 'mls'"),
+    ],
+)
+def test_rivus_config_refuses_missing_or_unknown_game_market_league(
+    mode: str,
+    bad_filter: dict[str, object],
+    expected_pattern: str,
+) -> None:
+    extra: dict[str, object] = {}
+    if mode == "backtest":
+        extra = {"backtest_start": "2026-03-01", "backtest_end": "2026-03-10"}
+    cfg = _base_live_game_market_config(
+        [bad_filter],
+        mode=mode,
+        extra=extra,
+    )
+    with pytest.raises(ConfigValidationError, match=expected_pattern):
+        cfg.validate()
+
+
+def test_retire_listener_deduplicates_and_clears_on_disconnect() -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    now = kickoff + timedelta(hours=1)
+    seams = GameMarketFeedSeams(
+        get_json=lambda _url, _params: [],
+        fetch_tape=lambda _g, _s, _e: [],
+        now=lambda: now,
+        sleep=lambda _s: None,
+    )
+    feed = PolymarketGameMarketPriceClient(
+        leagues=(league_spec("cbb"),),
+        poll_interval_s=0.0,
+        seams=seams,
+    )
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.retired: list[str] = []
+
+        def on_retire(self, instrument_id: str) -> None:
+            self.retired.append(instrument_id)
+
+    fn_retired: list[str] = []
+    recorder = _Recorder()
+
+    def _fn_listener(instrument_id: str) -> None:
+        fn_retired.append(instrument_id)
+
+    # Registering the same function or bound method multiple times attaches once.
+    feed.add_market_retire_listener(_fn_listener)
+    feed.add_market_retire_listener(_fn_listener)
+    feed.add_market_retire_listener(recorder.on_retire)
+    feed.add_market_retire_listener(recorder.on_retire)
+
+    first_game = _live_game_record("cbb-duke-unc-2026-03-19", kickoff=kickoff, digit="c")
+    feed._admit(_feed_state(first_game, reread_closed=True), _tracked_meta(first_game, "cbb"), now)
+    feed._retire_closed(now)
+
+    assert fn_retired == [first_game.instrument_id]
+    assert recorder.retired == [first_game.instrument_id]
+
+    # disconnect() clears registered listeners so no stale hooks fire afterward.
+    feed.disconnect()
+    second_game = _live_game_record(
+        "cbb-kan-hou-2026-03-19", kickoff=kickoff, digit="d", closed=True
+    )
+    feed._admit(_feed_state(second_game), _tracked_meta(second_game, "cbb"), now)
+    assert fn_retired == [first_game.instrument_id]
+    assert recorder.retired == [first_game.instrument_id]
+
+
+def test_needs_consider_fetch_reads_retired_under_games_lock() -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    now = kickoff + timedelta(hours=1)
+    seams = GameMarketFeedSeams(
+        get_json=lambda _url, _params: [],
+        fetch_tape=lambda _g, _s, _e: [],
+        now=lambda: now,
+        sleep=lambda _s: None,
+    )
+    feed = PolymarketGameMarketPriceClient(
+        leagues=(league_spec("cbb"),),
+        poll_interval_s=0.0,
+        seams=seams,
+    )
+    match = MatchedGame(
+        slug="cbb-duke-unc-2026-03-19",
+        espn_event_id="401000001",
+        home_name="Home Team",
+    )
+    inst = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
+
+    # Holding _games_lock while adding to _retired must block _needs_consider_fetch
+    # until the lock releases, proving it observes _retired under _games_lock.
+    started = threading.Event()
+    finished = threading.Event()
+    results: list[bool] = []
+
+    def _worker() -> None:
+        started.set()
+        results.append(feed._needs_consider_fetch(match, now, {}))
+        finished.set()
+
+    with feed._games_lock:
+        thread = threading.Thread(target=_worker)
+        thread.start()
+        assert started.wait(timeout=2.0)
+        assert not finished.wait(timeout=0.05)
+        feed._retired.add(inst)
+
+    thread.join(timeout=2.0)
+    assert finished.is_set()
+    assert results == [False]
+
+
+def test_polymarket_live_hooks_attaches_retire_listener_once_under_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = LocalStorageBackend(root_dir=tmp_path)
+    monkeypatch.setattr(market_data_paths, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(live_components_mod, "configured_polymarket_funder", lambda: _FUNDER)
+    monkeypatch.setattr(
+        live_components_mod,
+        "adopted_polymarket_funder_lease",
+        lambda funder: _StubLease(funder, "test-owner"),
+    )
+    monkeypatch.setattr(live_components_mod, "PolymarketExchangeAdapter", _StubExchangeAdapter)
+    monkeypatch.setattr(funder_lease_mod, "configured_polymarket_funder", lambda: _FUNDER)
+    monkeypatch.setattr(adapter_mod, "PolymarketExchangeAdapter", _StubExchangeAdapter)
+
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    now = kickoff + timedelta(minutes=30)
+    seams = GameMarketFeedSeams(
+        get_json=lambda _url, _params: [],
+        fetch_tape=lambda _g, _s, _e: [],
+        now=lambda: now,
+        sleep=lambda _s: None,
+    )
+    feed = PolymarketGameMarketPriceClient(
+        leagues=(league_spec("cbb"),),
+        poll_interval_s=0.0,
+        seams=seams,
+    )
+
+    attach_calls = 0
+    original_add = feed.add_market_retire_listener
+
+    def _counting_add(listener: Callable[[str], None]) -> None:
+        nonlocal attach_calls
+        attach_calls += 1
+        original_add(listener)
+
+    monkeypatch.setattr(feed, "add_market_retire_listener", _counting_add)
+
+    cfg = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "cbb"}],
+        frequency="1m",
+    )
+    runner = _StubRunner(feed)
+    hooks = _PolymarketLiveHooks(
+        cfg,
+        cast(LiveRunner, runner),
+        coordination_backend=lambda _pk: None,
+    )
+    engine = cast(TradingEngine, object())
+    hooks.startup(engine)
+
+    games = [
+        _live_game_record(f"cbb-team{i}-opp{i}-2026-03-19", kickoff=kickoff, digit=str(i + 1))
+        for i in range(4)
+    ]
+    for game in games:
+        feed._admit(_feed_state(game, reread_closed=True), _tracked_meta(game, "cbb"), now)
+
+    barrier = threading.Barrier(len(games))
+
+    def _register_one(instrument_id: str) -> InstrumentActivation:
+        barrier.wait(timeout=5.0)
+        return hooks.register(instrument_id)
+
+    with ThreadPoolExecutor(max_workers=len(games)) as pool:
+        futures = [pool.submit(_register_one, game.instrument_id) for game in games]
+        activations = [future.result(timeout=5.0) for future in futures]
+
+    assert activations == [InstrumentActivation.ACTIVATED] * len(games)
+    assert attach_calls == 1
+    hooks.drain(engine)
 
 
 def test_rivus_config_still_refuses_mixed_universes_line_markets_and_feed_delays_in_live() -> None:

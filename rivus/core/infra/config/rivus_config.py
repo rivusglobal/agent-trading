@@ -112,7 +112,10 @@ from rivus.core.prediction_markets.discovery.universe_filter_kind import (
     is_game_market_filter,
     is_nba_universe_filter,
 )
-from rivus.core.prediction_markets.game_market.filter import parse_game_market_types
+from rivus.core.prediction_markets.game_market.filter import (
+    parse_game_market_league,
+    parse_game_market_types,
+)
 from rivus.core.prediction_markets.game_market.game_slug_league import (
     game_slug,
     is_line_market_slug,
@@ -2362,21 +2365,58 @@ class RivusConfig:
                 nba_feed_game_types_from_params(self.strategy_params)
             except NbaFeedGameTypesError as exc:
                 errors.append(str(exc))
+        errors.extend(self._game_market_universe_errors())
+        return errors
+
+    def _game_market_universe_errors(self) -> List[str]:
+        """Validation of ``asset_class='game_market'`` universe filters and feed boundaries."""
+        errors: List[str] = []
         # A game_market run discovers its games from a feed. One engine carries one game feed,
-        # so mixing game_market with any other prediction universe is refused; line markets
-        # (spreads/totals) stay backtest-only.
+        # so mixing game_market with any other prediction universe, static instruments, or a
+        # reference feed is refused; line markets (spreads/totals) stay backtest-only.
         _game_market_feed = declares_game_market(self.mode, self.prediction_universes)
-        if _game_market_feed and not all(
-            declared_kind(filt) is PredictionUniverseKind.GAME_MARKET
-            for filt in self.prediction_universes
-        ):
-            errors.append(
-                "a game_market prediction universe cannot share one engine with another "
-                "prediction universe: the engine's feed would serve only the game markets"
-            )
+        if _game_market_feed:
+            if ExecutionMode.requires_order_approval_value(self.mode):
+                errors.append(
+                    "game_market prediction universes do not support mode 'confirm': "
+                    "Polymarket has no order-approval confirm execution path"
+                )
+            if self.exchange and self.exchange != family_exchange():
+                errors.append(
+                    "a game_market prediction universe requires exchange "
+                    f"{family_exchange()!r}, got "
+                    f"{closed_set_text(self.exchange, valid_exchanges())}"
+                )
+            if not all(
+                declared_kind(filt) is PredictionUniverseKind.GAME_MARKET
+                for filt in self.prediction_universes
+            ):
+                errors.append(
+                    "a game_market prediction universe cannot share one engine with another "
+                    "prediction universe: the engine's feed would serve only the game markets"
+                )
+            if self.instruments:
+                errors.append(
+                    "a game_market prediction universe cannot share one engine with static "
+                    "instruments: the engine's feed serves only the discovered game markets"
+                )
+            if self.reference_instruments:
+                errors.append(
+                    "a game_market prediction universe cannot declare reference_instruments: "
+                    "the engine's feed serves only the discovered game markets"
+                )
+            if self.reference_exchange:
+                errors.append(
+                    "a game_market prediction universe cannot declare reference_exchange: "
+                    "the engine's feed serves only the discovered game markets"
+                )
         for filt in self.prediction_universes:
             if declared_kind(filt) is not PredictionUniverseKind.GAME_MARKET:
                 continue
+            try:
+                parse_game_market_league(filt.get("league"))
+            except ValueError as exc:
+                errors.append(str(exc))
             try:
                 market_types = parse_game_market_types(filt.get("market_types"))
             except ValueError as exc:
