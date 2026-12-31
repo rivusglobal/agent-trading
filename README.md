@@ -1,6 +1,6 @@
 <p align="left">
   <a href="https://rivus.global">
-    <img src="docs/assets/rivus-logo.svg" alt="Rivus" width="56" height="56">
+    <img src="https://raw.githubusercontent.com/rivusglobal/agent-trading/main/docs/assets/rivus-logo.svg" alt="Rivus" width="56" height="56">
   </a>
 </p>
 
@@ -8,7 +8,7 @@
 
 **Build serious trading bots with your AI agent. Compose signals in our custom alpha DSL, optimize with Ledoit-Wolf + OSQP, backtest stocks, crypto, and prediction markets with zero look-ahead, and trade the same deterministic engine on Alpaca, Robinhood, OKX, Coinbase, and Polymarket.**
 
-For the ready-to-use app and advanced agent autoresearch, visit <a href="https://rivus.global"><img src="docs/assets/rivus-logo.svg" alt="" width="16" height="16" align="absmiddle"> rivus.global</a>.
+For the ready-to-use app and advanced agent autoresearch, visit <a href="https://rivus.global"><img src="https://raw.githubusercontent.com/rivusglobal/agent-trading/main/docs/assets/rivus-logo.svg" alt="" width="16" height="16" align="absmiddle"> rivus.global</a>.
 
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
 [![Tests](https://img.shields.io/badge/pytest-6%2C169%20passed-2EA043?style=flat-square)](Makefile)
@@ -26,6 +26,12 @@ pip install agent-trading                       # Python 3.13+ on macOS and Linu
 # or from a local checkout:
 python3.13 -m venv .venv && . .venv/bin/activate && pip install -e .
 ```
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/rivusglobal/agent-trading/main/docs/assets/agent-trading-demo-v2.gif" alt="Terminal demo of agent-trading: AST-sandboxed FormulaEngine on Binance.US BTC/USDT bars, SPY backtest through TradingEngine, and DigiCert RFC 3161 + OpenSSL verification" width="880">
+</p>
+
+> **Demo walkthrough (Python 3.13):** AST-sandboxed `FormulaEngine` clock-cut & replay on **Binance.US** public `BTC/USDT` 1d bars (`2026-08-25` to `2026-12-23`, 121 bars), a 20-day SMA `TradingEngine` run (`examples/09_backtest_us_equity.py`) on **Yahoo Finance** split-adjusted `SPY` daily bars (`2026-01-02` to `2026-11-30`, 229 `XNYS` bars, 34 trades on `$10,000` with modeled `10 bps` fee + `5 bps` slippage, `$347.06` fees, `-2.04%` after costs vs. `+6.88%` `SPY` price; dividends, taxes, and market impact excluded), and a forward decision log stamped via **DigiCert RFC 3161** (`2026-12-30 04:19:45 UTC`) and verified with `rivus-judge` and raw `openssl`. Simulated results on past data. Not investment advice.
 
 ## What's in the box
 
@@ -105,7 +111,7 @@ Verified continuously in CI on Python 3.13: **6,169 passing tests** (`make test`
 
 This repository ships the deterministic core, research building blocks, adapters, and `rivus-judge` CLI. It does **not** ship the hosted web application, managed autoresearch runtime, or hosted data feeds.
 
-| Area | Local Package (PolyForm Noncommercial 1.0.0) | Hosted Cloud (<a href="https://rivus.global"><img src="docs/assets/rivus-logo.svg" alt="" width="16" height="16" align="absmiddle"> rivus.global</a>) |
+| Area | Local Package (PolyForm Noncommercial 1.0.0) | Hosted Cloud (<a href="https://rivus.global"><img src="https://raw.githubusercontent.com/rivusglobal/agent-trading/main/docs/assets/rivus-logo.svg" alt="" width="16" height="16" align="absmiddle"> rivus.global</a>) |
 |---|---|---|
 | **Interface & setup** | Python 3.13+ library, `rivus-judge` CLI, and local agent `skills/` (no web UI, server, or daemon) | Hosted web app (`app.rivus.global`), chat-first interface, and remote OAuth 2.1 MCP server for Claude Code, Cursor, Codex, and ChatGPT — nothing to install |
 | **Agent autoresearch** | Local research primitives (`FormulaEngine`, `AlphaIcRunner`, `TradingEngine`, `SKILL.md` playbooks); no hosted campaign runtime or prompt orchestration | Managed multi-step alpha, AI model, and strategy research campaigns on cloud compute with IS/OOS holdout gates, Alpha Pool, and pre-launch approval prompts |
