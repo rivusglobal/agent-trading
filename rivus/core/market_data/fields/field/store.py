@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Callable, Collection, Mapping, Sequence
 import pandas as pd
 
 from rivus.core.infra.process.env_hook import read_process_env
+from rivus.core.infra.tenancy_partition import encode_user_id_for_pk
 from rivus.core.market_data.bars.bar_builder import FREQUENCY_DELTAS, Bar, Frequency
 from rivus.core.market_data.bars.provider import BarProvider, HistoricalBarProvider
 from rivus.core.market_data.catalog.canonical import canonical_field_instrument_id
@@ -62,6 +63,7 @@ from rivus.core.market_data.fields.constant import (
     NAN_COVERAGE_CHECKED_BAR_FIELDS,
     QUOTE_VOLUME_BACKFILL_HINT,
     RIVUS_DATABASE_DIRNAME,
+    USER_FIELDS_DIRNAME,
 )
 from rivus.core.market_data.fields.errors import FieldCoverageError, UnknownFieldError
 from rivus.core.market_data.fields.field.series_view import (
@@ -108,6 +110,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9_\-]")
+_SAFE_USER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._%-]+$")
 
 
 def _safe_instrument(instrument_id: str) -> str:
@@ -131,6 +134,40 @@ def canonical_field_root() -> Path:
     only a store rooted here may publish catalog availability.
     """
     return get_rivus_database_dir() / RIVUS_DATABASE_DIRNAME / FIELDS_DIRNAME
+
+
+def user_fields_base_root() -> Path:
+    """Parent directory holding all per-user private field roots."""
+    return get_rivus_database_dir() / RIVUS_DATABASE_DIRNAME / USER_FIELDS_DIRNAME
+
+
+def user_field_root(user_id: str) -> Path:
+    """Per-user private field parquet root, ``.../rivus-database/user_fields/<encoded_user_id>``.
+
+    Strictly validates ``user_id`` as a single safe path segment after
+    :func:`encode_user_id_for_pk` so path traversal (``..``, slashes, backslashes, NUL bytes,
+    reserved partition names) fails closed with :class:`ValueError`.
+    """
+    if not user_id or user_id != user_id.strip():
+        raise ValueError("user_id must be a non-empty string without surrounding whitespace")
+    if any(bad in user_id for bad in ("/", "\\", "\x00", "..")):
+        raise ValueError(f"user_id contains forbidden path characters: {user_id!r}")
+    encoded = encode_user_id_for_pk(user_id)
+    if encoded in (".", "..") or _SAFE_USER_SEGMENT_RE.fullmatch(encoded) is None:
+        raise ValueError(f"encoded user_id is not a safe single path segment: {encoded!r}")
+    base = user_fields_base_root()
+    resolved_base = base.resolve()
+    target = base / encoded
+    resolved_target = target.resolve()
+    if resolved_target.parent != resolved_base or resolved_target == resolved_base:
+        raise ValueError(f"user_field_root escapes {resolved_base}: {user_id!r}")
+    return target
+
+
+def _is_under_user_fields_root(root: Path) -> bool:
+    base = user_fields_base_root().resolve()
+    resolved = root.resolve()
+    return resolved == base or resolved.is_relative_to(base)
 
 
 def field_store_default_root() -> Path:
@@ -157,6 +194,8 @@ class FieldStoreLocation:
     event_root: Path | None = None
     event_field_names: frozenset[str] | None = None
     storage_names: Mapping[str, str] | None = None
+    private_root: Path | None = None
+    allow_private_root: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,6 +289,7 @@ class FieldStore:
         *,
         location: FieldStoreLocation = _DEFAULT_LOCATION,
         policy: FieldSeriesPolicy = _DEFAULT_POLICY,
+        allow_private_root: bool = False,
     ) -> None:
         if policy.bar_provider is not None and policy.live_bars is not None:
             raise ValueError("policy.bar_provider and policy.live_bars are mutually exclusive")
@@ -266,6 +306,17 @@ class FieldStore:
             self._root = Path(location.root)
         else:
             self._root = field_store_default_root()
+        effective_allow_private = location.allow_private_root or allow_private_root
+        if location.private_root is not None and not effective_allow_private:
+            raise ValueError("FieldStore private_root requires explicit allow_private_root=True")
+        if _is_under_user_fields_root(self._root) and not effective_allow_private:
+            raise ValueError(
+                f"Private user_fields root {self._root} requires explicit allow_private_root=True"
+            )
+        self._private_root: Path | None = (
+            Path(location.private_root) if location.private_root is not None else None
+        )
+        self._allow_private_root: bool = effective_allow_private
         self._event_field_names: frozenset[str] = (
             frozenset(location.event_field_names) if location.event_field_names else frozenset()
         )
@@ -331,9 +382,19 @@ class FieldStore:
         """The durable (non-event) parquet root this store reads and appends under."""
         return self._root
 
+    @property
+    def private_root(self) -> Path | None:
+        """Optional per-user private fallback root for reads when ``allow_private_root=True``."""
+        return self._private_root
+
+    @property
+    def allow_private_root(self) -> bool:
+        """Whether this store was explicitly opted into reading/writing a per-user private root."""
+        return self._allow_private_root
+
     def series_exists(self, name: str, instrument_id: str) -> bool:
         """Whether a series file exists for ``(name, instrument_id)`` under this store's root."""
-        return self._series_path(name, instrument_id).exists()
+        return self._read_series_path(name, instrument_id).exists()
 
     def existing_series_keys(self, pairs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Subset of ``pairs`` whose series file exists, via one directory scan per field dir."""
@@ -368,6 +429,8 @@ class FieldStore:
                 event_root=self._event_root,
                 event_field_names=self._event_field_names or None,
                 storage_names={},
+                private_root=self._private_root,
+                allow_private_root=self._allow_private_root,
             ),
             policy=self._policy,
         )
@@ -375,6 +438,32 @@ class FieldStore:
     def series_path(self, name: str, instrument_id: str) -> Path:
         """The parquet file of ``(name, instrument_id)`` under this store (it may not exist)."""
         return self._series_path(name, instrument_id)
+
+    def _private_series_path(self, name: str, instrument_id: str) -> Path:
+        assert self._private_root is not None
+        canonical_id = canonical_field_instrument_id(instrument_id)
+        candidate = (
+            self._private_root
+            / self._storage_name(name)
+            / f"{_safe_instrument(canonical_id)}.parquet"
+        )
+        resolved_base = self._private_root.resolve()
+        resolved_candidate = candidate.resolve()
+        if not resolved_candidate.is_relative_to(resolved_base):
+            raise ValueError(f"private series path {candidate} escapes {resolved_base}")
+        return candidate
+
+    def _read_series_path(self, name: str, instrument_id: str) -> Path:
+        primary = self._series_path(name, instrument_id)
+        if (
+            primary.exists()
+            or self._private_root is None
+            or not self._allow_private_root
+            or name in self._event_field_names
+        ):
+            return primary
+        private_candidate = self._private_series_path(name, instrument_id)
+        return private_candidate if private_candidate.exists() else primary
 
     def _series_path(self, name: str, instrument_id: str) -> Path:
         # Rooting is keyed off the explicit ``event_field_names`` allowlist, never
@@ -425,7 +514,7 @@ class FieldStore:
             if name in NAN_COVERAGE_CHECKED_BAR_FIELDS:
                 self._assert_quote_volume_covered(instrument_id, name, view)
             return view
-        view = self._external_views.view(self._series_path(name, instrument_id))
+        view = self._external_views.view(self._read_series_path(name, instrument_id))
         if view is None:
             raise FieldCoverageError(name, instrument_id, FIELD_BACKFILL_HINT)
         return view
@@ -492,7 +581,7 @@ class FieldStore:
             recorded_asof, had_unknown = self._last_split_unknown[key]
             if recorded_asof == asof:
                 return had_unknown
-        view = self._external_views.view(self._series_path(name, instrument_id))
+        view = self._external_views.view(self._read_series_path(name, instrument_id))
         if view is None:
             return False
         cut = _availability_cut(view.timestamps, asof)
@@ -715,7 +804,7 @@ class FieldStore:
     def read_stored(self, instrument_id: str, name: str) -> list[FieldObservation]:
         """Every row exactly as stored (no split adjustment): for writers and series copies."""
         self._definition(name)
-        view = self._external_views.view(self._series_path(name, instrument_id))
+        view = self._external_views.view(self._read_series_path(name, instrument_id))
         if view is None:
             raise FieldCoverageError(name, instrument_id, FIELD_BACKFILL_HINT)
         return [
