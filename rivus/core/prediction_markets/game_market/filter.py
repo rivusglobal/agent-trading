@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 
-from pydantic import StrictStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationError
 
 from rivus.core.prediction_markets.game_market.constant import (
     GAME_MARKET_MAX_DAY,
@@ -24,13 +23,31 @@ logger = logging.getLogger(__name__)
 DEFAULT_GAME_MARKET_TYPES: tuple[GameMarketType, ...] = (GameMarketType.MONEYLINE,)
 _VALID_GAME_MARKET_TYPES: tuple[str, ...] = tuple(mt.value for mt in GameMarketType)
 _MARKET_TYPES_ADAPTER: TypeAdapter[tuple[StrictStr, ...]] = TypeAdapter(tuple[StrictStr, ...])
+_REQUIRED_STR_ADAPTER: TypeAdapter[StrictStr] = TypeAdapter(StrictStr)
+
+
+class _GameMarketFilterWire(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    league: object = None
+    start_date: object = None
+    end_date: object = None
+    market_types: object = None
+
+
+def _require_filter_str(raw: object, key: str, *, strip: bool) -> str:
+    try:
+        value = _REQUIRED_STR_ADAPTER.validate_python(raw)
+    except ValidationError:
+        raise ValueError(f"game_market filter needs a string {key!r}, got {raw!r}") from None
+    if not (value.strip() if strip else value):
+        raise ValueError(f"game_market filter needs a string {key!r}, got {raw!r}")
+    return value
 
 
 def parse_game_market_league(raw: object) -> LeagueSpec | VenueOnlyLeagueSpec:
     """Parse and resolve a required ``league`` code against the league tables."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"game_market filter needs a string 'league', got {raw!r}")
-    return any_league_spec(raw)
+    return any_league_spec(_require_filter_str(raw, "league", strip=True))
 
 
 def parse_game_market_types(raw: object) -> tuple[GameMarketType, ...]:
@@ -103,22 +120,22 @@ class GameMarketFilter:
             )
 
     @classmethod
-    def from_dict(cls, filt_dict: Mapping[str, object]) -> GameMarketFilter:
+    def from_dict(cls, filt_dict: object) -> GameMarketFilter:
         """Parse ``{"league", "start_date", "end_date"}`` plus optional ``"market_types"``;
         ISO dates, no date defaults.
 
         Raises ``ValueError`` for a missing or non-string key, a bad date, an inverted range,
         or invalid ``market_types``, and ``UnknownLeagueError`` for a league code not in the table.
         """
-        league = parse_game_market_league(filt_dict.get("league"))
-        values: dict[str, str] = {}
-        for key in ("start_date", "end_date"):
-            value = filt_dict.get(key)
-            if not isinstance(value, str) or not value:
-                raise ValueError(f"game_market filter needs a string {key!r}, got {value!r}")
-            values[key] = value
-        first_day = date.fromisoformat(values["start_date"])
-        last_day = date.fromisoformat(values["end_date"])
+        try:
+            wire = _GameMarketFilterWire.model_validate(filt_dict)
+        except ValidationError as exc:
+            raise ValueError(f"game_market filter must be a mapping, got {filt_dict!r}") from exc
+        league = parse_game_market_league(wire.league)
+        first_day = date.fromisoformat(
+            _require_filter_str(wire.start_date, "start_date", strip=False)
+        )
+        last_day = date.fromisoformat(_require_filter_str(wire.end_date, "end_date", strip=False))
         if first_day > last_day:
             raise ValueError(
                 f"game_market filter start_date {first_day} is after end_date {last_day}"
@@ -133,7 +150,7 @@ class GameMarketFilter:
                 f"game_market filter spans {span_days} days; the maximum is "
                 f"{GAME_MARKET_MAX_RANGE_DAYS} (one scoreboard request per day)"
             )
-        market_types = parse_game_market_types(filt_dict.get("market_types"))
-        if "require_bars" in filt_dict:
+        market_types = parse_game_market_types(wire.market_types)
+        if wire.model_extra and "require_bars" in wire.model_extra:
             logger.warning("require_bars_ignored", extra={"asset_class": "game_market"})
         return cls(league, first_day, last_day, market_types=market_types)
