@@ -8,10 +8,12 @@ from typing import cast
 
 import pytest
 
+from rivus.core.market_data.bars.bar_builder import Frequency
 from rivus.core.market_data.catalog.field_definition import FieldDefinition
 from rivus.core.market_data.fields.constant import UNBOUNDED_CARRY
 from rivus.core.market_data.fields.errors import FieldCoverageError
 from rivus.core.market_data.fields.field.store import (
+    FieldSeriesPolicy,
     FieldStore,
     FieldStoreLocation,
     canonical_field_root,
@@ -19,8 +21,15 @@ from rivus.core.market_data.fields.field.store import (
     user_fields_base_root,
 )
 from rivus.core.market_data.fields.field.types import FieldCadence, FieldObservation
-from rivus.core.market_data.fields.ingestion.field.writer import write_field_series
-from rivus.core.market_data.fields.types import AlignmentPolicy
+from rivus.core.market_data.fields.ingestion.constant import XBRL_BOOK_VALUE_PS
+from rivus.core.market_data.fields.ingestion.field.writer import (
+    latest_observation_timestamp,
+    read_full_series,
+    write_field_series,
+)
+from rivus.core.market_data.fields.types import AlignmentPolicy, CarryRoute
+from rivus.core.market_data.trading_calendar import MarketCalendar
+from rivus.core.research.features.bar.grid import BarGrid
 
 _FIELD = "test_private_metric"
 
@@ -373,3 +382,117 @@ def test_private_root_writes_stay_isolated_and_layered_reader_enforces_readonly_
     rows_canonical = layered_with_canonical.read_raw("AAPL", _FIELD, None, _TS)
     assert len(rows_canonical) == 1
     assert rows_canonical[0].value == pytest.approx(99.0)
+
+
+@pytest.mark.parametrize("empty_id", ["", "   ", "us_equity:"])
+def test_empty_instrument_id_reads_as_no_data_while_writes_stay_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_id: str
+) -> None:
+    monkeypatch.setenv("RIVUS_DATA_ROOT", str(tmp_path))
+    alice_root = user_field_root("alice")
+    defs = {_FIELD: _field_def(_FIELD), XBRL_BOOK_VALUE_PS: _field_def(XBRL_BOOK_VALUE_PS)}
+    policy = FieldSeriesPolicy(carry_route=CarryRoute.ENGINE)
+    grid = BarGrid(Frequency.D_1, MarketCalendar.CONTINUOUS)
+
+    store = FieldStore(defs, location=FieldStoreLocation(root=tmp_path / "fields"), policy=policy)
+    store.append("AAPL", _FIELD, FieldObservation(timestamp=_TS, value=12.5))
+    # Even a stray dotfile named ``.parquet`` must never match an empty instrument id.
+    (store.root / _FIELD / ".parquet").write_bytes(b"not-a-series")
+    layered = FieldStore(
+        defs,
+        location=FieldStoreLocation(
+            root=store.root,
+            private_root=alice_root,
+            allow_private_root=True,
+        ),
+        policy=policy,
+    )
+
+    for reader in (store, layered):
+        assert reader.series_exists(_FIELD, empty_id) is False
+        assert reader.existing_series_keys([(_FIELD, empty_id), (_FIELD, "AAPL")]) == {
+            (_FIELD, "AAPL")
+        }
+        assert latest_observation_timestamp(reader, empty_id, _FIELD) is None
+        assert read_full_series(reader, empty_id, _FIELD) == []
+        assert reader.split_factor_unknown(empty_id, XBRL_BOOK_VALUE_PS, _TS, "1d") is False
+        with pytest.raises(FieldCoverageError):
+            reader.read_stored(empty_id, _FIELD)
+        with pytest.raises(FieldCoverageError):
+            reader.read_raw(empty_id, _FIELD, None, _TS)
+        with pytest.raises(FieldCoverageError):
+            reader.read_aligned(empty_id, _FIELD, 1, grid, _TS)
+
+    # Writes and direct series_path resolution MUST continue refusing empty instrument ids.
+    obs = FieldObservation(timestamp=_TS, value=1.0)
+    with pytest.raises(ValueError, match="empty filename"):
+        store.series_path(_FIELD, empty_id)
+    with pytest.raises(ValueError, match="empty filename"):
+        store.append(empty_id, _FIELD, obs)
+    with pytest.raises(ValueError, match="empty filename"):
+        store.append_many(empty_id, _FIELD, [obs])
+    with pytest.raises(ValueError, match="empty filename"):
+        store.append_newer_many(empty_id, _FIELD, [])
+    with pytest.raises(ValueError, match="empty filename"):
+        store.insert_missing_many(empty_id, _FIELD, [])
+    with pytest.raises(ValueError, match="empty filename"):
+        write_field_series(store, empty_id, _FIELD, [obs])
+    with pytest.raises(ValueError, match="empty filename"):
+        write_field_series(store, empty_id, _FIELD, [])
+    with pytest.raises(ValueError, match="empty filename"):
+        store.remove_series(empty_id, _FIELD)
+
+
+@pytest.mark.parametrize("empty_id", ["", "   ", "us_equity:"])
+def test_empty_instrument_id_still_enforces_traversal_symlink_and_control_char_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_id: str
+) -> None:
+    monkeypatch.setenv("RIVUS_DATA_ROOT", str(tmp_path))
+    alice_root = user_field_root("alice")
+    bob_root = user_field_root("bob")
+    defs = {
+        _FIELD: _field_def(_FIELD),
+        "../bob/pwn": _field_def("../bob/pwn"),
+        "sym_field": _field_def("sym_field"),
+    }
+    store = FieldStore(defs, location=FieldStoreLocation(root=tmp_path / "fields"))
+    layered = FieldStore(
+        defs,
+        location=FieldStoreLocation(
+            root=store.root,
+            private_root=alice_root,
+            allow_private_root=True,
+        ),
+    )
+
+    obs = FieldObservation(timestamp=_TS, value=1.0)
+    bob_store = FieldStore(
+        {"pwn": _field_def("pwn")},
+        location=FieldStoreLocation(root=bob_root, allow_private_root=True),
+    )
+    bob_store.append("AAPL", "pwn", obs)
+    alice_root.mkdir(parents=True, exist_ok=True)
+    (alice_root / "sym_field").symlink_to(bob_root / "pwn")
+
+    for reader in (store, layered):
+        with pytest.raises(ValueError):
+            reader.series_exists("../bob/pwn", empty_id)
+        with pytest.raises(ValueError):
+            reader.existing_series_keys([("../bob/pwn", empty_id)])
+        with pytest.raises(ValueError):
+            reader.read_stored(empty_id, "../bob/pwn")
+
+    with pytest.raises(ValueError, match="symlink"):
+        layered.series_exists("sym_field", empty_id)
+    with pytest.raises(ValueError, match="symlink"):
+        layered.existing_series_keys([("sym_field", empty_id)])
+    with pytest.raises(ValueError, match="symlink"):
+        layered.read_stored(empty_id, "sym_field")
+
+    for bad_id in ("\x00", "AAPL\x00", "AAPL\n"):
+        with pytest.raises(ValueError, match="control characters"):
+            store.series_exists(_FIELD, bad_id)
+        with pytest.raises(ValueError, match="control characters"):
+            store.read_stored(bad_id, _FIELD)
+        with pytest.raises(ValueError, match="control characters"):
+            write_field_series(store, bad_id, _FIELD, [obs])
