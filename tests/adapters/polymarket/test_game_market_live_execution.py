@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable, cast
+from typing import cast
 
 import pytest
 
@@ -612,16 +612,7 @@ def test_polymarket_live_hooks_attaches_retire_listener_once_under_concurrency(
         seams=seams,
     )
 
-    attach_calls = 0
-    original_add = feed.add_market_retire_listener
-
-    def _counting_add(listener: Callable[[str], None]) -> None:
-        nonlocal attach_calls
-        attach_calls += 1
-        original_add(listener)
-
-    monkeypatch.setattr(feed, "add_market_retire_listener", _counting_add)
-
+    retired_seen: list[str] = []
     cfg = _base_live_game_market_config(
         [{"asset_class": "game_market", "league": "cbb"}],
         frequency="1m",
@@ -632,6 +623,13 @@ def test_polymarket_live_hooks_attaches_retire_listener_once_under_concurrency(
         cast(LiveRunner, runner),
         coordination_backend=lambda _pk: None,
     )
+    original_retire = hooks._retire_market
+
+    def _recording_retire(instrument_id: str) -> None:
+        retired_seen.append(instrument_id)
+        original_retire(instrument_id)
+
+    monkeypatch.setattr(hooks, "_retire_market", _recording_retire)
     engine = cast(TradingEngine, object())
     hooks.startup(engine)
 
@@ -653,7 +651,96 @@ def test_polymarket_live_hooks_attaches_retire_listener_once_under_concurrency(
         activations = [future.result(timeout=5.0) for future in futures]
 
     assert activations == [InstrumentActivation.ACTIVATED] * len(games)
-    assert attach_calls == 1
+    assert len(feed._retire_listeners) == 1
+    assert all(game.instrument_id in hooks._fee_protected_instruments for game in games)
+
+    feed._retire_closed(now)
+    assert sorted(retired_seen) == sorted(game.instrument_id for game in games)
+    assert all(game.instrument_id not in hooks._fee_protected_instruments for game in games)
+    hooks.drain(engine)
+
+
+def test_polymarket_live_hooks_reattaches_retire_listener_after_disconnect_and_reconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = LocalStorageBackend(root_dir=tmp_path)
+    monkeypatch.setattr(market_data_paths, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(live_components_mod, "configured_polymarket_funder", lambda: _FUNDER)
+    monkeypatch.setattr(
+        live_components_mod,
+        "adopted_polymarket_funder_lease",
+        lambda funder: _StubLease(funder, "test-owner"),
+    )
+    monkeypatch.setattr(live_components_mod, "PolymarketExchangeAdapter", _StubExchangeAdapter)
+    monkeypatch.setattr(funder_lease_mod, "configured_polymarket_funder", lambda: _FUNDER)
+    monkeypatch.setattr(adapter_mod, "PolymarketExchangeAdapter", _StubExchangeAdapter)
+
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    now = kickoff + timedelta(minutes=30)
+    seams = GameMarketFeedSeams(
+        get_json=lambda _url, _params: [],
+        fetch_tape=lambda _g, _s, _e: [],
+        now=lambda: now,
+        sleep=lambda _s: None,
+    )
+    feed = PolymarketGameMarketPriceClient(
+        leagues=(league_spec("cbb"),),
+        poll_interval_s=0.0,
+        seams=seams,
+    )
+
+    cfg = _base_live_game_market_config(
+        [{"asset_class": "game_market", "league": "cbb"}],
+        frequency="1m",
+    )
+    runner = _StubRunner(feed)
+    hooks = _PolymarketLiveHooks(
+        cfg,
+        cast(LiveRunner, runner),
+        coordination_backend=lambda _pk: None,
+    )
+    retired_seen: list[str] = []
+    original_retire = hooks._retire_market
+
+    def _recording_retire(instrument_id: str) -> None:
+        retired_seen.append(instrument_id)
+        original_retire(instrument_id)
+
+    monkeypatch.setattr(hooks, "_retire_market", _recording_retire)
+    engine = cast(TradingEngine, object())
+    hooks.startup(engine)
+
+    feed.connect([])
+    g1 = _live_game_record("cbb-duke-unc-2026-03-19", kickoff=kickoff, digit="a")
+    feed._admit(_feed_state(g1, reread_closed=True), _tracked_meta(g1, "cbb"), now)
+    assert hooks.register(g1.instrument_id) is InstrumentActivation.ACTIVATED
+    assert g1.instrument_id in hooks._fee_protected_instruments
+
+    feed._retire_closed(now)
+    assert g1.instrument_id not in hooks._fee_protected_instruments
+    assert retired_seen == [g1.instrument_id]
+
+    # Disconnect clears feed listeners; reconnect + new registration must re-attach cleanly
+    # once (no stuck fee-protected instruments and no duplicate listener calls).
+    feed.disconnect()
+    assert feed._retire_listeners == []
+
+    feed.connect([])
+    g2 = _live_game_record("cbb-kan-hou-2026-03-19", kickoff=kickoff, digit="b")
+    g3 = _live_game_record("cbb-uconn-gonz-2026-03-19", kickoff=kickoff, digit="c")
+    feed._admit(_feed_state(g2, reread_closed=True), _tracked_meta(g2, "cbb"), now)
+    feed._admit(_feed_state(g3, reread_closed=True), _tracked_meta(g3, "cbb"), now)
+    assert hooks.register(g2.instrument_id) is InstrumentActivation.ACTIVATED
+    assert hooks.register(g3.instrument_id) is InstrumentActivation.ACTIVATED
+    assert g2.instrument_id in hooks._fee_protected_instruments
+    assert g3.instrument_id in hooks._fee_protected_instruments
+    assert len(feed._retire_listeners) == 1
+
+    feed._retire_closed(now)
+    assert g2.instrument_id not in hooks._fee_protected_instruments
+    assert g3.instrument_id not in hooks._fee_protected_instruments
+    assert retired_seen == [g1.instrument_id, g2.instrument_id, g3.instrument_id]
     hooks.drain(engine)
 
 

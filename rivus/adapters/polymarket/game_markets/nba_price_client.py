@@ -347,11 +347,14 @@ class PolymarketNbaPriceClient(MarketDataClient):
     def add_market_retire_listener(self, listener: Callable[[str], None]) -> None:
         """Call ``listener(instrument_id)`` once when a completed game is retired.
 
-        Runs on the thread driving ``stream_events``, after the game left ``_games``
-        and outside ``_games_lock``. A listener that raises ends the stream: listeners
-        are in-memory bookkeeping, never I/O.
+        Duplicate registrations of the same listener are ignored. Runs on the thread
+        driving ``stream_events``, after the game left ``_games`` and outside
+        ``_games_lock``. A listener that raises ends the stream: listeners are
+        in-memory bookkeeping, never I/O.
         """
-        self._retire_listeners.append(listener)
+        with self._games_lock:
+            if listener not in self._retire_listeners:
+                self._retire_listeners.append(listener)
 
     @classmethod
     def for_bar_fetch(cls) -> PolymarketNbaPriceClient:
@@ -632,8 +635,9 @@ class PolymarketNbaPriceClient(MarketDataClient):
                             "polymarket_nba_price_game_retired",
                             extra={"instrument": inst},
                         )
+                listeners = tuple(self._retire_listeners)
             for inst in retired_now:
-                for listener in self._retire_listeners:
+                for listener in listeners:
                     listener(inst)
 
     def _make_trade_event(self, inst: str, trade: PolymarketTrade, seq: int) -> MarketEvent:
