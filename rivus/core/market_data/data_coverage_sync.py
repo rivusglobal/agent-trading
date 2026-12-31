@@ -51,6 +51,10 @@ DEFAULT_COVERAGE_WRITE_BATCH_SIZE: Final[int] = 500
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _VALID_FREQ_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9]+\Z")
 _ASHARE_SLUG_EXCHANGE_RE: Final[re.Pattern[str]] = re.compile(r"\A([0-9]{6})_(SH|SZ|BJ)\Z")
+_HYPERLIQUID_PERP_VENUE: Final[str] = "hyperliquid_perp"
+_HYPERLIQUID_HIP3_SLUG_RE: Final[re.Pattern[str]] = re.compile(
+    r"\A([a-z][a-z0-9]*)_([A-Za-z0-9][A-Za-z0-9\-]*)\Z"
+)
 _NON_BAR_SERIES_KEY_PREFIXES: Final[tuple[str, ...]] = (
     "field:",
     "field-checked:",
@@ -62,7 +66,7 @@ _KNOWN_BAR_VENUES: Final[tuple[str, ...]] = (
     "polymarket_sports",
     "polymarket_tennis",
     "databento_equity",
-    "hyperliquid_perp",
+    _HYPERLIQUID_PERP_VENUE,
     "yfinance_equity",
     "massive_equity",
     "polygon_equity",
@@ -166,6 +170,10 @@ def _restore_slug_instrument_id(venue: str, raw_symbol: str) -> str:
         match = _ASHARE_SLUG_EXCHANGE_RE.fullmatch(raw_symbol)
         if match is not None:
             return f"{match.group(1)}.{match.group(2)}"
+    if venue == _HYPERLIQUID_PERP_VENUE:
+        match = _HYPERLIQUID_HIP3_SLUG_RE.fullmatch(raw_symbol)
+        if match is not None:
+            return f"{match.group(1)}:{match.group(2)}"
     return raw_symbol
 
 
