@@ -38,7 +38,7 @@ from rivus.adapters.polymarket.trading.funder_lease import (
     configured_polymarket_funder,
 )
 from rivus.adapters.polymarket.trading.types import ReconcileRetry
-from rivus.core.contracts.exchange import is_schedule_driven
+from rivus.core.contracts.exchange import declares_game_market, is_schedule_driven
 from rivus.core.infra.failures.capture import log_emitter, log_failure
 from rivus.core.infra.failures.closed import attempt
 from rivus.core.market_data import paths as market_data_paths
@@ -132,7 +132,9 @@ class _PolymarketLiveHooks:
         # A market discovered mid-stream has no spec at config time. The registration hook
         # is the only writer of both maps: ``_discovered_markets`` holds every one seen
         # (retry and fee bookkeeping), ``_discovered_specs`` only those the adapter may route.
-        self._discovers_markets = is_schedule_driven(config.mode, config.prediction_universes)
+        self._discovers_markets = is_schedule_driven(
+            config.mode, config.prediction_universes
+        ) or declares_game_market(config.mode, config.prediction_universes)
         self._discovered_markets: dict[str, DiscoveredMarket] = {}
         # Condition ids whose CURRENT schedule was captured and saved in this run: the only
         # ones the shared snapshot may price. A stored row from an earlier run must never

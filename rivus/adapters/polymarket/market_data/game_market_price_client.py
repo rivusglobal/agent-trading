@@ -31,7 +31,7 @@ import logging
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -305,6 +305,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         self._tracked_meta: dict[str, TrackedLiveGame] = {}
         self._games_lock = threading.Lock()
         self._retired: set[str] = set()
+        self._retire_listeners: list[Callable[[str], None]] = []
         self._pending_kickoffs: dict[str, _PendingFutureGame] = {}
         self._sequence = itertools.count(1)
         self._connected = False
@@ -395,8 +396,36 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         with self._games_lock:
             return tuple(self._tracked_meta[key] for key in sorted(self._tracked_meta))
 
+    def discovers(self, instrument_id: str) -> bool:
+        """Whether ``instrument_id`` names a game market this feed discovers mid-run."""
+        return instrument_id.startswith(GAME_MARKET_INSTRUMENT_PREFIX)
+
+    def add_market_retire_listener(self, listener: Callable[[str], None]) -> None:
+        """Call ``listener(instrument_id)`` once when a game market is retired.
+
+        Runs outside ``_games_lock`` after the game leaves ``_games``; a failing listener
+        is logged without aborting retirement or skipping sibling listeners.
+        """
+        with self._games_lock:
+            self._retire_listeners.append(listener)
+
+    def _notify_retire_listeners(self, instrument_id: str) -> None:
+        with self._games_lock:
+            listeners = tuple(self._retire_listeners)
+        for listener in listeners:
+            try:
+                listener(instrument_id)
+            except Exception as exc:
+                logger.exception(
+                    "game_market_retire_listener_failed",
+                    extra={
+                        "instrument": instrument_id,
+                        "error": stored_class_name(exc),
+                    },
+                )
+
     def discovered_market(self, instrument_id: str) -> DiscoveredMarket | None:
-        """The tracked game's moneyline market, which a paper engine prices its fills from."""
+        """The tracked game's moneyline market, which live and paper engines price fills from."""
         with self._games_lock:
             state = self._games.get(instrument_id)
         if state is None:
@@ -502,8 +531,7 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
 
     def _is_known(self, instrument_id: str) -> bool:
         with self._games_lock:
-            tracked = instrument_id in self._games
-        return tracked or instrument_id in self._retired
+            return instrument_id in self._games or instrument_id in self._retired
 
     def _clear_pending_kickoff(self, instrument_id: str) -> None:
         with self._games_lock:
@@ -660,7 +688,11 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         game = state.game
         if game.closed:
             self._clear_pending_kickoff(game.instrument_id)
-            self._retired.add(game.instrument_id)
+            with self._games_lock:
+                already_retired = game.instrument_id in self._retired
+                self._retired.add(game.instrument_id)
+            if not already_retired:
+                self._notify_retire_listeners(game.instrument_id)
             return
         admit_at = game.kickoff - tracked.league.pre_game_window
         if now < admit_at:
@@ -746,8 +778,11 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
                 with self._games_lock:
                     self._games.pop(instrument_id, None)
                     self._tracked_meta.pop(instrument_id, None)
-                self._retired.add(instrument_id)
+                    already_retired = instrument_id in self._retired
+                    self._retired.add(instrument_id)
                 logger.info("game_market_game_retired", extra={"instrument": instrument_id})
+                if not already_retired:
+                    self._notify_retire_listeners(instrument_id)
 
     def _reread_tracked_game(
         self,

@@ -123,7 +123,13 @@ _POLYMARKET_FAMILY = InstrumentHeadFamily(
 POLYMARKET_DESCRIPTOR: Final[VenueDescriptor] = VenueDescriptor(
     venue_id=POLYMARKET_VENUE_ID,
     instrument_prefixes=frozenset(
-        {"polymarket", "polymarket_nba", "polymarket_mlb", "polymarket_tennis"}
+        {
+            "polymarket",
+            "polymarket_nba",
+            "polymarket_mlb",
+            "polymarket_tennis",
+            "polymarket_sports",
+        }
     ),
     credential_exchanges=frozenset({"polymarket"}),
     market_data_exchange=False,

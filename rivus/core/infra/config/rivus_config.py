@@ -2362,15 +2362,10 @@ class RivusConfig:
                 nba_feed_game_types_from_params(self.strategy_params)
             except NbaFeedGameTypesError as exc:
                 errors.append(str(exc))
-        # A game_market run discovers its games from a feed. Live execution for these games
-        # (registration, fees, funder) is not built, and one engine carries one game feed, so a
-        # venue-routed run or an nba + game_market mix is refused.
+        # A game_market run discovers its games from a feed. One engine carries one game feed,
+        # so mixing game_market with any other prediction universe is refused; line markets
+        # (spreads/totals) stay backtest-only.
         _game_market_feed = declares_game_market(self.mode, self.prediction_universes)
-        if _game_market_feed and ExecutionMode.routes_to_venue_value(self.mode):
-            errors.append(
-                "a game_market prediction universe is paper-only: live execution for game "
-                "markets is not built"
-            )
         if _game_market_feed and not all(
             declared_kind(filt) is PredictionUniverseKind.GAME_MARKET
             for filt in self.prediction_universes
