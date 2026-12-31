@@ -453,6 +453,8 @@ FIELD_INGESTION_SOURCE_JOB_MODE = "source"
 # ``mode`` of a job that repairs lost series and fetches older history for named fields and
 # instruments (``rivus.application.market_data.fields.prewarm.ensure_series_history``).
 FIELD_INGESTION_ENSURE_JOB_MODE = "ensure"
+# ``mode`` of a tenant-isolated BYO-key fetch job writing only to a user's private field root.
+FIELD_INGESTION_ENSURE_PRIVATE_JOB_MODE = "ensure_private"
 # Most instruments one ensure job may name: a large equity universe, inside the job deadline.
 FIELD_INGESTION_ENSURE_MAX_INSTRUMENTS: int = 1000
 

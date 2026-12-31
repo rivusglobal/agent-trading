@@ -254,6 +254,7 @@ WALLETEXPLORER_CLUSTER_NETFLOW_BTC = "walletexplorer_cluster_netflow_btc"
 # Root subdirectory under ``get_rivus_database_dir()/rivus-database`` where field
 # parquets live: ``.../fields/<field_name>/<safe_instrument>.parquet``.
 FIELDS_DIRNAME = "fields"
+USER_FIELDS_DIRNAME = "user_fields"
 RIVUS_DATABASE_DIRNAME = "rivus-database"
 # Env var that points a sandboxed finite-run child's field store at the run's private,
 # parent-staged field root instead of the canonical one.
