@@ -273,36 +273,58 @@ def _require_bool_flag(value: object, *, label: str) -> bool:
     raise TypeError(f"{label} must be a bool")
 
 
-def _validated_series_path(
-    base: Path, storage_name: str, instrument_id: str, *, label: str
-) -> Path:
-    """Build and verify ``<base>/<storage_name>/<safe_instrument>.parquet`` inside ``base``."""
+def _validated_field_dir(base: Path, storage_name: str, *, label: str) -> tuple[Path, Path, str]:
+    """Validate ``base`` and ``base / storage_name`` against traversal, symlinks, and escapes."""
     segment = _validate_storage_segment(storage_name, label=f"{label} field storage name")
-    canonical_id = canonical_field_instrument_id(instrument_id)
-    safe_inst = _safe_instrument(canonical_id)
-    if not safe_inst:
-        raise ValueError(f"{label} instrument_id produces empty filename: {instrument_id!r}")
-    filename = f"{safe_inst}.parquet"
-    if len(filename.encode("utf-8")) > _MAX_PATH_SEGMENT_BYTES:
-        raise ValueError(f"{label} filename exceeds {_MAX_PATH_SEGMENT_BYTES} bytes: {filename!r}")
     if base.is_symlink():
         raise ValueError(f"{label} root may not be a symlink: {base}")
     resolved_base = base.resolve()
     field_dir = base / segment
     if field_dir.is_symlink():
         raise ValueError(f"{label} field directory may not be a symlink: {field_dir}")
-    candidate = field_dir / filename
-    if candidate.is_symlink():
-        raise ValueError(f"{label} series file may not be a symlink: {candidate}")
     resolved_field_dir = field_dir.resolve()
     if resolved_field_dir != resolved_base / segment:
         raise ValueError(f"{label} field directory {field_dir} escapes {resolved_base}")
+    return resolved_base, field_dir, segment
+
+
+def _validated_series_path_for_read(
+    base: Path, storage_name: str, instrument_id: str, *, label: str
+) -> Path | None:
+    """Verify a read/presence series path, or return ``None`` for an empty ``instrument_id``."""
+    resolved_base, field_dir, segment = _validated_field_dir(base, storage_name, label=label)
+    if not is_str(instrument_id):
+        raise ValueError(f"{label} instrument_id must be a string")
+    if _has_control_chars(instrument_id):
+        raise ValueError(f"{label} instrument_id contains control characters: {instrument_id!r}")
+    canonical_id = canonical_field_instrument_id(instrument_id)
+    if not canonical_id.strip():
+        return None
+    safe_inst = _safe_instrument(canonical_id)
+    if not safe_inst:
+        return None
+    filename = f"{safe_inst}.parquet"
+    if len(filename.encode("utf-8")) > _MAX_PATH_SEGMENT_BYTES:
+        raise ValueError(f"{label} filename exceeds {_MAX_PATH_SEGMENT_BYTES} bytes: {filename!r}")
+    candidate = field_dir / filename
+    if candidate.is_symlink():
+        raise ValueError(f"{label} series file may not be a symlink: {candidate}")
     resolved_candidate = candidate.resolve()
     if (
         resolved_candidate != resolved_base / segment / filename
         or not resolved_candidate.is_relative_to(resolved_base)
     ):
         raise ValueError(f"{label} series path {candidate} escapes {resolved_base}")
+    return candidate
+
+
+def _validated_series_path(
+    base: Path, storage_name: str, instrument_id: str, *, label: str
+) -> Path:
+    """Build and verify ``<base>/<storage_name>/<safe_instrument>.parquet`` inside ``base``."""
+    candidate = _validated_series_path_for_read(base, storage_name, instrument_id, label=label)
+    if candidate is None:
+        raise ValueError(f"{label} instrument_id produces empty filename: {instrument_id!r}")
     return candidate
 
 
@@ -565,7 +587,8 @@ class FieldStore:
 
     def series_exists(self, name: str, instrument_id: str) -> bool:
         """Whether a series file exists for ``(name, instrument_id)`` under this store's root."""
-        return self._read_series_path(name, instrument_id).exists()
+        path = self._read_series_path(name, instrument_id)
+        return path is not None and path.exists()
 
     def existing_series_keys(self, pairs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Subset of ``pairs`` whose series file exists, via one directory scan per field dir."""
@@ -576,11 +599,13 @@ class FieldStore:
 
         def _scan(
             target_pairs: Sequence[tuple[str, str]],
-            path_fn: Callable[[str, str], Path],
+            path_fn: Callable[[str, str], Path | None],
         ) -> set[tuple[str, str]]:
             by_dir: dict[Path, list[tuple[str, str, str]]] = {}
             for name, instrument_id in target_pairs:
                 path = path_fn(name, instrument_id)
+                if path is None:
+                    continue
                 by_dir.setdefault(path.parent, []).append((name, instrument_id, path.name))
             found: set[tuple[str, str]] = set()
             for field_dir, items in by_dir.items():
@@ -596,7 +621,7 @@ class FieldStore:
                         found.add((name, instrument_id))
             return found
 
-        existing = _scan(unique_pairs, self._series_path)
+        existing = _scan(unique_pairs, self._series_path_for_read)
         if self._private_root is not None and self._allow_private_root:
             remaining = [
                 pair
@@ -631,29 +656,31 @@ class FieldStore:
         """The parquet file of ``(name, instrument_id)`` under this store (it may not exist)."""
         return self._series_path(name, instrument_id)
 
-    def _private_series_path(self, name: str, instrument_id: str) -> Path:
+    def _private_series_path(self, name: str, instrument_id: str) -> Path | None:
         assert self._private_root is not None
         _require_single_user_private_root(self._private_root, label="private_root")
-        return _validated_series_path(
+        return _validated_series_path_for_read(
             self._private_root,
             self._storage_name(name),
             instrument_id,
             label="private",
         )
 
-    def _read_series_path(self, name: str, instrument_id: str) -> Path:
-        primary = self._series_path(name, instrument_id)
+    def _read_series_path(self, name: str, instrument_id: str) -> Path | None:
+        primary = self._series_path_for_read(name, instrument_id)
         if (
-            primary.exists()
+            (primary is not None and primary.exists())
             or self._private_root is None
             or not self._allow_private_root
             or name in self._event_field_names
         ):
             return primary
         private_candidate = self._private_series_path(name, instrument_id)
-        return private_candidate if private_candidate.exists() else primary
+        if private_candidate is not None and private_candidate.exists():
+            return private_candidate
+        return primary
 
-    def _series_path(self, name: str, instrument_id: str) -> Path:
+    def _series_base_and_label(self, name: str) -> tuple[Path, str]:
         # Rooting is keyed off the explicit ``event_field_names`` allowlist, never
         # off the field's cadence: a durable ingested field may legitimately carry
         # ``cadence=EVENT`` (e.g. ``funding_rate``, whose settlements arrive at
@@ -672,6 +699,19 @@ class FieldStore:
             label = "primary"
         if _is_under_user_fields_root(base):
             _require_single_user_private_root(base, label=label)
+        return base, label
+
+    def _series_path_for_read(self, name: str, instrument_id: str) -> Path | None:
+        base, label = self._series_base_and_label(name)
+        return _validated_series_path_for_read(
+            base,
+            self._storage_name(name),
+            instrument_id,
+            label=label,
+        )
+
+    def _series_path(self, name: str, instrument_id: str) -> Path:
+        base, label = self._series_base_and_label(name)
         return _validated_series_path(
             base,
             self._storage_name(name),
@@ -703,7 +743,8 @@ class FieldStore:
             if name in NAN_COVERAGE_CHECKED_BAR_FIELDS:
                 self._assert_quote_volume_covered(instrument_id, name, view)
             return view
-        view = self._external_views.view(self._read_series_path(name, instrument_id))
+        path = self._read_series_path(name, instrument_id)
+        view = None if path is None else self._external_views.view(path)
         if view is None:
             raise FieldCoverageError(name, instrument_id, FIELD_BACKFILL_HINT)
         return view
@@ -770,7 +811,8 @@ class FieldStore:
             recorded_asof, had_unknown = self._last_split_unknown[key]
             if recorded_asof == asof:
                 return had_unknown
-        view = self._external_views.view(self._read_series_path(name, instrument_id))
+        path = self._read_series_path(name, instrument_id)
+        view = None if path is None else self._external_views.view(path)
         if view is None:
             return False
         cut = _availability_cut(view.timestamps, asof)
@@ -993,7 +1035,8 @@ class FieldStore:
     def read_stored(self, instrument_id: str, name: str) -> list[FieldObservation]:
         """Every row exactly as stored (no split adjustment): for writers and series copies."""
         self._definition(name)
-        view = self._external_views.view(self._read_series_path(name, instrument_id))
+        path = self._read_series_path(name, instrument_id)
+        view = None if path is None else self._external_views.view(path)
         if view is None:
             raise FieldCoverageError(name, instrument_id, FIELD_BACKFILL_HINT)
         return [
@@ -1569,13 +1612,13 @@ class FieldStore:
         """Preserve canonical divergence and pending-write checks on an empty write without
         taking a claim when the series is absent or matches its recorded identity."""
         self._require_writable()
+        path = self._series_path(name, instrument_id)
         if (
             name in self._event_field_names
             or self._root.resolve() != canonical_field_root().resolve()
         ):
             return
         storage_name = self._storage_name(name)
-        path = self._series_path(name, instrument_id)
         canonical_id = canonical_field_instrument_id(instrument_id)
         series_key = field_series_key(storage_name, canonical_id)
         held = require_coverage_ledger().content_of((series_key,)).get(series_key)
