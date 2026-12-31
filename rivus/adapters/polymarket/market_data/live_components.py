@@ -38,7 +38,7 @@ from rivus.adapters.polymarket.trading.funder_lease import (
     configured_polymarket_funder,
 )
 from rivus.adapters.polymarket.trading.types import ReconcileRetry
-from rivus.core.contracts.exchange import is_schedule_driven
+from rivus.core.contracts.exchange import declares_game_market, is_schedule_driven
 from rivus.core.infra.failures.capture import log_emitter, log_failure
 from rivus.core.infra.failures.closed import attempt
 from rivus.core.market_data import paths as market_data_paths
@@ -132,7 +132,9 @@ class _PolymarketLiveHooks:
         # A market discovered mid-stream has no spec at config time. The registration hook
         # is the only writer of both maps: ``_discovered_markets`` holds every one seen
         # (retry and fee bookkeeping), ``_discovered_specs`` only those the adapter may route.
-        self._discovers_markets = is_schedule_driven(config.mode, config.prediction_universes)
+        self._discovers_markets = is_schedule_driven(
+            config.mode, config.prediction_universes
+        ) or declares_game_market(config.mode, config.prediction_universes)
         self._discovered_markets: dict[str, DiscoveredMarket] = {}
         # Condition ids whose CURRENT schedule was captured and saved in this run: the only
         # ones the shared snapshot may price. A stored row from an earlier run must never
@@ -206,7 +208,6 @@ class _PolymarketLiveHooks:
         self._unmetered_registration_logged = BoundedLogOnce()
         self._capture_refused_logged = BoundedLogOnce()
         self._tokens_unresolved_logged = BoundedLogOnce()
-        self._retire_listener_attached = False
         # What the hooks need after ``startup``: the engine, and the funder lease
         # so the drain hook can release it without re-deriving the claim.
         self._engine: TradingEngine | None = None
@@ -616,11 +617,10 @@ class _PolymarketLiveHooks:
             self._price_discovered_market(market)
         ):
             return InstrumentActivation.DEFERRED
-        # ``runner._data_client`` is assigned after the components are built, so the
-        # listener attaches on the first discovered market.
-        if not self._retire_listener_attached:
-            self._runner._data_client.add_market_retire_listener(self._retire_market)
-            self._retire_listener_attached = True
+        # ``runner._data_client`` is assigned after the components are built, and a
+        # disconnect clears its listeners. Attaching here (idempotent on the client)
+        # re-attaches after reconnect without nesting ``_fee_state_lock``.
+        self._runner._data_client.add_market_retire_listener(self._retire_market)
         # Protected before the adapter can resolve it, then routable, then reconciled.
         self._activate_fee_coverage(instrument_id)
         self._discovered_specs[instrument_id] = market

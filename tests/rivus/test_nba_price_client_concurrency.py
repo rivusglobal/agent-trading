@@ -114,6 +114,8 @@ def test_one_sweep_is_concurrent_within_the_caps_and_retires_per_game(
         client._games[f"polymarket_nba:{n}"] = state
     retired: list[str] = []
     client.add_market_retire_listener(retired.append)
+    client.add_market_retire_listener(retired.append)
+    assert len(client._retire_listeners) == 1
 
     def end_after_one_sweep(_seconds: float) -> None:
         client._connected = False

@@ -26,6 +26,13 @@ _VALID_GAME_MARKET_TYPES: tuple[str, ...] = tuple(mt.value for mt in GameMarketT
 _MARKET_TYPES_ADAPTER: TypeAdapter[tuple[StrictStr, ...]] = TypeAdapter(tuple[StrictStr, ...])
 
 
+def parse_game_market_league(raw: object) -> LeagueSpec | VenueOnlyLeagueSpec:
+    """Parse and resolve a required ``league`` code against the league tables."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"game_market filter needs a string 'league', got {raw!r}")
+    return any_league_spec(raw)
+
+
 def parse_game_market_types(raw: object) -> tuple[GameMarketType, ...]:
     """Parse an optional ``market_types`` declaration; defaults to ``(MONEYLINE,)`` when omitted."""
     if raw is None:
@@ -103,8 +110,9 @@ class GameMarketFilter:
         Raises ``ValueError`` for a missing or non-string key, a bad date, an inverted range,
         or invalid ``market_types``, and ``UnknownLeagueError`` for a league code not in the table.
         """
+        league = parse_game_market_league(filt_dict.get("league"))
         values: dict[str, str] = {}
-        for key in ("league", "start_date", "end_date"):
+        for key in ("start_date", "end_date"):
             value = filt_dict.get(key)
             if not isinstance(value, str) or not value:
                 raise ValueError(f"game_market filter needs a string {key!r}, got {value!r}")
@@ -128,6 +136,4 @@ class GameMarketFilter:
         market_types = parse_game_market_types(filt_dict.get("market_types"))
         if "require_bars" in filt_dict:
             logger.warning("require_bars_ignored", extra={"asset_class": "game_market"})
-        return cls(
-            any_league_spec(values["league"]), first_day, last_day, market_types=market_types
-        )
+        return cls(league, first_day, last_day, market_types=market_types)
