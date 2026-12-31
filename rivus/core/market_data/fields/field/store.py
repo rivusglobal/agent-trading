@@ -110,7 +110,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9_\-]")
-_SAFE_USER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._%-]+$")
+_SAFE_USER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._%|+-]+$")
 
 
 def _safe_instrument(instrument_id: str) -> str:

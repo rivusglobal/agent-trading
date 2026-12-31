@@ -41,6 +41,14 @@ def test_user_field_root_encodes_user_id_under_user_fields_dir(
 
     assert root == tmp_path / "rivus-database" / "user_fields" / "alice%40example.com"
     assert root.resolve() != canonical_field_root().resolve()
+    assert (
+        user_field_root("auth0|alice-tenant")
+        == tmp_path / "rivus-database" / "user_fields" / "auth0|alice-tenant"
+    )
+    assert (
+        user_field_root("alice+tag@example.com")
+        == tmp_path / "rivus-database" / "user_fields" / "alice+tag%40example.com"
+    )
 
 
 @pytest.mark.parametrize(
