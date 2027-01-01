@@ -50,7 +50,12 @@ from rivus.core.contracts.market_event import EventType, MarketEvent
 from rivus.core.contracts.types import DataSyncState
 from rivus.core.infra.failures.closed import fail_closed
 from rivus.core.infra.failures.types import FailClosedFailure
-from rivus.core.market_data.bars.bar_builder import Frequency, bar_interval
+from rivus.core.market_data.bars.bar_builder import (
+    FREQUENCY_DELTAS,
+    Frequency,
+    bar_interval,
+    bucket_start_for_timestamp,
+)
 from rivus.core.market_data.bars.instrument_integrity import BarInstrumentMismatchError
 from rivus.core.market_data.client import Bar, MarketDataClient
 from rivus.core.market_data.fetch.errors import (
@@ -140,6 +145,9 @@ def _ends_within(start: datetime, frequency: str, window_start_ms: int, window_e
     """
     end_ms = int(bar_interval(start, Frequency(frequency))[1].timestamp() * 1000)
     return window_start_ms <= end_ms < window_end_ms
+
+
+_FREQUENCY_BY_VALUE: Final[dict[str, Frequency]] = {member.value: member for member in Frequency}
 
 
 def _require_bar_interval(frequency: str) -> None:
@@ -313,7 +321,7 @@ class OKXClient(MarketDataClient):
         self._recovery_gate.set()
         self._recovery_cutoff: Optional[datetime] = None
         self._books_since = datetime.min.replace(tzinfo=timezone.utc)
-        self._bar_frequencies: List[str] = []  # Frequencies for startup mid-hour check
+        self._bar_frequencies: List[str] = []  # Frequencies for startup mid-bar check
 
     @property
     def is_connected(self) -> bool:
@@ -444,7 +452,7 @@ class OKXClient(MarketDataClient):
             self._instruments = list(instruments)
             self._inst_ids = inst_ids
             self._instruments_by_type = instruments_by_type
-            self._bar_frequencies = frequencies or []  # Frequencies for startup mid-hour check
+            self._bar_frequencies = frequencies or []  # Frequencies for startup mid-bar check
 
             # Build instId -> prefix map and register with normalizer so events
             # get the correct "okx_perp:", "okx_spot:", etc. prefix.
@@ -1099,16 +1107,35 @@ class OKXClient(MarketDataClient):
 
     def _handle_mid_hour_startup(self) -> None:
         now_utc = datetime.now(timezone.utc)
-        hour_start_utc = now_utc.replace(minute=0, second=0, microsecond=0)
+        unknown_frequencies = [
+            freq for freq in self._bar_frequencies if freq not in _FREQUENCY_BY_VALUE
+        ]
+        if unknown_frequencies:
+            logger.warning(
+                "Skipping unknown bar frequencies in mid-bar startup check: %s",
+                unknown_frequencies,
+            )
+
+        bucket_starts = [
+            bucket_start_for_timestamp(now_utc, FREQUENCY_DELTAS[_FREQUENCY_BY_VALUE[freq]])
+            for freq in self._bar_frequencies
+            if freq in _FREQUENCY_BY_VALUE
+        ]
+        if not bucket_starts:
+            return
+
+        earliest_bucket_start = min(bucket_starts)
 
         logger.info(
-            "First connection at %s (hour started at %s). Checking for mid-hour startup...",
+            "First connection at %s (earliest bar bucket started at %s for frequencies=%s). "
+            "Checking for mid-bar startup...",
             now_utc.isoformat(),
-            hour_start_utc.isoformat(),
+            earliest_bucket_start.isoformat(),
+            self._bar_frequencies,
         )
 
-        if now_utc.minute == 0 and now_utc.second == 0:
-            logger.info("Process started at hour boundary, no sync needed")
+        if all(bucket_start == now_utc for bucket_start in bucket_starts):
+            logger.info("Process started at bar boundary, no sync needed")
             return
 
         if not self._has_gap_recovery_callbacks():
@@ -1116,21 +1143,19 @@ class OKXClient(MarketDataClient):
                 self._data_sync_state = DataSyncState.NORMAL
                 self._recovery_gate.set()
             logger.warning(
-                "OKX WebSocket started mid-hour at minute %s:%s with no gap-recovery callback "
+                "OKX WebSocket started mid-bar at %s with no gap-recovery callback "
                 "attached; earlier bars since %s are not backfilled and live delivery will "
                 "continue",
-                now_utc.minute,
-                now_utc.second,
-                hour_start_utc.isoformat(),
+                now_utc.isoformat(),
+                earliest_bucket_start.isoformat(),
             )
             return
 
         logger.warning(
-            "Process started mid-hour at minute %s:%s. "
+            "Process started mid-bar at %s. "
             "Triggering pause-and-sync to fetch complete bars from %s",
-            now_utc.minute,
-            now_utc.second,
-            hour_start_utc.isoformat(),
+            now_utc.isoformat(),
+            earliest_bucket_start.isoformat(),
         )
 
         # Transition to PAUSED to fetch missing bars
@@ -1142,10 +1167,10 @@ class OKXClient(MarketDataClient):
             self._on_gap()
 
         if self._on_reconnect is not None:
-            logger.info("Invoking on_reconnect callback for mid-hour startup recovery")
+            logger.info("Invoking on_reconnect callback for mid-bar startup recovery")
             t = threading.Thread(
                 target=self._run_reconnect_callback,
-                args=(datetime.now(timezone.utc),),
+                args=(now_utc,),
                 daemon=True,
                 name="okx-startup-sync",
             )
@@ -1189,7 +1214,7 @@ class OKXClient(MarketDataClient):
         )
         self._ping_thread.start()
 
-        # Mid-hour startup check runs AFTER _subscribe() and _reconnect_count reset
+        # Mid-bar startup check runs AFTER _subscribe() and _reconnect_count reset
         # so the sync thread's REST fetch does not race against missing subscriptions.
         if needs_mid_hour_check:
             self._handle_mid_hour_startup()
