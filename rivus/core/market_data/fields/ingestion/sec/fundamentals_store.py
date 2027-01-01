@@ -163,15 +163,26 @@ def _decode_cover_shares(
     if not metadata or _COVER_SHARES_KEY not in metadata:
         return ()
     raw = json.loads(metadata[_COVER_SHARES_KEY].decode("utf-8"))
-    return tuple(
-        SecCoverShareObservation(
-            as_of_date=date.fromisoformat(item["as_of_date"]),
-            filing_date=date.fromisoformat(item["filing_date"]),
-            accepted_at=datetime.fromisoformat(item["accepted_at"]).astimezone(timezone.utc),
-            shares=float(item["shares"]),
+    if not isinstance(raw, list):
+        raise TypeError("cover_shares metadata must decode to a JSON list")
+    out: list[SecCoverShareObservation] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise TypeError("cover_shares entry must be a JSON object")
+        raw_shares = item["shares"]
+        if isinstance(raw_shares, bool) or not isinstance(raw_shares, (int, float)):
+            raise TypeError(f"cover_shares.shares must be numeric, got {type(raw_shares).__name__}")
+        out.append(
+            SecCoverShareObservation(
+                as_of_date=date.fromisoformat(item["as_of_date"]),
+                filing_date=date.fromisoformat(item["filing_date"]),
+                accepted_at=_require_utc(
+                    datetime.fromisoformat(item["accepted_at"]), "cover_shares.accepted_at"
+                ),
+                shares=float(raw_shares),
+            )
         )
-        for item in raw
-    )
+    return tuple(out)
 
 
 def _split_multiplier_for_period(
@@ -460,8 +471,8 @@ def select_cover_shares(
         _require_utc(as_of, "as_of")
         if as_of is not None
         else max(
-            *(obs.accepted_at for obs in bundle.cover_shares),
-            *(p.accepted_at for p in bundle.periods),
+            [obs.accepted_at for obs in bundle.cover_shares]
+            + [p.accepted_at for p in bundle.periods]
         )
     )
     visible = sorted(

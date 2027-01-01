@@ -740,12 +740,46 @@ def _is_zero_dilution_basic_eps(
 
 def _span_positive_share_map(
     entries: list[SecFactEntry],
+    *,
+    take_max: bool = False,
 ) -> dict[tuple[str, str, str], float]:
     out: dict[tuple[str, str, str], float] = {}
     for entry in entries:
-        if "start" in entry and float(entry["val"]) > 0.0:
-            out.setdefault((_filing_key(entry), entry["start"], entry["end"]), float(entry["val"]))
+        if "start" not in entry:
+            continue
+        val = float(entry["val"])
+        if val <= 0.0:
+            continue
+        key = (_filing_key(entry), entry["start"], entry["end"])
+        if take_max:
+            prev = out.get(key)
+            if prev is None or val > prev:
+                out[key] = val
+        else:
+            out.setdefault(key, val)
     return out
+
+
+def _filings_with_observed_eps_dilution(
+    facts: dict[str, list[SecFactEntry]],
+) -> frozenset[str]:
+    """Filings that report ``EarningsPerShareDiluted`` distinct from ``EarningsPerShareBasic``."""
+    basic_by_key: dict[tuple[str, str, str], float] = {
+        (_filing_key(e), e["start"], e["end"]): float(e["val"])
+        for e in facts.get(_BASIC_EPS_TAG, [])
+        if "start" in e
+    }
+    diluted_filings: set[str] = set()
+    for entry in facts.get(_DILUTED_EPS_ONLY_TAG, []):
+        if "start" not in entry:
+            continue
+        fkey = _filing_key(entry)
+        basic_val = basic_by_key.get((fkey, entry["start"], entry["end"]))
+        if basic_val is not None and not math.isclose(
+            basic_val, float(entry["val"]), rel_tol=1e-4, abs_tol=1e-4
+        ):
+            diluted_filings.add(fkey)
+    return frozenset(diluted_filings)
 
 
 def _with_verified_zero_dilution_basic_eps(
@@ -768,21 +802,26 @@ def _with_verified_zero_dilution_basic_eps(
         facts.get("WeightedAverageNumberOfSharesOutstandingBasic", [])
     )
     dil_sh_by_key = _span_positive_share_map(
-        facts.get("WeightedAverageNumberOfDilutedSharesOutstanding", [])
+        facts.get("WeightedAverageNumberOfDilutedSharesOutstanding", []), take_max=True
     )
+    diluted_filings = _filings_with_observed_eps_dilution(facts)
 
     promoted: list[SecFactEntry] = []
     for entry in basic_eps_entries:
         if "start" not in entry:
             continue
-        key = (_filing_key(entry), entry["start"], entry["end"])
+        fkey = _filing_key(entry)
+        key = (fkey, entry["start"], entry["end"])
         if key in diluted_keys:
+            continue
+        dil_sh = dil_sh_by_key.get(key)
+        if dil_sh is None and fkey in diluted_filings:
             continue
         if _is_zero_dilution_basic_eps(
             float(entry["val"]),
             ni_by_key.get(key),
             basic_sh_by_key.get(key),
-            dil_sh_by_key.get(key),
+            dil_sh,
         ):
             promoted.append(entry)
             diluted_keys.add(key)
@@ -1554,7 +1593,11 @@ def _derive_short_term_debt(tag_map: Mapping[str, float]) -> float | None:
     ):
         mat_12m = tag_map[_LT_DEBT_MATURITIES_12M_TAG]
         curr_liab = _first_in_map(tag_map, _CURRENT_LIABILITIES_TAGS)
-        if mat_12m >= 0.0 and (curr_liab is None or mat_12m <= curr_liab):
+        if (
+            curr_liab is not None
+            and mat_12m >= 0.0
+            and (st_borrowings or 0.0) + mat_12m <= curr_liab
+        ):
             curr_lt = mat_12m
     sum_parts: float | None = None
     if st_borrowings is not None or curr_lt is not None:

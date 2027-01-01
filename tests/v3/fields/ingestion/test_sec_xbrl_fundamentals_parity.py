@@ -1315,3 +1315,231 @@ def test_build_company_fundamentals_end_to_end_cat_debt_and_cvx_revenue(tmp_path
         p for p in store.read_bundle("CVX").periods if p.period_type is FundamentalPeriodType.ANNUAL
     ][0]
     assert cvx_fy.revenue == pytest.approx(225_780e6)
+
+
+# ---------------------------------------------------------------------------
+# 7. Hardening regressions: review edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_cover_shares_single_observation_and_malformed_metadata_rejected() -> None:
+    single = SecCoverShareObservation(
+        as_of_date=date(2026, 10, 26),
+        filing_date=date(2026, 10, 29),
+        accepted_at=_utc(2026, 10, 29),
+        shares=500_000_000.0,
+    )
+    bundle = SecFundamentalsBundle(periods=(), cover_shares=(single,))
+    assert select_cover_shares(bundle) == (single,)
+
+    from rivus.core.market_data.fields.ingestion.sec.fundamentals_store import (
+        _COVER_SHARES_KEY,
+        _decode_cover_shares,
+    )
+
+    naive_payload = json.dumps(
+        [
+            {
+                "as_of_date": "2026-10-26",
+                "filing_date": "2026-10-29",
+                "accepted_at": "2026-10-29T21:00:00",
+                "shares": 100.0,
+            }
+        ]
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="UTC"):
+        _decode_cover_shares({_COVER_SHARES_KEY: naive_payload})
+
+    bool_payload = json.dumps(
+        [
+            {
+                "as_of_date": "2026-10-26",
+                "filing_date": "2026-10-29",
+                "accepted_at": "2026-10-29T21:00:00+00:00",
+                "shares": True,
+            }
+        ]
+    ).encode("utf-8")
+    with pytest.raises(TypeError, match="numeric"):
+        _decode_cover_shares({_COVER_SHARES_KEY: bool_payload})
+
+
+def test_unclassified_reit_does_not_double_count_mat12m() -> None:
+    reit_facts = filter_fundamental_facts(
+        _companyfacts(
+            {
+                "Revenues": (
+                    "USD",
+                    [_dur(("2025-01-01", "2025-12-31"), 2_000e6, "2026-02-20", form="10-K")],
+                ),
+                "LongTermDebtAndCapitalLeaseObligations": (
+                    "USD",
+                    [_inst("2025-12-31", 10_000e6, "2026-02-20", form="10-K")],
+                ),
+                "LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths": (
+                    "USD",
+                    [_inst("2025-12-31", 1_500e6, "2026-02-20", form="10-K")],
+                ),
+            }
+        )
+    )
+    periods, _ = extract_fundamental_periods(
+        reit_facts, "REIT", date(2025, 1, 1), date(2026, 12, 31)
+    )
+    fy = [p for p in periods if p.period_type is FundamentalPeriodType.ANNUAL][0]
+    assert fy.short_term_debt is None
+    assert fy.long_term_debt == pytest.approx(10_000e6)
+
+
+def test_company_analysis_refuses_cross_period_net_debt_to_equity() -> None:
+    fy25 = SecFundamentalPeriod(
+        instrument_id="CAT",
+        period_type=FundamentalPeriodType.TTM,
+        form="10-K",
+        fiscal_period_end=date(2025, 12, 31),
+        filing_date=date(2026, 2, 13),
+        accepted_at=_utc(2026, 2, 13),
+        revenue=64_800e6,
+        net_profit=10_790e6,
+        diluted_eps=22.05,
+        diluted_shares=489e6,
+        short_term_debt=5_514e6,
+        long_term_debt=30_696e6,
+        cash_and_short_term_investments=6_900e6,
+        equity=20_000e6,
+    )
+    q3_26 = SecFundamentalPeriod(
+        instrument_id="CAT",
+        period_type=FundamentalPeriodType.TTM,
+        form="10-Q",
+        fiscal_period_end=date(2026, 9, 30),
+        filing_date=date(2026, 11, 4),
+        accepted_at=_utc(2026, 11, 4),
+        revenue=77_770e6,
+        net_profit=11_830e6,
+        diluted_eps=25.48,
+        diluted_shares=464e6,
+        short_term_debt=None,
+        long_term_debt=None,
+        cash_and_short_term_investments=None,
+        equity=21_400e6,
+    )
+    report = build_company_analysis(
+        CompanyAnalysisInput(
+            ticker="CAT",
+            company_name="Caterpillar Inc.",
+            bundle=SecFundamentalsBundle(
+                periods=(fy25, q3_26),
+                company_metadata=SecCompanyMetadata(sic="3531"),
+            ),
+            daily_closes=(DailyClosePoint(day=date(2026, 12, 31), close=567.74),),
+            as_of=_utc(2026, 12, 31),
+        )
+    )
+    checks = {chk.key: chk for area in report.areas for chk in area.checks}
+    assert checks["net_debt_to_equity_under_40"].state is CheckState.MISSING
+
+
+def test_class_of_stock_rejects_zero_eps_voting_shell_and_non_class_member_regex() -> None:
+    from rivus.adapters.sec.xbrl_filing_shares import _member_class_letter
+
+    assert _member_class_letter("CommonClassAMember") == "A"
+    assert _member_class_letter("EquivalentClassBMember") == "B"
+    assert _member_class_letter("ClassCommonStockMember") == "COMMON"
+    assert _member_class_letter("CommonClassMember") is None
+
+    filing = FilingDescriptor(
+        cik=999999, form="10-Q", filing_date="2026-11-05", accession_number="acc-upc"
+    )
+    xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL}>'
+        '<xbrli:unit id="s"><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unit>'
+        '<xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:unit id="e"><xbrli:divide>'
+        "<xbrli:unitNumerator><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unitNumerator>"
+        "<xbrli:unitDenominator><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unitDenominator>"
+        "</xbrli:divide></xbrli:unit>"
+        '<xbrli:context id="q"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000999999</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period>"
+        "<xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate>"
+        "</xbrli:period></xbrli:context>"
+        '<xbrli:context id="qa"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000999999</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">'
+        "us-gaap:CommonClassAMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period>"
+        "<xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate>"
+        "</xbrli:period></xbrli:context>"
+        '<xbrli:context id="qb"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000999999</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">'
+        "us-gaap:CommonClassBMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period>"
+        "<xbrli:startDate>2026-07-01</xbrli:startDate><xbrli:endDate>2026-09-30</xbrli:endDate>"
+        "</xbrli:period></xbrli:context>"
+        '<us-gaap:NetIncomeLoss contextRef="q" unitRef="u">200000000</us-gaap:NetIncomeLoss>'
+        '<us-gaap:WeightedAverageNumberOfSharesOutstandingBasic contextRef="qa" unitRef="s">'
+        "100000000</us-gaap:WeightedAverageNumberOfSharesOutstandingBasic>"
+        '<us-gaap:WeightedAverageNumberOfSharesOutstandingBasic contextRef="qb" unitRef="s">'
+        "100000000</us-gaap:WeightedAverageNumberOfSharesOutstandingBasic>"
+        '<us-gaap:EarningsPerShareDiluted contextRef="qa" unitRef="e">'
+        "2.00</us-gaap:EarningsPerShareDiluted>"
+        '<us-gaap:EarningsPerShareDiluted contextRef="qb" unitRef="e">'
+        "0.00</us-gaap:EarningsPerShareDiluted>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    out = extract_class_of_stock_filing_facts(xml, filing=filing, instrument_id="us_equity:UPC")
+    assert out["EarningsPerShareDiluted"][0]["val"] == pytest.approx(2.00)
+    assert out["WeightedAverageNumberOfSharesOutstandingBasic"][0]["val"] == pytest.approx(100e6)
+
+
+def test_segmented_debt_excludes_domain_nets_eliminations_and_scopes_sides() -> None:
+    cal = _cal_xml(
+        [
+            (
+                "BalanceSheet",
+                [
+                    ("us-gaap_LiabilitiesCurrent", "us-gaap_LongTermDebtCurrent", "1.0"),
+                    ("us-gaap_Liabilities", "us-gaap_LongTermDebtNoncurrent", "1.0"),
+                    ("us-gaap_Liabilities", "us-gaap_LiabilitiesCurrent", "1.0"),
+                ],
+            )
+        ]
+    )
+    xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL}>'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="dom"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000018230</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "us-gaap:SegmentDomain</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="op"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000018230</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "cat:OperatingSegmentsMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="elim"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000018230</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "cat:IntersegmentEliminationMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period></xbrli:context>"
+        '<us-gaap:LongTermDebtCurrent contextRef="op" unitRef="usd">'
+        "900000000</us-gaap:LongTermDebtCurrent>"
+        '<us-gaap:LongTermDebtNoncurrent contextRef="dom" unitRef="usd">'
+        "5000000000</us-gaap:LongTermDebtNoncurrent>"
+        '<us-gaap:LongTermDebtNoncurrent contextRef="op" unitRef="usd">'
+        "5800000000</us-gaap:LongTermDebtNoncurrent>"
+        '<us-gaap:LongTermDebtNoncurrent contextRef="elim" unitRef="usd">'
+        "-800000000</us-gaap:LongTermDebtNoncurrent>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    filing = FilingDescriptor(
+        cik=18230, form="10-Q", filing_date="2026-11-04", accession_number="0000018230-26-000100"
+    )
+    lt_only = extract_segmented_balance_sheet_debt(
+        cal, xml, filing=filing, include_short_term=False, include_long_term=True
+    )
+    assert "LongTermDebtCurrent" not in lt_only
+    assert lt_only["LongTermDebtNoncurrent"][0]["val"] == pytest.approx(5_000e6)

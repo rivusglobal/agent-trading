@@ -3566,7 +3566,17 @@ def _build_health_area(ctx: _AreaBuildContext) -> AnalysisArea:
     nd_spec = ("net_debt_to_equity_under_40", "Net debt to equity under 40%", "under 40%")
     if non_pos_eq:
         nd_chk = _check_na(nd_spec, end, src, "Does not apply when equity is zero or negative")
-    elif ctx.derived.net_debt is not None and eq_pos is not None:
+    elif (
+        ctx.derived.net_debt is not None
+        and eq_pos is not None
+        and _fields_same_period(
+            ctx,
+            "short_term_debt",
+            "long_term_debt",
+            "cash_and_short_term_investments",
+            "equity",
+        )
+    ):
         nd_to_eq = ctx.derived.net_debt / eq_pos
         nd_chk = AnalysisCheck(
             "net_debt_to_equity_under_40",

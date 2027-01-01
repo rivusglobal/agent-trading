@@ -85,6 +85,8 @@ _ATTR_XLINK_FROM = f"{{{_XLINK_NS}}}from"
 _ATTR_XLINK_TO = f"{{{_XLINK_NS}}}to"
 
 _NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MAX_CAL_XML_BYTES = 16 * 1024 * 1024
 
 _BS_ST_DEBT_TAGS: frozenset[str] = frozenset(
     {
@@ -105,14 +107,6 @@ _BS_LT_DEBT_TAGS: frozenset[str] = frozenset(
         "LongTermNotesPayable",
         "LongTermNotesAndLoans",
         "ConvertibleDebtNoncurrent",
-    }
-)
-_UNCLASSIFIED_SEGMENT_DEBT_TAGS: frozenset[str] = frozenset(
-    {
-        *_BS_ST_DEBT_TAGS,
-        *_BS_LT_DEBT_TAGS,
-        "CommercialPaperAndBankLoans",
-        "NotesPayable",
     }
 )
 
@@ -138,8 +132,8 @@ class _CalDebtTags:
 @dataclass(frozen=True)
 class _SegmentInstantContext:
     instant: str
-    axis: str
-    member: str
+    axis: str | None
+    member: str | None
 
 
 @dataclass(frozen=True)
@@ -150,6 +144,7 @@ class _DurationContext:
 
 @dataclass(frozen=True)
 class _RawUsdFact:
+    ns_uri: str
     local: str
     context_ref: str
     unit_ref: str
@@ -157,7 +152,7 @@ class _RawUsdFact:
 
 
 def _is_safe_name(name: str) -> bool:
-    return bool(name) and "/" not in name and "\\" not in name and ".." not in name
+    return bool(name) and ".." not in name and _SAFE_NAME_RE.match(name) is not None
 
 
 def select_xbrl_calculation_filename(filenames: Iterable[str], primary_document: str) -> str | None:
@@ -207,6 +202,10 @@ def _parse_calculation_arcs(
     cal_bytes: bytes,
 ) -> list[list[tuple[tuple[str, str], tuple[str, str], float]]]:
     """Parse ``_cal.xml`` into per-link lists of ``(parent_pair, child_pair, weight)``."""
+    if len(cal_bytes) > _MAX_CAL_XML_BYTES:
+        raise ValueError(
+            f"XBRL calculation linkbase exceeds {_MAX_CAL_XML_BYTES} bytes ({len(cal_bytes)})"
+        )
     try:
         root = SafeElementTree.fromstring(cal_bytes)
     except (ElementTree.ParseError, DefusedXmlException) as exc:
@@ -276,32 +275,35 @@ def _is_allowed_segment_axis(dim_ns: str, dim_local: str) -> bool:
     return dim_local.endswith("BusinessGroupAxis")
 
 
-def _single_segment_axis_member(
+def _classify_segment_instant_axis(
     entity_elem: ElementTree.Element,
     context_elem: ElementTree.Element,
     ns_by_elem: Mapping[ElementTree.Element, dict[str, str]],
-) -> tuple[str, str] | None:
+) -> tuple[bool, str | None, str | None]:
+    """Return ``(accepted, axis, member)``; ``(True, None, None)`` marks undimensioned contexts."""
     members: list[tuple[tuple[str, str], tuple[str, str]]] = []
     for container in (entity_elem.find(TAG_SEGMENT), context_elem.find(TAG_SCENARIO)):
         if container is None:
             continue
         for child in container:
             if child.tag != _TAG_EXPLICIT_MEMBER:
-                return None
+                return False, None, None
             child_ns = ns_by_elem.get(child, {})
             dim_qname = resolve_qname(
                 child.attrib.get("dimension", ""), child_ns, use_default_ns=False
             )
             mem_qname = resolve_qname(child.text or "", child_ns, use_default_ns=True)
             if dim_qname is None or mem_qname is None:
-                return None
+                return False, None, None
             members.append((dim_qname, mem_qname))
+    if not members:
+        return True, None, None
     if len(members) != 1:
-        return None
+        return False, None, None
     (dim_ns, dim_local), (mem_ns, mem_local) = members[0]
-    if not _is_allowed_segment_axis(dim_ns, dim_local):
-        return None
-    return f"{dim_ns}#{dim_local}", f"{mem_ns}#{mem_local}"
+    if not _is_allowed_segment_axis(dim_ns, dim_local) or mem_local.endswith("Domain"):
+        return False, None, None
+    return True, f"{dim_ns}#{dim_local}", f"{mem_ns}#{mem_local}"
 
 
 def _matches_cik(entity_elem: ElementTree.Element, expected_cik: int) -> bool:
@@ -331,12 +333,10 @@ def _parse_segment_instant_context(
     instant_date = parse_iso_date(instant_el.text)
     if instant_date is None or instant_date > filing_date_parsed:
         return None
-    axis_member = _single_segment_axis_member(entity, context_elem, ns_by_elem)
-    if axis_member is None:
+    accepted, axis, member = _classify_segment_instant_axis(entity, context_elem, ns_by_elem)
+    if not accepted:
         return None
-    return _SegmentInstantContext(
-        instant=instant_date.isoformat(), axis=axis_member[0], member=axis_member[1]
-    )
+    return _SegmentInstantContext(instant=instant_date.isoformat(), axis=axis, member=member)
 
 
 def _parse_undimensioned_duration_context(
@@ -387,7 +387,9 @@ def _parse_raw_usd_fact(
     unit_ref = elem.attrib.get("unitRef", "").strip()
     if value is None or not ctx_ref or not unit_ref:
         return None
-    return _RawUsdFact(local=local, context_ref=ctx_ref, unit_ref=unit_ref, value=value)
+    return _RawUsdFact(
+        ns_uri=ns_uri, local=local, context_ref=ctx_ref, unit_ref=unit_ref, value=value
+    )
 
 
 def _record_usd_unit(
@@ -494,23 +496,45 @@ def _sum_segment_members(
 ) -> float | None:
     if not members_map or any(len(vals) != 1 for vals in members_map.values()):
         return None
-    total = sum(next(iter(vals)) for vals in members_map.values())
+    values = [next(iter(vals)) for vals in members_map.values()]
+    if not any(v > 0.0 for v in values):
+        return None
+    total = sum(values)
     return total if math.isfinite(total) and total >= 0.0 else None
 
 
 def _collapse_segment_debt_totals(
     grouped: Mapping[tuple[str, str, str], Mapping[str, set[float]]],
+    undim_tag_instants: frozenset[tuple[str, str]],
 ) -> dict[tuple[str, str], float]:
     best_by_tag_instant: dict[tuple[str, str], float] = {}
     for (tag, instant, _axis), members_map in sorted(grouped.items()):
+        key = (tag, instant)
+        if key in undim_tag_instants:
+            continue
         total = _sum_segment_members(members_map)
         if total is None:
             continue
-        key = (tag, instant)
         prev = best_by_tag_instant.get(key)
         if prev is None or total > prev:
             best_by_tag_instant[key] = total
     return best_by_tag_instant
+
+
+def _select_segment_target_tags(
+    cal_bytes: bytes | None,
+    *,
+    include_short_term: bool,
+    include_long_term: bool,
+) -> frozenset[str]:
+    if cal_bytes is not None:
+        cal_tags = balance_sheet_debt_tags_from_cal(cal_bytes)
+        st_tags = cal_tags.short_term if include_short_term else frozenset()
+        lt_tags = cal_tags.long_term if include_long_term else frozenset()
+        return st_tags | lt_tags
+    st_tags = _BS_ST_DEBT_TAGS if include_short_term else frozenset()
+    lt_tags = _BS_LT_DEBT_TAGS if include_long_term else frozenset()
+    return st_tags | lt_tags
 
 
 def extract_segmented_balance_sheet_debt(
@@ -518,6 +542,8 @@ def extract_segmented_balance_sheet_debt(
     xml_bytes: bytes,
     *,
     filing: FilingDescriptor,
+    include_short_term: bool = True,
+    include_long_term: bool = True,
 ) -> dict[str, list[SecFactEntry]]:
     """Sum single-segment-axis Balance Sheet debt lines from one 10-Q/10-K filing."""
     filing_date_parsed = parse_iso_date(filing.filing_date)
@@ -525,10 +551,10 @@ def extract_segmented_balance_sheet_debt(
         raise ValueError(f"Invalid filing_date {filing.filing_date!r}")
     if filing.form not in ("10-Q", "10-K"):
         return {}
-    target_tags = (
-        balance_sheet_debt_tags_from_cal(cal_bytes).all_tags
-        if cal_bytes is not None
-        else _UNCLASSIFIED_SEGMENT_DEBT_TAGS
+    target_tags = _select_segment_target_tags(
+        cal_bytes,
+        include_short_term=include_short_term,
+        include_long_term=include_long_term,
     )
     if not target_tags:
         return {}
@@ -539,19 +565,24 @@ def extract_segmented_balance_sheet_debt(
         filing_date_parsed=filing_date_parsed,
         target_tags=target_tags,
     )
+    undim_tag_instants: set[tuple[str, str]] = set()
     grouped: dict[tuple[str, str, str], dict[str, set[float]]] = {}
     for fact in raw_facts:
-        if fact.unit_ref not in usd_units or fact.value < 0.0:
+        if fact.unit_ref not in usd_units:
             continue
         ctx = contexts.get(fact.context_ref)
         if ctx is None:
+            continue
+        if ctx.axis is None or ctx.member is None:
+            undim_tag_instants.add((fact.local, ctx.instant))
             continue
         grouped.setdefault((fact.local, ctx.instant, ctx.axis), {}).setdefault(
             ctx.member, set()
         ).add(fact.value)
 
+    collapsed = _collapse_segment_debt_totals(grouped, frozenset(undim_tag_instants))
     extracted: dict[str, list[SecFactEntry]] = {}
-    for (tag, instant), total in sorted(_collapse_segment_debt_totals(grouped).items()):
+    for (tag, instant), total in sorted(collapsed.items()):
         entry: SecFactEntry = {
             "end": instant,
             "val": total,
@@ -692,7 +723,7 @@ def extract_operating_revenues_adjustment(
         if ctx is None:
             continue
         span = (ctx.start, ctx.end)
-        if fact.local == "Revenues":
+        if fact.local == "Revenues" and fact.ns_uri.startswith(US_GAAP_NS_PREFIX):
             prev = revenues_by_span.get(span)
             if prev is None or fact.value > prev:
                 revenues_by_span[span] = fact.value
@@ -955,6 +986,8 @@ def _enrich_one_filing(
     instrument_id: str,
 ) -> None:
     nodash = filing.accession_number.replace("-", "")
+    if not nodash.isdigit():
+        return
     base_url = ARCHIVES_DIR_URL_TEMPLATE.format(cik=filing.cik, accession_nodashes=nodash)
     index_bytes = client.fetch_raw_document(f"{base_url}/index.json")
     filenames = parse_index_filenames(index_bytes)
@@ -992,7 +1025,13 @@ def _enrich_one_filing(
         )
         _merge_missing_entries(raw_facts, class_facts, accn=filing.accession_number)
     if debt_cal_actionable:
-        debt_facts = extract_segmented_balance_sheet_debt(cal_bytes, xml_bytes, filing=filing)
+        debt_facts = extract_segmented_balance_sheet_debt(
+            cal_bytes,
+            xml_bytes,
+            filing=filing,
+            include_short_term=needs.segment_debt_st,
+            include_long_term=needs.segment_debt_lt,
+        )
         _merge_missing_entries(raw_facts, debt_facts, accn=filing.accession_number)
     if rev_cal_actionable and cal_bytes is not None:
         adjustments = extract_operating_revenues_adjustment(cal_bytes, xml_bytes, filing=filing)
@@ -1029,7 +1068,7 @@ def enrich_fundamental_raw_facts(
             continue
         try:
             _enrich_one_filing(client, filing, filing_needs, enriched, request.instrument_id)
-        except (ValueError, KeyError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             logger.warning(
                 "sec_xbrl_filing_enrichment_skipped",
                 extra={

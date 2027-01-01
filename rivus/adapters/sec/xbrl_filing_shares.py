@@ -87,7 +87,8 @@ _EXCLUDED_CLASS_TOKENS: tuple[str, ...] = (
     "depositary",
     "redeemable",
 )
-_CLASS_LETTER_RE = re.compile(r"class([a-z])(\d*)", re.IGNORECASE)
+_CLASS_LETTER_RE = re.compile(r"Class([A-Z])(?=[A-Z0-9_]|$)")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CLASS_EPS_TAGS: tuple[str, ...] = (
     "EarningsPerShareDiluted",
     "EarningsPerShareBasicAndDiluted",
@@ -198,7 +199,7 @@ class SecFilingDocumentsClient(Protocol):
 
 
 def _is_safe_filename(name: str) -> bool:
-    return bool(name) and "/" not in name and "\\" not in name and ".." not in name
+    return bool(name) and ".." not in name and _SAFE_FILENAME_RE.match(name) is not None
 
 
 def select_xbrl_instance_filename(filenames: Iterable[str], primary_document: str) -> str | None:
@@ -690,8 +691,19 @@ def _matched_filings_from_arrays(
 
 def parse_index_filenames(index_bytes: bytes) -> list[str]:
     payload = json.loads(index_bytes.decode("utf-8"))
-    items = payload["directory"]["item"]
-    return [item["name"] for item in items if isinstance(item.get("name"), str)]
+    if not isinstance(payload, Mapping):
+        raise TypeError("Malformed EDGAR index.json payload")
+    directory = payload.get("directory")
+    if not isinstance(directory, Mapping):
+        raise TypeError("Malformed EDGAR index.json directory")
+    items = directory.get("item")
+    if not isinstance(items, list):
+        raise TypeError("Malformed EDGAR index.json item list")
+    return [
+        item["name"]
+        for item in items
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str)
+    ]
 
 
 def fetch_filing_share_facts(
@@ -1167,13 +1179,13 @@ def _resolve_equal_rights_span(
     ni: float | None,
 ) -> dict[str, float]:
     out: dict[str, float] = {}
+    avg_eps = (sum(eps_vals) / len(eps_vals)) if eps_vals else None
     if basic_by_mem:
         total_basic = sum(basic_by_mem.values())
-        sample_eps = eps_vals[0] if eps_vals else None
         if (
-            sample_eps is None
+            avg_eps is None
             or ni is None
-            or _reconciles_ni(ni, sample_eps, total_basic, _CLASS_SUM_SANITY_TOL)
+            or _reconciles_ni(ni, avg_eps, total_basic, _CLASS_SUM_SANITY_TOL)
         ):
             out["WeightedAverageNumberOfSharesOutstandingBasic"] = total_basic
     for dil_tag in (
@@ -1185,13 +1197,35 @@ def _resolve_equal_rights_span(
             for m, samples in span_shares.get(dil_tag, {}).items()
             if not _is_equivalent_member(m) and (val := _consistent_value(samples)) is not None
         }
-        if d_mems:
-            out[dil_tag] = sum(d_mems.values())
-    if eps_tag_used is not None and eps_vals:
-        avg_eps = sum(eps_vals) / len(eps_vals)
+        if not d_mems:
+            continue
+        total_dil = sum(d_mems.values())
+        if (
+            avg_eps is None
+            or ni is None
+            or _reconciles_ni(ni, avg_eps, total_dil, _CLASS_SUM_SANITY_TOL)
+        ):
+            out[dil_tag] = total_dil
+    if eps_tag_used is not None and avg_eps is not None:
         basic_tot = out.get("WeightedAverageNumberOfSharesOutstandingBasic")
-        if eps_tag_used != "EarningsPerShareBasic" or (
-            basic_tot is not None and _reconciles_ni(ni, avg_eps, basic_tot, _CLASS_RECONCILE_TOL)
+        ref_tot = (
+            basic_tot
+            if eps_tag_used == "EarningsPerShareBasic"
+            else (
+                out.get("WeightedAverageNumberOfDilutedSharesOutstanding")
+                or out.get("WeightedAverageNumberOfShareOutstandingBasicAndDiluted")
+                or basic_tot
+            )
+        )
+        if eps_tag_used == "EarningsPerShareBasic":
+            if basic_tot is not None and _reconciles_ni(
+                ni, avg_eps, basic_tot, _CLASS_RECONCILE_TOL
+            ):
+                out[eps_tag_used] = avg_eps
+        elif (
+            ni is None
+            or ref_tot is None
+            or _reconciles_ni(ni, avg_eps, ref_tot, _CLASS_SUM_SANITY_TOL)
         ):
             out[eps_tag_used] = avg_eps
     return out
@@ -1227,11 +1261,14 @@ def _resolve_span_per_class(
         return {}, {}
 
     eps_vals = list(eps_by_mem.values())
-    nonzero_eps = [v for v in eps_vals if abs(v) >= _CLASS_MIN_EPS_FOR_RECON]
-    equal_rights = not nonzero_eps or (
-        (min(nonzero_eps) > 0.0) == (max(nonzero_eps) > 0.0)
-        and abs(max(nonzero_eps) - min(nonzero_eps))
-        <= _CLASS_EQUAL_EPS_TOL * max(abs(v) for v in nonzero_eps)
+    max_abs_eps = max((abs(v) for v in eps_vals), default=0.0)
+    equal_rights = (
+        not eps_vals
+        or max_abs_eps < _CLASS_MIN_EPS_FOR_RECON
+        or (
+            (min(eps_vals) > 0.0) == (max(eps_vals) > 0.0)
+            and abs(max(eps_vals) - min(eps_vals)) <= _CLASS_EQUAL_EPS_TOL * max_abs_eps
+        )
     )
     if equal_rights:
         return _resolve_equal_rights_span(span_shares, basic_by_mem, eps_tag_used, eps_vals, ni), {}
@@ -1297,7 +1334,7 @@ def _resolve_cover_instant(
 class _ClassFactBuckets:
     undim_cover_instants: set[str]
     cover_by_instant: dict[str, dict[str, list[_ShareSample]]]
-    undim_basic: list[float]
+    undim_basic: list[tuple[str, float]]
     undim_ni: dict[tuple[str, str], float]
     dur_shares: dict[tuple[str, str], dict[str, dict[str, list[_ShareSample]]]]
     dur_eps: dict[tuple[str, str], dict[str, dict[str, list[_ShareSample]]]]
@@ -1327,7 +1364,7 @@ def _bucket_class_facts(
         elif fact.tag in _CLASS_DURATION_SHARE_TAGS and ctx.start is not None:
             if ctx.member is None:
                 if fact.tag == "WeightedAverageNumberOfSharesOutstandingBasic":
-                    buckets.undim_basic.append(fact.value)
+                    buckets.undim_basic.append((ctx.end, fact.value))
             else:
                 buckets.dur_shares.setdefault((ctx.start, ctx.end), {}).setdefault(
                     fact.tag, {}
@@ -1382,7 +1419,9 @@ def extract_class_of_stock_filing_facts(
     ref_shares = (
         resolved_basic_vals[-1]
         if resolved_basic_vals
-        else (buckets.undim_basic[-1] if buckets.undim_basic else None)
+        else (
+            max(buckets.undim_basic, key=lambda item: item[0])[1] if buckets.undim_basic else None
+        )
     )
     for instant, by_member in sorted(buckets.cover_by_instant.items()):
         if instant in buckets.undim_cover_instants:
