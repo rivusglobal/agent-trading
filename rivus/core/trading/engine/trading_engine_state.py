@@ -229,6 +229,7 @@ class TradingEngineState:
     _step_ids: frozenset[str]  # instruments with a bar this step
     _step_queued_market_order_ids: Set[str]
     _hold_evaluations: Dict[Tuple[str, str], Tuple[int, datetime, datetime]]
+    _hold_evaluation_states: Dict[Tuple[str, str], StrategyExecutionState]
     _paused_evaluations: Dict[Tuple[str, str], Tuple[int, datetime, datetime]]
     _direction_settlement_pending_logged_at: Dict[str, datetime]
     _run_settled_at_payout_in_window: int
