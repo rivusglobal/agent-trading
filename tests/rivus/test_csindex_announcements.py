@@ -19,6 +19,11 @@ from rivus.adapters.local.csindex_announcements import (
     fetch_rebalance_notices,
     parse_rebalance_notice,
 )
+from rivus.adapters.local.http_retry import (
+    DEFAULT_CHUNK_BYTES,
+    HttpAccessBlockedError,
+    HttpBlockReason,
+)
 from rivus.core.market_data.catalog import csi_membership
 from rivus.core.market_data.catalog.csi_membership import (
     ChangeCounts,
@@ -100,6 +105,7 @@ class _StubAdapter(BaseAdapter):
         response = requests.Response()
         response.status_code = spec.status_code
         response.url = request.url or ""
+        response.request = request
         if spec.headers:
             response.headers.update(spec.headers)
         body = (
@@ -205,13 +211,9 @@ def test_parse_rebalance_notice_linear_time_on_unclosed_angle_brackets() -> None
     assert elapsed < 0.05
 
 
-def test_fetch_rebalance_notices_retries_5xx_uses_streaming_identity_tls_and_closes_responses(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("rivus.adapters.local.http_retry.DEFAULT_BACKOFF", (0.0, 0.0, 0.0))
+def test_fetch_rebalance_notices_uses_streaming_identity_tls_and_closes_responses() -> None:
     session, adapter = _session_with(
         [
-            (503, {"data": []}),
             (
                 200,
                 {
@@ -253,6 +255,171 @@ def test_fetch_rebalance_notices_retries_5xx_uses_streaming_identity_tls_and_clo
     assert all(stream is True for stream in adapter.streams)
     assert all(verify is True for verify in adapter.verifies)
     assert all(headers.get("Accept-Encoding") == "identity" for headers in adapter.request_headers)
+    assert all(handle.was_closed for handle in adapter.raw_handles)
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503])
+def test_fetch_rebalance_notices_does_not_retry_5xx(status_code: int) -> None:
+    session, adapter = _session_with([(status_code, {"data": []}), (200, {"data": []})])
+    with session, pytest.raises(RuntimeError, match="failed after 1 attempt"):
+        fetch_rebalance_notices(session)
+    assert len(adapter.calls) == 1
+    assert all(handle.was_closed for handle in adapter.raw_handles)
+
+
+def test_fetch_rebalance_notices_does_not_retry_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def timeout_request(*_args: object, **_kwargs: object) -> requests.Response:
+        nonlocal calls
+        calls += 1
+        raise requests.exceptions.ReadTimeout("timed out")
+
+    session = requests.Session()
+    monkeypatch.setattr(session, "request", timeout_request)
+    with session, pytest.raises(RuntimeError, match="failed after 1 attempt"):
+        fetch_rebalance_notices(session)
+    assert calls == 1
+
+
+def test_fetch_rebalance_notices_does_not_retry_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def broken_request(*_args: object, **_kwargs: object) -> requests.Response:
+        nonlocal calls
+        calls += 1
+        raise requests.exceptions.ConnectionError("reset")
+
+    session = requests.Session()
+    monkeypatch.setattr(session, "request", broken_request)
+    with session, pytest.raises(RuntimeError, match="failed after 1 attempt"):
+        fetch_rebalance_notices(session)
+    assert calls == 1
+
+
+def test_fetch_rebalance_notices_passes_stateless_safety_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[object, object, object]] = []
+    session, adapter = _session_with([(200, {"data": []})])
+    original_request = session.request
+
+    def recording_request(
+        method: str | bytes,
+        url: str | bytes,
+        **kwargs: object,
+    ) -> requests.Response:
+        seen.append((kwargs.get("allow_redirects"), kwargs.get("verify"), kwargs.get("timeout")))
+        assert isinstance(method, str) and isinstance(url, str)
+        return original_request(
+            method,
+            url,
+            allow_redirects=bool(kwargs.get("allow_redirects")),
+            verify=bool(kwargs.get("verify", True)),
+            stream=bool(kwargs.get("stream", False)),
+        )
+
+    monkeypatch.setattr(session, "request", recording_request)
+    with session:
+        assert fetch_rebalance_notices(session) == ()
+    assert len(seen) == 1
+    allow_redirects, verify, timeout = seen[0]
+    assert allow_redirects is False
+    assert verify is True
+    assert isinstance(timeout, float) and 0 < timeout <= 30.0
+    assert adapter.raw_handles[0].was_closed
+
+
+def test_fetch_rebalance_notices_stops_detail_loop_immediately_on_block() -> None:
+    session, adapter = _session_with(
+        [
+            (
+                200,
+                {
+                    "data": [
+                        {"id": 1001, "title": NOTICE_TITLE},
+                        {"id": 1002, "title": NOTICE_TITLE},
+                    ]
+                },
+            ),
+            _StubResponseSpec(429, raw_bytes=b"Too Many Requests"),
+            (
+                200,
+                {
+                    "data": {
+                        "title": NOTICE_TITLE,
+                        "content": NOTICE_HTML,
+                        "publishDate": "2026-11-27",
+                    }
+                },
+            ),
+        ]
+    )
+    with session, pytest.raises(HttpAccessBlockedError) as exc_info:
+        fetch_rebalance_notices(session)
+    assert exc_info.value.reason is HttpBlockReason.HTTP_429
+    assert exc_info.value.status_code == 429
+    assert len(adapter.calls) == 2
+    assert all(handle.was_closed for handle in adapter.raw_handles)
+
+
+def test_fetch_rebalance_notices_ignores_challenge_words_in_mislabeled_json() -> None:
+    session, adapter = _session_with(
+        [
+            _StubResponseSpec(
+                200,
+                payload={"data": [{"id": 1001, "title": "captcha akamai note"}]},
+                headers={"Content-Type": "text/html"},
+            )
+        ]
+    )
+    with session:
+        assert fetch_rebalance_notices(session) == ()
+    assert all(handle.was_closed for handle in adapter.raw_handles)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected_reason", "expected_status"),
+    [
+        (_StubResponseSpec(403, raw_bytes=b"Forbidden"), HttpBlockReason.HTTP_403, 403),
+        (_StubResponseSpec(429, raw_bytes=b"Too Many Requests"), HttpBlockReason.HTTP_429, 429),
+        (
+            _StubResponseSpec(
+                503,
+                raw_bytes=b"challenge",
+                headers={"cf-mitigated": "challenge"},
+            ),
+            HttpBlockReason.CHALLENGE_RESPONSE,
+            503,
+        ),
+        (
+            _StubResponseSpec(
+                200,
+                raw_bytes=b"<!DOCTYPE html><html><title>Just a moment...</title></html>",
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            HttpBlockReason.CHALLENGE_RESPONSE,
+            200,
+        ),
+    ],
+)
+def test_fetch_rebalance_notices_stops_immediately_on_block_or_challenge(
+    spec: _StubResponseSpec,
+    expected_reason: HttpBlockReason,
+    expected_status: int,
+) -> None:
+    session, adapter = _session_with([spec, (200, {"data": []})])
+    with session, pytest.raises(HttpAccessBlockedError) as exc_info:
+        fetch_rebalance_notices(session)
+    assert exc_info.value.reason is expected_reason
+    assert exc_info.value.status_code == expected_status
+    assert "http_access_blocked" in str(exc_info.value)
+    assert f"reason={expected_reason.value}" in str(exc_info.value)
+    assert len(adapter.calls) == 1
     assert all(handle.was_closed for handle in adapter.raw_handles)
 
 
@@ -318,7 +485,7 @@ def test_fetch_rebalance_notices_rejects_non_identity_encoding_and_oversized_res
         fetch_rebalance_notices(stream_session)
     assert stream_adapter.raw_handles[0].was_closed
     assert stream_adapter.raw_handles[0].bytes_read <= (
-        announcements._MAX_RESPONSE_BYTES + announcements._CHUNK_BYTES
+        announcements._MAX_RESPONSE_BYTES + DEFAULT_CHUNK_BYTES
     )
 
 
@@ -397,7 +564,14 @@ def test_fetch_rebalance_notices_caps_detail_fetches_and_rejects_redirects() -> 
     assert len(notices) == 20
     assert len(adapter.calls) == 21
 
-    redirect_session, redirect_adapter = _session_with([(302, {})])
+    redirect_session, redirect_adapter = _session_with(
+        [
+            _StubResponseSpec(
+                302,
+                headers={"Location": "https://other.example/announcements"},
+            )
+        ]
+    )
     with redirect_session, pytest.raises(RuntimeError, match="Unexpected HTTP redirect"):
         fetch_rebalance_notices(redirect_session)
     assert all(handle.was_closed for handle in redirect_adapter.raw_handles)

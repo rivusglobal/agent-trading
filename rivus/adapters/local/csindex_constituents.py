@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import time
+from contextlib import closing
 from dataclasses import dataclass
+from typing import Final
 
 import pandas as pd
 import requests
 
-from rivus.adapters.local.http_retry import HTTP_RETRY_BUDGET_SECONDS, get_with_retry
+from rivus.adapters.local.http_retry import (
+    DEFAULT_MAX_RESPONSE_BYTES,
+    HTTP_REQUEST_TIMEOUT_SECONDS,
+    HttpAccessBlockedError,
+    TransientHTTPError,
+    raise_for_access_block,
+    raise_for_challenge_body,
+    read_bounded_response_bytes,
+    retry_with_budget,
+)
+from rivus.core.market_data.http_pool import configure_stateless_http_session
 
 _CONS_URL = (
     "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/"
@@ -17,6 +30,9 @@ _CONS_URL = (
 )
 _CSINDEX_CODE = {"300": "000300", "500": "000905"}
 _SUFFIX_BY_EXCHANGE_CN = {"上海": "SH", "深圳": "SZ", "北京": "BJ"}
+_MAX_RETRIES: Final = 0
+_MAX_RESPONSE_BYTES: Final = DEFAULT_MAX_RESPONSE_BYTES
+_REQUEST_HEADERS: Final = {"Accept-Encoding": "identity"}
 
 
 @dataclass(frozen=True)
@@ -53,26 +69,78 @@ def parse_constituent_workbook(content: bytes, index_code: str) -> CsiConstituen
     )
 
 
+def _fetch_workbook_bytes(session: requests.Session, url: str, deadline: float) -> bytes:
+    def once() -> requests.Response:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Response budget exhausted for {url}")
+        response = session.request(
+            "GET",
+            url,
+            headers=_REQUEST_HEADERS,
+            timeout=min(HTTP_REQUEST_TIMEOUT_SECONDS, remaining),
+            allow_redirects=False,
+            verify=True,
+            stream=True,
+        )
+        raise_for_access_block(response, url)
+        if response.status_code >= 500:
+            response.close()
+            raise TransientHTTPError(f"{response.status_code} for {url}")
+        return response
+
+    response = retry_with_budget(
+        once,
+        transient=(
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectionError,
+            TransientHTTPError,
+        ),
+        deadline=deadline,
+        label="csindex_constituents",
+        max_retries=_MAX_RETRIES,
+    )
+    with closing(response):
+        if 300 <= response.status_code < 400:
+            raise ValueError(f"Unexpected HTTP redirect {response.status_code} for {url}")
+        response.raise_for_status()
+        body = read_bounded_response_bytes(
+            response, url=url, deadline=deadline, max_bytes=_MAX_RESPONSE_BYTES
+        )
+        raise_for_challenge_body(
+            body,
+            content_type=response.headers.get("Content-Type", ""),
+            url=url,
+            status_code=response.status_code,
+        )
+        return body
+
+
 def fetch_constituent_list(
     index_code: str, *, session: requests.Session | None = None
 ) -> CsiConstituentList:
-    """Fetch and parse the workbook over HTTPS only (it sets index membership, so it must be
-    authenticated), with bounded retries. Opens (and closes) its own session when none is
-    given."""
+    """Fetch and parse the workbook over HTTPS only with zero retries, no redirects,
+    bounded response size, and explicit block/challenge detection.
+
+    Opens and closes its own stateless HTTPS session when ``session`` is None.
+    """
     if session is None:
-        with requests.Session() as own:
+        with configure_stateless_http_session(requests.Session()) as own:
             return fetch_constituent_list(index_code, session=own)
     url = _CONS_URL.format(code=_CSINDEX_CODE[index_code])
+    deadline = time.monotonic() + HTTP_REQUEST_TIMEOUT_SECONDS
     try:
-        response = get_with_retry(
-            session,
-            url,
-            params={},
-            label="csindex_constituents",
-            budget_seconds=HTTP_RETRY_BUDGET_SECONDS,
+        content = _fetch_workbook_bytes(session, url, deadline)
+        return parse_constituent_workbook(content, index_code)
+    except HttpAccessBlockedError as exc:
+        detail = (
+            f"CSIndex constituent workbook unavailable: {exc.detail}"
+            if exc.detail
+            else "CSIndex constituent workbook unavailable"
         )
-        response.raise_for_status()
-        return parse_constituent_workbook(response.content, index_code)
+        raise HttpAccessBlockedError(
+            exc.reason, status_code=exc.status_code, url=exc.url, detail=detail
+        ) from exc
     except (requests.RequestException, TimeoutError, ValueError) as exc:
         raise RuntimeError(
             f"CSIndex constituent workbook unavailable: {url}: {type(exc).__name__}: {exc}"
