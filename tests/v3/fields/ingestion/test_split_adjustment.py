@@ -6,6 +6,7 @@ import json
 import math
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -13,8 +14,10 @@ from typing import cast
 import pandas as pd
 import pytest
 
+from rivus.adapters.finra.short_interest_job import settlement_timestamp
 from rivus.adapters.finra.source import finra_short_interest_field_definition
 from rivus.adapters.local.storage.local_backend import LocalStorageBackend
+from rivus.adapters.polygon.financials_client import _derive_dividend_only_records
 from rivus.adapters.polygon.fundamentals_source import polygon_field_definitions
 from rivus.adapters.sec.sec_13f_source import sec_13f_field_definitions
 from rivus.adapters.sec.xbrl_source import xbrl_field_definitions
@@ -31,6 +34,7 @@ from rivus.core.market_data.bars.sources.us_equity_bar_source import (
     GENERIC_US_EQUITY_PREFIX,
     YFINANCE_EQUITY,
 )
+from rivus.core.market_data.catalog.field_definition import FieldDefinition
 from rivus.core.market_data.client import Bar as MarketDataBar
 from rivus.core.market_data.fields.constant import FIELD_CACHE_ROOT_ENV
 from rivus.core.market_data.fields.data_context import (
@@ -44,6 +48,9 @@ from rivus.core.market_data.fields.field.store import (
     FieldStoreLocation,
 )
 from rivus.core.market_data.fields.field.types import FieldObservation
+from rivus.core.market_data.fields.ingestion.field.filing_observations import (
+    end_of_filing_day_timestamp,
+)
 from rivus.core.market_data.fields.ingestion.field.writer import (
     read_full_series,
     write_field_series,
@@ -53,6 +60,7 @@ from rivus.core.market_data.fields.split_adjustment import (
     SplitFactors,
     factors_from_bars,
     split_factors,
+    write_finra_split_metadata,
     write_split_factors,
 )
 from rivus.core.market_data.fields.types import CarryRoute, InstrumentMeta, ResolvedUniverse
@@ -461,6 +469,12 @@ def _stage_pre_bar_split_fixture(tmp_path: Path) -> tuple[FieldStore, ResolvedUn
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(src.read_bytes())
     universe_ids = (amt, agilent, aapl, nvda)
+    write_finra_split_metadata(
+        staged_root, aapl, [date(2020, 8, 14), date(2020, 9, 15)], [date(2020, 9, 15)]
+    )
+    write_finra_split_metadata(
+        staged_root, nvda, [date(2024, 5, 31), date(2024, 6, 14)], [date(2024, 6, 14)]
+    )
     write_split_factors(staged_root, history, universe_ids)
     staged_store = FieldStore(
         defs,
@@ -519,13 +533,18 @@ def test_pre_bar_2009_filing_never_poisons_in_span_reads_for_non_splitting_and_s
         [1000.0, 1000.0, 1000.0]
     )
 
-    # Non-split-adjusted fields (div_ttm_ps, 13F, FINRA) never raise SPLIT_FACTOR_UNKNOWN.
-    for iid in (amt, nvda):
-        assert ctx_2024.get_field(iid, "div_ttm_ps", 1) == pytest.approx([6.5])
-        assert ctx_2024.get_field(iid, "sec_13f_institutional_shares_held", 1) == pytest.approx(
-            [5_000_000.0]
-        )
-        assert ctx_2024.get_field(iid, "short_interest_shares", 1) == pytest.approx([1_250_000.0])
+    # div_ttm_ps, 13F shares, and FINRA short interest are split-adjusted on read:
+    # non-splitting AMT stays unchanged; 10:1-splitting NVDA scales by 1/10 (div) and 10x (shares).
+    assert ctx_2024.get_field(amt, "div_ttm_ps", 1) == pytest.approx([6.5])
+    assert ctx_2024.get_field(amt, "sec_13f_institutional_shares_held", 1) == pytest.approx(
+        [5_000_000.0]
+    )
+    assert ctx_2024.get_field(amt, "short_interest_shares", 1) == pytest.approx([1_250_000.0])
+    assert ctx_2024.get_field(nvda, "div_ttm_ps", 1) == pytest.approx([0.65])
+    assert ctx_2024.get_field(nvda, "sec_13f_institutional_shares_held", 1) == pytest.approx(
+        [50_000_000.0]
+    )
+    assert ctx_2024.get_field(nvda, "short_interest_shares", 1) == pytest.approx([12_500_000.0])
 
     assert ctx_2024.field_coverage_events() == []
     assert ctx_aapl.field_coverage_events() == []
@@ -774,6 +793,9 @@ def test_intraday_1h_ex_split_boundary_is_strictly_causal_with_no_lookahead(
             )
         }
     )
+    write_finra_split_metadata(
+        tmp_path / "full", nvda_id, [date(2024, 5, 31), date(2024, 6, 14)], [date(2024, 6, 14)]
+    )
     store = FieldStore(
         {d.name: d for d in xbrl_field_definitions()},
         location=FieldStoreLocation(root=tmp_path / "full"),
@@ -920,6 +942,9 @@ def test_trading_engine_1h_with_staged_1d_bars_builds_daily_basis_context(
             )
         }
     )
+    write_finra_split_metadata(
+        staged_root, nvda_id, [date(2024, 5, 31), date(2024, 6, 14)], [date(2024, 6, 14)]
+    )
     write_split_factors(staged_root, history, [nvda_id])
     monkeypatch.setenv(FIELD_CACHE_ROOT_ENV, str(staged_root))
 
@@ -955,3 +980,418 @@ def test_trading_engine_1h_with_staged_1d_bars_builds_daily_basis_context(
     assert {(e["instrument_id"], e["reason"]) for e in ctx_1h_only.field_coverage_events()} == {
         (nvda_id, "SPLIT_FACTOR_UNKNOWN")
     }
+
+
+def _all_split_defs() -> dict[str, FieldDefinition]:
+    return {
+        d.name: d
+        for d in [
+            *xbrl_field_definitions(),
+            *polygon_field_definitions(),
+            *sec_13f_field_definitions(),
+            finra_short_interest_field_definition(),
+        ]
+    }
+
+
+def test_ten_for_one_split_uses_asof_dates_for_short_interest_13f_and_mid_year_dividends(
+    tmp_path: Path,
+) -> None:
+    nvda_id = "us_equity:NVDA"
+    split_day = date(2024, 6, 10)
+    history = _DatedFactorHistory(
+        {
+            nvda_id: _daily_range(
+                date(2023, 8, 1),
+                date(2024, 10, 1),
+                lambda d: 10.0 if d < split_day else 1.0,
+            )
+        }
+    )
+    write_finra_split_metadata(
+        tmp_path,
+        nvda_id,
+        [date(2024, 5, 15), date(2024, 5, 31), date(2024, 6, 14), date(2024, 6, 28)],
+        [date(2024, 6, 14)],
+    )
+    store = FieldStore(
+        _all_split_defs(),
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+
+    # XBRL shares: 2.46B pre-split (filed 2024-05-29), 24.6B post-split (filed 2024-08-28).
+    write_field_series(
+        store,
+        "NVDA",
+        "xbrl_shares_outstanding",
+        [
+            FieldObservation(datetime(2024, 5, 29, 20, tzinfo=timezone.utc), 2.46e9),
+            FieldObservation(datetime(2024, 8, 28, 20, tzinfo=timezone.utc), 24.6e9),
+        ],
+    )
+
+    # FINRA short interest: 2024-05-31 settlement (pre-split 28.9M) is published 2024-06-11
+    # (POST-SPLIT!). Must compare against settlement 2024-05-31 (10x), not publication 2024-06-11.
+    # 2024-06-14 settlement (post-split 289M) published 2024-06-25 uses factor 1.0.
+    write_field_series(
+        store,
+        "NVDA",
+        "short_interest_shares",
+        [
+            FieldObservation(settlement_timestamp(date(2024, 5, 15)), 28.9e6),
+            FieldObservation(settlement_timestamp(date(2024, 5, 31)), 28.9e6),
+            FieldObservation(settlement_timestamp(date(2024, 6, 14)), 289.0e6),
+        ],
+    )
+
+    # SEC 13F shares: Q1 (quarter-end 2024-03-31, pre-split 1.5B) filed late on 2024-06-15
+    # (POST-SPLIT!). Must compare against quarter-end 2024-03-31 (10x), not filing 2024-06-15.
+    # Q2 (quarter-end 2024-06-30, post-split 15.0B) filed 2024-08-14 uses factor 1.0.
+    write_field_series(
+        store,
+        "NVDA",
+        "sec_13f_institutional_shares_held",
+        [
+            FieldObservation(end_of_filing_day_timestamp(date(2024, 6, 15)), 1.5e9),
+            FieldObservation(end_of_filing_day_timestamp(date(2024, 8, 14)), 15.0e9),
+        ],
+    )
+
+    # Polygon div_ttm_ps with mid-year 10:1 split: per-payment split factors applied before sum.
+    div_records = _derive_dividend_only_records(
+        nvda_id,
+        [
+            (date(2023, 9, 6), Decimal("0.04")),
+            (date(2023, 12, 5), Decimal("0.04")),
+            (date(2024, 3, 5), Decimal("0.04")),
+            (date(2024, 6, 11), Decimal("0.01")),
+        ],
+        start=date(2024, 1, 1),
+        end=date(2024, 9, 30),
+        splits=[(split_day, Decimal("10"))],
+    )
+    write_field_series(
+        store,
+        "NVDA",
+        "div_ttm_ps",
+        [
+            FieldObservation(end_of_filing_day_timestamp(r.filing_date), r.div_ttm_ps)
+            for r in div_records
+        ],
+    )
+
+    # Read after 2024-05-31 SI publication (2024-06-12) and after 2024-06-14 SI (2024-07-01).
+    for asof in (
+        datetime(2024, 6, 7, 12, tzinfo=timezone.utc),
+        datetime(2024, 6, 12, 12, tzinfo=timezone.utc),
+        datetime(2024, 7, 1, 12, tzinfo=timezone.utc),
+    ):
+        si = store.read_aligned(nvda_id, "short_interest_shares", 1, _DAILY, asof=asof)[-1]
+        sh = store.read_aligned(nvda_id, "xbrl_shares_outstanding", 1, _DAILY, asof=asof)[-1]
+        assert si == pytest.approx(289.0e6)
+        assert si / sh == pytest.approx(28.9e6 / 2.46e9)
+
+    # 13F Q1 (filed post-split 2024-06-15) and Q2 (filed 2024-08-14) both read 15.0B.
+    q1_13f = store.read_aligned(
+        nvda_id,
+        "sec_13f_institutional_shares_held",
+        1,
+        _DAILY,
+        asof=datetime(2024, 6, 20, 12, tzinfo=timezone.utc),
+    )[-1]
+    q2_13f = store.read_aligned(
+        nvda_id,
+        "sec_13f_institutional_shares_held",
+        1,
+        _DAILY,
+        asof=datetime(2024, 8, 20, 12, tzinfo=timezone.utc),
+    )[-1]
+    assert q1_13f == pytest.approx(15.0e9)
+    assert q2_13f == pytest.approx(15.0e9)
+
+    # Dividends across split: pre-split $0.12 -> $0.012 on 6/7 & 6/10; 2024-06-11 record is
+    # stamped 23:59 EDT (2024-06-12 03:59Z), so daily read sees $0.012 on 6/12 and $0.022 on 6/13.
+    div_pre = store.read_aligned(
+        nvda_id, "div_ttm_ps", 1, _DAILY, asof=datetime(2024, 6, 7, 12, tzinfo=timezone.utc)
+    )[-1]
+    div_split_day = store.read_aligned(
+        nvda_id, "div_ttm_ps", 1, _DAILY, asof=datetime(2024, 6, 10, 12, tzinfo=timezone.utc)
+    )[-1]
+    div_pre_release = store.read_aligned(
+        nvda_id, "div_ttm_ps", 1, _DAILY, asof=datetime(2024, 6, 12, 0, tzinfo=timezone.utc)
+    )[-1]
+    div_post = store.read_aligned(
+        nvda_id, "div_ttm_ps", 1, _DAILY, asof=datetime(2024, 6, 13, 0, tzinfo=timezone.utc)
+    )[-1]
+    assert div_pre == pytest.approx(0.012)
+    assert div_split_day == pytest.approx(0.012)
+    assert div_pre_release == pytest.approx(0.012)
+    assert div_post == pytest.approx(0.022)
+
+
+def test_spinoff_excluded_from_all_three_share_count_fields_and_distinguished_by_finra_flag(
+    tmp_path: Path,
+) -> None:
+    # Two symbols with identical 1.25x vendor factor change on 2024-04-01:
+    # SPIN has no FINRA stockSplitFlag (spin-off); SPLT has stockSplitFlag=S (5-for-4 split).
+    spin_id = "us_equity:SPIN"
+    splt_id = "us_equity:SPLT"
+    event_day = date(2024, 4, 1)
+    history = _DatedFactorHistory(
+        {
+            spin_id: _daily_range(
+                date(2023, 12, 1), date(2024, 9, 1), lambda d: 1.25 if d < event_day else 1.0
+            ),
+            splt_id: _daily_range(
+                date(2023, 12, 1), date(2024, 9, 1), lambda d: 1.25 if d < event_day else 1.0
+            ),
+        }
+    )
+    settlements = [date(2024, 3, 28), date(2024, 4, 15), date(2024, 4, 30)]
+    write_finra_split_metadata(tmp_path, spin_id, settlements, [])
+    write_finra_split_metadata(tmp_path, splt_id, settlements, [date(2024, 4, 15)])
+
+    store = FieldStore(
+        _all_split_defs(),
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    for sym, post_mult in (("SPIN", 1.0), ("SPLT", 1.25)):
+        write_field_series(
+            store,
+            sym,
+            "xbrl_shares_outstanding",
+            [
+                FieldObservation(datetime(2024, 2, 20, 20, tzinfo=timezone.utc), 555.0e6),
+                FieldObservation(
+                    datetime(2024, 5, 5, 20, tzinfo=timezone.utc), 555.0e6 * post_mult
+                ),
+            ],
+        )
+        write_field_series(
+            store,
+            sym,
+            "short_interest_shares",
+            [
+                FieldObservation(settlement_timestamp(date(2024, 3, 15)), 10.0e6),
+                FieldObservation(settlement_timestamp(date(2024, 4, 15)), 10.0e6 * post_mult),
+            ],
+        )
+        write_field_series(
+            store,
+            sym,
+            "sec_13f_institutional_shares_held",
+            [
+                FieldObservation(end_of_filing_day_timestamp(date(2024, 2, 14)), 300.0e6),
+                FieldObservation(
+                    end_of_filing_day_timestamp(date(2024, 8, 14)), 300.0e6 * post_mult
+                ),
+            ],
+        )
+        write_field_series(
+            store,
+            sym,
+            "xbrl_book_value_ps",
+            [FieldObservation(datetime(2024, 2, 20, 20, tzinfo=timezone.utc), 25.0)],
+        )
+
+    # Before the spin-off (2024-03-28): future spin-off factor stays in (matches stored prices).
+    pre_asof = datetime(2024, 3, 29, 0, tzinfo=timezone.utc)
+    assert store.read_aligned(spin_id, "xbrl_shares_outstanding", 1, _DAILY, asof=pre_asof) == (
+        pytest.approx([555.0e6 * 1.25])
+    )
+    assert store.read_aligned(spin_id, "short_interest_shares", 1, _DAILY, asof=pre_asof) == (
+        pytest.approx([10.0e6 * 1.25])
+    )
+    assert store.read_aligned(
+        spin_id, "sec_13f_institutional_shares_held", 1, _DAILY, asof=pre_asof
+    ) == pytest.approx([300.0e6 * 1.25])
+
+    # After the spin-off (2024-05-20 and 2024-08-20): SPIN share counts are completely invariant
+    # across the spin-off and across a 60-day lookback window spanning it (zero fake buyback).
+    post_asof = datetime(2024, 8, 20, 0, tzinfo=timezone.utc)
+    spin_sh_window = store.read_aligned(
+        spin_id, "xbrl_shares_outstanding", 120, _DAILY, asof=post_asof
+    )
+    assert spin_sh_window[0] == pytest.approx(555.0e6)
+    assert spin_sh_window[-1] == pytest.approx(555.0e6)
+    assert [
+        o.value for o in store.read_raw(spin_id, "short_interest_shares", None, post_asof)
+    ] == pytest.approx([10.0e6, 10.0e6])
+    assert [
+        o.value
+        for o in store.read_raw(spin_id, "sec_13f_institutional_shares_held", None, post_asof)
+    ] == pytest.approx([300.0e6, 300.0e6])
+
+    # Per-share dollar field still divides by the spin-off factor 1.25 to match stored closes.
+    assert store.read_aligned(spin_id, "xbrl_book_value_ps", 1, _DAILY, asof=post_asof) == (
+        pytest.approx([20.0])
+    )
+
+    # Identical 1.25x ratio WITH FINRA stockSplitFlag=S IS treated as a real 5-for-4 stock split.
+    assert [
+        o.value for o in store.read_raw(splt_id, "xbrl_shares_outstanding", None, post_asof)
+    ] == pytest.approx([555.0e6 * 1.25, 555.0e6 * 1.25])
+    assert [
+        o.value for o in store.read_raw(splt_id, "short_interest_shares", None, post_asof)
+    ] == pytest.approx([10.0e6 * 1.25, 10.0e6 * 1.25])
+    assert [
+        o.value
+        for o in store.read_raw(splt_id, "sec_13f_institutional_shares_held", None, post_asof)
+    ] == pytest.approx([300.0e6 * 1.25, 300.0e6 * 1.25])
+
+
+def test_combined_spinoff_real_split_and_future_spinoff_on_share_counts(tmp_path: Path) -> None:
+    sym_id = "us_equity:DHR"
+    so1_day, split_day, so2_day = date(2023, 10, 2), date(2024, 6, 10), date(2025, 4, 1)
+
+    def _factor(d: date) -> float:
+        f = 1.0
+        if d < so1_day:
+            f *= 1.13185
+        if d < split_day:
+            f *= 10.0
+        if d < so2_day:
+            f *= 1.2
+        return f
+
+    history = _DatedFactorHistory(
+        {sym_id: _daily_range(date(2023, 7, 1), date(2025, 6, 1), _factor)}
+    )
+    write_finra_split_metadata(
+        tmp_path,
+        sym_id,
+        [date(2023, 10, 13), date(2024, 6, 14), date(2025, 4, 15)],
+        [date(2024, 6, 14)],
+    )
+    store = FieldStore(
+        _all_split_defs(),
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    write_field_series(
+        store,
+        "DHR",
+        "xbrl_shares_outstanding",
+        [
+            FieldObservation(datetime(2023, 8, 1, 20, tzinfo=timezone.utc), 100.0e6),
+            FieldObservation(datetime(2024, 2, 1, 20, tzinfo=timezone.utc), 100.0e6),
+            FieldObservation(datetime(2024, 8, 1, 20, tzinfo=timezone.utc), 1000.0e6),
+            FieldObservation(datetime(2025, 5, 1, 20, tzinfo=timezone.utc), 1000.0e6),
+        ],
+    )
+
+    # Read on 2024-09-01: excludes so1 (1.13185), keeps 10:1 split and future so2 (1.2) -> 1200M.
+    mid_asof = datetime(2024, 9, 2, 0, tzinfo=timezone.utc)
+    assert [
+        o.value for o in store.read_raw(sym_id, "xbrl_shares_outstanding", None, mid_asof)
+    ] == pytest.approx([1200.0e6, 1200.0e6, 1200.0e6])
+
+    # Read on 2025-05-15: excludes both so1 and so2, keeps 10:1 split -> 1000M on all 4 filings.
+    late_asof = datetime(2025, 5, 15, 0, tzinfo=timezone.utc)
+    assert [
+        o.value for o in store.read_raw(sym_id, "xbrl_shares_outstanding", None, late_asof)
+    ] == pytest.approx([1000.0e6, 1000.0e6, 1000.0e6, 1000.0e6])
+
+
+def test_missing_gapped_or_ambiguous_finra_metadata_fails_closed_for_share_counts_only(
+    tmp_path: Path,
+) -> None:
+    missing_id = "us_equity:MISS"
+    gapped_id = "us_equity:GAP"
+    ambig_id = "us_equity:AMBIG"
+    step_day = date(2024, 4, 1)
+    history = _DatedFactorHistory(
+        {
+            missing_id: _daily_range(
+                date(2024, 1, 1), date(2024, 6, 1), lambda d: 2.0 if d < step_day else 1.0
+            ),
+            gapped_id: _daily_range(
+                date(2024, 1, 1), date(2024, 6, 1), lambda d: 2.0 if d < step_day else 1.0
+            ),
+            ambig_id: _daily_range(
+                date(2024, 1, 1),
+                date(2024, 6, 1),
+                lambda d: 4.0 if d < date(2024, 4, 2) else (2.0 if d < date(2024, 4, 5) else 1.0),
+            ),
+        }
+    )
+    # GAP has only a settlement 45 days after step_day (> 25d match window).
+    write_finra_split_metadata(tmp_path, gapped_id, [date(2024, 5, 15)], [])
+    # AMBIG has two distinct factor step changes inside one stockSplitFlag=S settlement cycle.
+    write_finra_split_metadata(tmp_path, ambig_id, [date(2024, 4, 15)], [date(2024, 4, 15)])
+
+    store = FieldStore(
+        _all_split_defs(),
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    filing = FieldObservation(datetime(2024, 2, 20, 20, tzinfo=timezone.utc), 100.0)
+    for sym in ("MISS", "GAP", "AMBIG"):
+        write_field_series(store, sym, "xbrl_shares_outstanding", [filing])
+        write_field_series(store, sym, "xbrl_book_value_ps", [filing])
+
+    ctx = DataContext(
+        timestamp=datetime(2024, 5, 20, 0, tzinfo=timezone.utc),
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=_DAILY,
+    )
+    for iid in (missing_id, gapped_id, ambig_id):
+        assert math.isnan(ctx.get_field(iid, "xbrl_shares_outstanding", 1)[0])
+        assert ctx.get_raw_field(iid, "xbrl_shares_outstanding") == []
+    assert {(e["instrument_id"], e["reason"]) for e in ctx.field_coverage_events()} == {
+        (missing_id, "SPLIT_FACTOR_UNKNOWN"),
+        (gapped_id, "SPLIT_FACTOR_UNKNOWN"),
+        (ambig_id, "SPLIT_FACTOR_UNKNOWN"),
+    }
+
+    # Per-share dollar field does not depend on split-vs-spin-off distinction and still resolves.
+    assert store.read_aligned(
+        missing_id,
+        "xbrl_book_value_ps",
+        1,
+        _DAILY,
+        asof=datetime(2024, 5, 20, 0, tzinfo=timezone.utc),
+    ) == pytest.approx([50.0])
+
+    # Legacy staged split_factors.json lacking classification keys also fails closed on steps.
+    legacy_root = tmp_path / "legacy_staged"
+    legacy_root.mkdir()
+    (legacy_root / SPLIT_FACTORS_FILENAME).write_text(
+        json.dumps(
+            {
+                missing_id: {
+                    "last": "2024-06-01",
+                    "steps": [["2024-01-01", 2.0], ["2024-04-01", 1.0]],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_factors = split_factors(legacy_root, _DatedFactorHistory({}), missing_id)
+    assert math.isnan(
+        legacy_factors.share_count_factor_for_interval(date(2024, 2, 20), date(2024, 5, 20))
+    )
+    assert legacy_factors.factor_for_interval(
+        date(2024, 2, 20), date(2024, 5, 20)
+    ) == pytest.approx(2.0)
+
+
+def test_field_descriptions_document_split_adjusted_basis() -> None:
+    si_desc = finra_short_interest_field_definition().description
+    f13_desc = next(
+        d.description
+        for d in sec_13f_field_definitions()
+        if d.name == "sec_13f_institutional_shares_held"
+    )
+    div_desc = next(d.description for d in polygon_field_definitions() if d.name == "div_ttm_ps")
+
+    assert "settlement date" in si_desc.lower()
+    assert "spin-off" in si_desc.lower()
+    assert "not split-adjusted" not in f13_desc.lower()
+    assert "quarter end" in f13_desc.lower()
+    assert "spin-off" in f13_desc.lower()
+    assert "exit records" in div_desc.lower()
+    assert "split" in div_desc.lower()

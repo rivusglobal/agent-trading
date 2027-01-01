@@ -10,6 +10,7 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
+import requests
 
 from rivus.adapters.finra import short_interest_job, symbol_history
 from rivus.adapters.finra.constant import (
@@ -20,6 +21,7 @@ from rivus.adapters.finra.short_interest_client import (
     FinraShortInterestClient,
     FinraShortInterestRecord,
     FinraSnapshotRow,
+    HttpFinraShortInterestClient,
 )
 from rivus.adapters.finra.short_interest_job import (
     run_finra_short_interest_job,
@@ -28,6 +30,7 @@ from rivus.adapters.finra.short_interest_job import (
 )
 from rivus.adapters.finra.source import SOURCE as FINRA_SOURCE
 from rivus.adapters.finra.source import finra_short_interest_field_definition
+from rivus.core.market_data.bars.bar_builder import Bar, Frequency
 from rivus.core.market_data.catalog.field_store import FieldCatalogStore
 from rivus.core.market_data.fields.field.store import (
     FieldSeriesPolicy,
@@ -38,13 +41,38 @@ from rivus.core.market_data.fields.ingestion.catalog_writer import AvailabilityW
 from rivus.core.market_data.fields.ingestion.field.types import FieldJobScope
 from rivus.core.market_data.fields.ingestion.field.writer import FieldSeriesWriteMode
 from rivus.core.market_data.fields.ingestion.publication_calendar import finra_publication_date
+from rivus.core.market_data.fields.split_adjustment import read_finra_split_metadata
 from rivus.core.market_data.fields.types import CarryRoute
 from rivus.core.market_data.trading_calendar import MarketCalendar
-from rivus.core.research.features.bar.grid import BarGrid, Frequency
+from rivus.core.research.features.bar.grid import BarGrid
 
 _EASTERN = ZoneInfo("America/New_York")
 _DAILY_XNYS = BarGrid(Frequency.D_1, MarketCalendar.XNYS)
 _HOURLY = BarGrid(Frequency.H_1, MarketCalendar.CONTINUOUS)
+
+
+class _FlatDailyBars:
+    def __init__(self, instrument_id: str, start: date, end: date) -> None:
+        self._id = instrument_id
+        self._bars = [
+            Bar(
+                instrument_id=instrument_id,
+                timestamp=datetime(day.year, day.month, day.day, tzinfo=timezone.utc),
+                frequency=Frequency.D_1,
+                open=100.0,
+                high=100.0,
+                low=100.0,
+                close=100.0,
+                volume=1000.0,
+                split_factor=1.0,
+            )
+            for offset in range((end - start).days + 1)
+            for day in (start + timedelta(days=offset),)
+        ]
+
+    def get_bars(self, instrument_id: str, lookback: int, frequency: str) -> list[Bar]:
+        del lookback, frequency
+        return self._bars if instrument_id == self._id else []
 
 
 class _StubFinraClient:
@@ -132,7 +160,10 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
         store = FieldStore(
             {SHORT_INTEREST_SHARES: finra_short_interest_field_definition()},
             location=FieldStoreLocation(root=tmp_path / "fields"),
-            policy=FieldSeriesPolicy(carry_route=CarryRoute.EVAL),
+            policy=FieldSeriesPolicy(
+                bar_provider=_FlatDailyBars("us_equity:AAPL", date(2026, 1, 1), date(2026, 6, 30)),
+                carry_route=CarryRoute.EVAL,
+            ),
         )
         run_finra_short_interest_job(
             client=cast(FinraShortInterestClient, client),
@@ -159,7 +190,7 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
 
         # EST publication day (2026-01-27): hidden at 15:00 EST (20:00Z) and 16:40 EST (21:40Z).
         assert math.isnan(
-            store.read_aligned(
+            store.read_aligned_on_daily_basis(
                 "us_equity:AAPL",
                 SHORT_INTEREST_SHARES,
                 1,
@@ -168,7 +199,7 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
             )[-1]
         )
         assert math.isnan(
-            store.read_aligned(
+            store.read_aligned_on_daily_basis(
                 "us_equity:AAPL",
                 SHORT_INTEREST_SHARES,
                 1,
@@ -176,7 +207,7 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
                 asof=datetime(2026, 1, 27, 21, 40, tzinfo=timezone.utc),
             )[-1]
         )
-        assert store.read_aligned(
+        assert store.read_aligned_on_daily_basis(
             "us_equity:AAPL",
             SHORT_INTEREST_SHARES,
             1,
@@ -185,14 +216,14 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
         ) == [1_200_000.0]
 
         # EDT publication day (2026-06-25): still carries winter value at 16:40 EDT (20:40Z).
-        assert store.read_aligned(
+        assert store.read_aligned_on_daily_basis(
             "us_equity:AAPL",
             SHORT_INTEREST_SHARES,
             1,
             _HOURLY,
             asof=datetime(2026, 6, 25, 20, 40, tzinfo=timezone.utc),
         ) == [1_200_000.0]
-        assert store.read_aligned(
+        assert store.read_aligned_on_daily_basis(
             "us_equity:AAPL",
             SHORT_INTEREST_SHARES,
             1,
@@ -237,3 +268,80 @@ def test_finra_job_prevents_pre_release_lookahead_and_is_visible_next_daily_sess
 
 def test_finra_source_declares_history_floor() -> None:
     assert FINRA_SOURCE.history_floor == FINRA_SHORT_INTEREST_HISTORY_FLOOR == date(2017, 12, 29)
+
+
+def test_finra_client_parses_stock_split_flag_and_job_persists_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    catalog: FieldCatalogStore,
+) -> None:
+    csv_by_settlement = {
+        "2024-04-15": (
+            "symbolCode,currentShortPositionQuantity,stockSplitFlag\nMMM,8000000,\nNVDA,28000000,\n"
+        ),
+        "2024-06-14": (
+            "symbolCode,currentShortPositionQuantity,stockSplitFlag\n"
+            "MMM,7900000,\n"
+            "NVDA,280000000,S\n"
+        ),
+    }
+
+    class _CsvResponse:
+        def __init__(self, status_code: int, text: str) -> None:
+            self.status_code = status_code
+            self.text = text
+            self.headers: dict[str, str] = {}
+
+    class _CsvSession:
+        def post(self, _url: str, *, json: dict[str, object], timeout: float) -> _CsvResponse:
+            del timeout
+            filters = cast(list[dict[str, str]], json["compareFilters"])
+            settlement = filters[0]["fieldValue"]
+            if settlement in csv_by_settlement:
+                return _CsvResponse(200, csv_by_settlement[settlement])
+            return _CsvResponse(204, "")
+
+    http_client = HttpFinraShortInterestClient(
+        session=cast(requests.Session, _CsvSession()),
+        sleep=lambda _s: None,
+    )
+    snap_spinoff = http_client.fetch_settlement_snapshot(date(2024, 4, 15))
+    snap_split = http_client.fetch_settlement_snapshot(date(2024, 6, 14))
+    assert snap_spinoff is not None and snap_split is not None
+    mmm_rec = snap_spinoff["MMM"]
+    nvda_rec = snap_split["NVDA"]
+    assert isinstance(mmm_rec, FinraShortInterestRecord) and mmm_rec.stock_split is False
+    assert isinstance(nvda_rec, FinraShortInterestRecord) and nvda_rec.stock_split is True
+
+    history_csv = tmp_path / "finra_symbol_history.csv"
+    history_csv.write_text("ticker,finra_symbol,settled_from,settled_to\n", encoding="utf-8")
+    monkeypatch.setattr(symbol_history, "HISTORY_PATH", history_csv)
+    monkeypatch.setattr(short_interest_job, "write_availability", lambda _c, _w: None)
+    symbol_history._holds.cache_clear()
+    try:
+        store = FieldStore(
+            {SHORT_INTEREST_SHARES: finra_short_interest_field_definition()},
+            location=FieldStoreLocation(root=tmp_path / "fields"),
+            policy=FieldSeriesPolicy(carry_route=CarryRoute.EVAL),
+        )
+        run_finra_short_interest_job(
+            client=http_client,
+            scope=FieldJobScope(
+                store=store,
+                catalog=catalog,
+                instruments=["us_equity:MMM", "us_equity:NVDA"],
+                start=date(2024, 4, 15),
+                end=date(2024, 6, 15),
+                write_mode=FieldSeriesWriteMode.APPEND_NEWER,
+            ),
+        )
+        mmm_meta = read_finra_split_metadata(store.root, "us_equity:MMM")
+        nvda_meta = read_finra_split_metadata(store.root, "us_equity:NVDA")
+        assert mmm_meta is not None
+        assert mmm_meta.settlement_dates == (date(2024, 4, 15), date(2024, 6, 14))
+        assert mmm_meta.split_settlement_dates == frozenset()
+        assert nvda_meta is not None
+        assert nvda_meta.settlement_dates == (date(2024, 4, 15), date(2024, 6, 14))
+        assert nvda_meta.split_settlement_dates == frozenset({date(2024, 6, 14)})
+    finally:
+        symbol_history._holds.cache_clear()

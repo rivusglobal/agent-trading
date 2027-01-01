@@ -235,9 +235,25 @@ def public_field_name(field_name: str) -> str:
 
 # The ``mode`` of the field-ingestion job that builds them (``xbrl_new_build``).
 FIELD_INGESTION_XBRL_NEW_JOB_MODE = "xbrl_new"
-SPLIT_MULTIPLIED_FIELD_NAMES: frozenset[str] = frozenset({XBRL_SHARES_OUTSTANDING})
+SHORT_INTEREST_SHARES = "short_interest_shares"
+SEC_13F_INSTITUTIONAL_SHARES_HELD = "sec_13f_institutional_shares_held"
+SPLIT_MULTIPLIED_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        XBRL_SHARES_OUTSTANDING,
+        SHORT_INTEREST_SHARES,
+        SEC_13F_INSTITUTIONAL_SHARES_HELD,
+    }
+)
 SPLIT_ADJUSTED_FIELD_NAMES: frozenset[str] = frozenset(
-    {XBRL_BOOK_VALUE_PS, XBRL_CFO_PS, XBRL_SALES_PS, XBRL_SHARES_OUTSTANDING}
+    {
+        XBRL_BOOK_VALUE_PS,
+        XBRL_CFO_PS,
+        XBRL_SALES_PS,
+        XBRL_SHARES_OUTSTANDING,
+        SHORT_INTEREST_SHARES,
+        SEC_13F_INSTITUTIONAL_SHARES_HELD,
+        DIV_TTM_PS,
+    }
 )
 
 

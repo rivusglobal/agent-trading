@@ -97,6 +97,7 @@ from rivus.core.market_data.fields.split_adjustment import (
     asof_bar_day,
     off_share_basis,
     split_factors,
+    split_reference_day,
 )
 from rivus.core.market_data.fields.types import AlignmentPolicy, CarryRoute
 from rivus.core.market_data.local_file_io import require_local_file_io
@@ -818,9 +819,9 @@ class FieldStore:
         cut = _availability_cut(view.timestamps, asof)
         if cut == 0:
             return False
-        filing_day = view.timestamps[cut - 1].date()
+        ref_day = split_reference_day(name, view.timestamps[cut - 1])
         factors = self._factors_for(instrument_id)
-        return math.isnan(factors.factor_for_interval(filing_day, self._asof_bar_day(asof)))
+        return math.isnan(factors.factor_for_field(name, ref_day, self._asof_bar_day(asof)))
 
     @staticmethod
     def _assert_quote_volume_covered(instrument_id: str, name: str, view: SeriesView) -> None:
@@ -1015,7 +1016,12 @@ class FieldStore:
             out: list[FieldObservation] = []
             unknown_filings: list[datetime] = []
             for t, raw_v in zip(timestamps[lo:cut], values[lo:cut], strict=False):
-                factor = factors.factor_for_interval(t.date(), asof_end)
+                ref_day = split_reference_day(name, t)
+                factor = (
+                    factors.share_count_factor_for_interval(ref_day, asof_end)
+                    if multiply
+                    else factors.factor_for_interval(ref_day, asof_end)
+                )
                 if math.isnan(factor):
                     unknown_filings.append(t)
                     continue
@@ -1288,6 +1294,7 @@ class FieldStore:
                 factors=self._factors_for(instrument_id),
                 asof_end=self._asof_bar_day(asof),
                 multiply=name in SPLIT_MULTIPLIED_FIELD_NAMES,
+                field_name=name,
             )
             if is_split_adjusted
             else None
@@ -1878,6 +1885,16 @@ class _SplitAlignContext:
     factors: SplitFactors
     asof_end: date
     multiply: bool
+    field_name: str = ""
+
+
+def _split_slot_factor(ctx: _SplitAlignContext, filing_ts: datetime, point: datetime) -> float:
+    ref_day = split_reference_day(ctx.field_name, filing_ts)
+    if ctx.multiply:
+        return ctx.factors.share_count_factor_for_interval(ref_day, ctx.asof_end)
+    point_day = point.date()
+    slot_end = point_day if point_day < ctx.asof_end else ctx.asof_end
+    return ctx.factors.factor_for_interval(ref_day, slot_end)
 
 
 def _align_split_ffill(
@@ -1906,9 +1923,7 @@ def _align_split_ffill(
             or (policy.fill_interior and idx < asof_cut)
         ):
             filing_ts = series_ts[idx - 1]
-            point_day = point.date()
-            slot_end = point_day if point_day < ctx.asof_end else ctx.asof_end
-            factor = ctx.factors.factor_for_interval(filing_ts.date(), slot_end)
+            factor = _split_slot_factor(ctx, filing_ts, point)
             if math.isnan(factor):
                 unknown.append(filing_ts)
                 out.append(math.nan)
@@ -1935,9 +1950,7 @@ def _align_split_last_in_grid(
             out.append(math.nan)
             continue
         filing_ts = ctx.series_ts[hi - 1]
-        point_day = point.date()
-        slot_end = point_day if point_day < ctx.asof_end else ctx.asof_end
-        factor = ctx.factors.factor_for_interval(filing_ts.date(), slot_end)
+        factor = _split_slot_factor(ctx, filing_ts, point)
         if math.isnan(factor):
             unknown.append(filing_ts)
             out.append(math.nan)
@@ -1958,12 +1971,10 @@ def _align_split_sum_in_grid(
     for point, lower in zip(grid_points, lower_bounds, strict=False):
         hi = bisect.bisect_right(ctx.series_ts, point, 0, ctx.asof_cut)
         lo = bisect.bisect_right(ctx.series_ts, lower, 0, ctx.asof_cut)
-        point_day = point.date()
-        slot_end = point_day if point_day < ctx.asof_end else ctx.asof_end
         total = 0.0
         bucket_unknown = False
         for filing_ts, raw_v in zip(ctx.series_ts[lo:hi], ctx.series_val[lo:hi], strict=False):
-            factor = ctx.factors.factor_for_interval(filing_ts.date(), slot_end)
+            factor = _split_slot_factor(ctx, filing_ts, point)
             if math.isnan(factor):
                 unknown.append(filing_ts)
                 bucket_unknown = True

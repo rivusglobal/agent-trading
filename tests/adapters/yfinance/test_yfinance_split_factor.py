@@ -23,7 +23,10 @@ from rivus.core.market_data.fields.field.store import (
 )
 from rivus.core.market_data.fields.field.types import FieldObservation
 from rivus.core.market_data.fields.ingestion.field.writer import write_field_series
-from rivus.core.market_data.fields.split_adjustment import factors_from_bars
+from rivus.core.market_data.fields.split_adjustment import (
+    factors_from_bars,
+    write_finra_split_metadata,
+)
 from rivus.core.market_data.fields.types import CarryRoute
 
 
@@ -257,6 +260,9 @@ def test_yfinance_daily_bars_drive_split_adjustment_preserving_market_cap(
     assert factors.factor_for_interval(date(2024, 5, 29), date(2024, 8, 28)) == pytest.approx(10.0)
     assert factors.factor_for_interval(date(2024, 8, 28), date(2024, 8, 28)) == pytest.approx(1.0)
 
+    write_finra_split_metadata(
+        tmp_path, "NVDA", [date(2024, 5, 31), date(2024, 6, 14)], [date(2024, 6, 14)]
+    )
     store = FieldStore(
         {d.name: d for d in xbrl_field_definitions()},
         location=FieldStoreLocation(root=tmp_path),

@@ -37,7 +37,9 @@ _FINRA_DAILY_MAX_WINDOW_DAYS = 35
 _SHORT_INTEREST_DESCRIPTION = (
     "Shares held short as reported by FINRA twice a month (mid-month and month-end). This is the "
     "open position, not daily short-sale volume. Stamped after US close (18:00 ET) on FINRA's "
-    "publication date and carried forward."
+    "publication date and carried forward. Adjusted for stock splits from the settlement date to "
+    "match the stored daily share basis, excluding vendor spin-off price factors. Daily bars with "
+    "split data only; otherwise empty."
 )
 
 

@@ -28,7 +28,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -89,6 +89,7 @@ POLYGON_CASH_FLOW_STATEMENTS_URL = (
     "https://api.polygon.io/stocks/financials/v1/cash-flow-statements"
 )
 POLYGON_DIVIDENDS_URL = "https://api.polygon.io/v3/reference/dividends"
+POLYGON_SPLITS_URL = "https://api.polygon.io/v3/reference/splits"
 
 _DEFAULT_MAX_ATTEMPTS = 5
 _DEFAULT_BACKOFF_BASE_SECONDS = 15.0
@@ -106,8 +107,9 @@ _REVENUE_KEY = "revenue"
 _CFO_KEY = "net_cash_from_operating_activities"
 _BASIC_SHARES_KEY = "basic_shares_outstanding"
 
-# Dividends payload keys.
+# Dividends and splits payload keys.
 _DIV_EX_DATE_KEY = "ex_dividend_date"
+_SPLIT_EXECUTION_DATE_KEY = "execution_date"
 
 # Pagination / query params.
 _NEXT_URL_KEY = "next_url"
@@ -115,6 +117,7 @@ _SORT_ORDER_ASC = "asc"
 _STATEMENT_SORT_ASC = "period_end.asc"
 _FILING_DATE_GTE_PARAM = "filing_date.gte"
 _EX_DIVIDEND_DATE_GTE_PARAM = "ex_dividend_date.gte"
+_SPLIT_EXECUTION_DATE_GTE_PARAM = "execution_date.gte"
 _FINANCIALS_PAGE_LIMIT = 100
 _DIVIDENDS_PAGE_LIMIT = 1000
 # Margin (days) subtracted from `start` when fetching dividends, so the
@@ -129,6 +132,14 @@ _MAX_PAGES = 500
 
 def _noop() -> None:
     return None
+
+
+@dataclass(frozen=True)
+class _DividendSchedule:
+    """Dividend payments and stock splits fetched for one ticker, ascending by date."""
+
+    dividends: tuple[tuple[date, Decimal], ...]
+    splits: tuple[tuple[date, Decimal], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,16 +208,18 @@ class HttpPolygonFinancialsClient:
         ticker = polygon_ticker_of(instrument_id)
         with self._lock:
             dividends = self._fetch_dividends(ticker, start)
+            splits = self._fetch_splits(ticker, start) if dividends else []
             statements = self._fetch_v1_statements(ticker, start)
         if not statements.entitled:
-            return _derive_dividend_only_records(instrument_id, dividends, start, end)
+            return _derive_dividend_only_records(instrument_id, dividends, start, end, splits)
 
         balance_by_key = _index_statement_rows(statements.balance)
         cash_flow_by_key = _index_statement_rows(statements.cash_flow)
+        schedule = _DividendSchedule(tuple(dividends), tuple(splits))
         records: list[PolygonFundamentalRecord] = []
         for income_row in statements.income:
             record = _derive_v1_record(
-                instrument_id, income_row, balance_by_key, cash_flow_by_key, dividends
+                instrument_id, income_row, balance_by_key, cash_flow_by_key, schedule
             )
             if record is None:
                 continue
@@ -278,6 +291,32 @@ class HttpPolygonFinancialsClient:
             pairs.append((date.fromisoformat(dividend.ex_dividend_date[:10]), amount))
         return sorted(pairs, key=lambda pair: pair[0])
 
+    def _fetch_splits(self, ticker: str, start: date) -> list[tuple[date, Decimal]]:
+        """Return ``(execution_date, split_to / split_from)`` pairs, ascending by date."""
+        window_start = start - timedelta(days=_DIVIDEND_FETCH_MARGIN_DAYS)
+        params = {
+            "ticker": ticker,
+            "limit": str(_DIVIDENDS_PAGE_LIMIT),
+            "sort": _SPLIT_EXECUTION_DATE_KEY,
+            "order": _SORT_ORDER_ASC,
+            _SPLIT_EXECUTION_DATE_GTE_PARAM: window_start.isoformat(),
+            "apiKey": self._api_key,
+        }
+        results = self._fetch_all_pages(POLYGON_SPLITS_URL, params)
+        pairs: list[tuple[date, Decimal]] = []
+        for entry in results:
+            split = _Split.model_validate(entry)
+            split_from = to_decimal(split.split_from)
+            split_to = to_decimal(split.split_to)
+            if split_from is None or split_to is None or split_from <= 0 or split_to <= 0:
+                raise ValueError(
+                    f"Polygon split row for {ticker!r} on {split.execution_date!r} has "
+                    f"non-positive ratio split_from={split.split_from!r}, "
+                    f"split_to={split.split_to!r}"
+                )
+            pairs.append((date.fromisoformat(split.execution_date[:10]), split_to / split_from))
+        return sorted(pairs, key=lambda pair: pair[0])
+
     def _fetch_all_pages(self, url: str, params: dict[str, str]) -> list[dict[str, Any]]:
         """Follow ``next_url`` pagination, stitching ``results``.
 
@@ -323,6 +362,16 @@ class _Dividend(BaseModel):
 
     ex_dividend_date: StrictStr
     cash_amount: StrictInt | StrictFloat | StrictStr
+
+
+class _Split(BaseModel):
+    """One Polygon stock-split row carrying execution date and positive ratio components."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    execution_date: StrictStr
+    split_from: StrictInt | StrictFloat | StrictStr
+    split_to: StrictInt | StrictFloat | StrictStr
 
 
 def _skipped(_: object) -> None:
@@ -384,25 +433,34 @@ def _derive_dividend_only_records(
     dividends: list[tuple[date, Decimal]],
     start: date,
     end: date,
+    splits: Sequence[tuple[date, Decimal]] = (),
 ) -> list[PolygonFundamentalRecord]:
-    """Emit ``div_ttm_ps``-only records stamped on each in-window ``ex_dividend_date``.
+    """Emit ``div_ttm_ps``-only records on each ex-date and each ``ex_date + 365d`` exit date.
 
     Used only when v1 financial-statement endpoints return HTTP 403 (plan tier not entitled).
+    Exit records drop expired payments on the exact day they leave the 365-day trailing window,
+    so 364-day-spaced quarterly payments revert to four payments and stopped payers fall to zero.
     Statement fields stay ``None`` so the job never fabricates zeros or writes fake cached rows.
     """
-    ex_dates = sorted({ex_date for ex_date, _ in dividends if start <= ex_date <= end})
+    event_dates: set[date] = set()
+    for ex_date, _ in dividends:
+        if start <= ex_date <= end:
+            event_dates.add(ex_date)
+        exit_date = ex_date + timedelta(days=_TTM_DAYS)
+        if start <= exit_date <= end:
+            event_dates.add(exit_date)
     return [
         PolygonFundamentalRecord(
             instrument_id=instrument_id,
-            fiscal_period_end=ex_date,
-            filing_date=ex_date,
+            fiscal_period_end=event_date,
+            filing_date=event_date,
             roe=None,
             book_value_ps=None,
             cfo_ps=None,
             sales_ps=None,
-            div_ttm_ps=float(_ttm_dividend_ps(dividends, ex_date)),
+            div_ttm_ps=float(_ttm_dividend_ps(dividends, event_date, splits)),
         )
-        for ex_date in ex_dates
+        for event_date in sorted(event_dates)
     ]
 
 
@@ -411,7 +469,7 @@ def _derive_v1_record(
     income_row: dict[str, Any],
     balance_by_key: Mapping[tuple[date, date], dict[str, Any]],
     cash_flow_by_key: Mapping[tuple[date, date], dict[str, Any]],
-    dividends: list[tuple[date, Decimal]],
+    schedule: _DividendSchedule,
 ) -> PolygonFundamentalRecord | None:
     """Derive one per-share record from joined v1 statement rows, or skip it loudly."""
     filing_date = _parse_iso_date(income_row, _FILING_DATE_KEY)
@@ -474,7 +532,7 @@ def _derive_v1_record(
     book_value_ps = equity / shares
     cfo_ps = cfo / shares
     sales_ps = revenues / shares
-    div_ttm_ps = _ttm_dividend_ps(dividends, filing_date)
+    div_ttm_ps = _ttm_dividend_ps(schedule.dividends, filing_date, schedule.splits)
 
     logger.info(
         "polygon_financials_record_derived",
@@ -496,15 +554,32 @@ def _derive_v1_record(
     )
 
 
-def _ttm_dividend_ps(dividends: list[tuple[date, Decimal]], as_of: date) -> Decimal:
+def _split_factor_between(
+    splits: Sequence[tuple[date, Decimal]],
+    ex_date: date,
+    as_of: date,
+) -> Decimal:
+    """Product of stock-split ratios with ``ex_date < execution_date <= as_of``."""
+    factor = Decimal("1")
+    for execution_date, ratio in splits:
+        if ex_date < execution_date <= as_of:
+            factor *= ratio
+    return factor
+
+
+def _ttm_dividend_ps(
+    dividends: Sequence[tuple[date, Decimal]],
+    as_of: date,
+    splits: Sequence[tuple[date, Decimal]] = (),
+) -> Decimal:
     """Sum per-share cash dividends with ``as_of - 365d < ex_date <= as_of``.
 
-    No-lookahead: only dividends whose ex-dividend date is already public as of
-    the stamping instant (``ex_date <= as_of``) contribute.
+    Each payment is divided by any stock splits with ``ex_date < execution_date <= as_of``
+    before summing so the total sits on ``as_of``'s share basis with no lookahead.
     """
     window_start = as_of - timedelta(days=_TTM_DAYS)
     total = Decimal("0")
     for ex_date, amount in dividends:
         if window_start < ex_date <= as_of:
-            total += amount
+            total += amount / _split_factor_between(splits, ex_date, as_of)
     return total
