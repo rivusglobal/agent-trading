@@ -21,6 +21,15 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+)
 
 from rivus.core.market_data.catalog.canonical import (
     canonical_field_instrument_id,
@@ -157,32 +166,43 @@ def _encode_cover_shares(cover_shares: tuple[SecCoverShareObservation, ...]) -> 
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+class _CoverShareMetadataItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    as_of_date: StrictStr
+    filing_date: StrictStr
+    accepted_at: StrictStr
+    shares: StrictInt | StrictFloat
+
+
+_COVER_SHARES_ADAPTER: TypeAdapter[tuple[_CoverShareMetadataItem, ...]] = TypeAdapter(
+    tuple[_CoverShareMetadataItem, ...]
+)
+
+
 def _decode_cover_shares(
     metadata: Mapping[bytes, bytes] | None,
 ) -> tuple[SecCoverShareObservation, ...]:
     if not metadata or _COVER_SHARES_KEY not in metadata:
         return ()
     raw = json.loads(metadata[_COVER_SHARES_KEY].decode("utf-8"))
-    if not isinstance(raw, list):
-        raise TypeError("cover_shares metadata must decode to a JSON list")
-    out: list[SecCoverShareObservation] = []
-    for item in raw:
-        if not isinstance(item, Mapping):
-            raise TypeError("cover_shares entry must be a JSON object")
-        raw_shares = item["shares"]
-        if isinstance(raw_shares, bool) or not isinstance(raw_shares, (int, float)):
-            raise TypeError(f"cover_shares.shares must be numeric, got {type(raw_shares).__name__}")
-        out.append(
-            SecCoverShareObservation(
-                as_of_date=date.fromisoformat(item["as_of_date"]),
-                filing_date=date.fromisoformat(item["filing_date"]),
-                accepted_at=_require_utc(
-                    datetime.fromisoformat(item["accepted_at"]), "cover_shares.accepted_at"
-                ),
-                shares=float(raw_shares),
-            )
+    try:
+        items = _COVER_SHARES_ADAPTER.validate_python(raw)
+    except ValidationError as exc:
+        raise TypeError(
+            "cover_shares metadata must decode to a JSON list of objects with numeric shares"
+        ) from exc
+    return tuple(
+        SecCoverShareObservation(
+            as_of_date=date.fromisoformat(item.as_of_date),
+            filing_date=date.fromisoformat(item.filing_date),
+            accepted_at=_require_utc(
+                datetime.fromisoformat(item.accepted_at), "cover_shares.accepted_at"
+            ),
+            shares=float(item.shares),
         )
-    return tuple(out)
+        for item in items
+    )
 
 
 def _split_multiplier_for_period(
