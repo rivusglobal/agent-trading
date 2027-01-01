@@ -6,6 +6,7 @@ import http.client
 import json
 import logging
 import math
+import ssl
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -140,16 +141,20 @@ _STALE_SOCKET_ERRORS: Final = (
     ConnectionResetError,
     BrokenPipeError,
     ConnectionAbortedError,
-    urllib3.exceptions.ProtocolError,
 )
-_TIMEOUT_ERRORS: Final = (
+_NON_RETRYABLE_CHAIN_ERRORS: Final = (
     TimeoutError,
     requests.exceptions.Timeout,
     urllib3.exceptions.TimeoutError,
+    ssl.SSLError,
+    urllib3.exceptions.SSLError,
+    http.client.IncompleteRead,
 )
 _NON_RETRYABLE_REQUEST_ERRORS: Final = (
     requests.exceptions.Timeout,
     requests.exceptions.HTTPError,
+    requests.exceptions.SSLError,
+    requests.exceptions.ChunkedEncodingError,
     requests.exceptions.TooManyRedirects,
     requests.exceptions.URLRequired,
     requests.exceptions.InvalidURL,
@@ -194,18 +199,18 @@ def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
 
 
 def is_stale_pooled_connection_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` indicates a dropped idle socket or proxy tunnel.
+    """Return True when ``exc`` indicates a concrete pre-response dropped pooled socket.
 
-    Excludes HTTP status errors, URL/redirect errors, and request timeouts so only a
-    dropped pooled connection is eligible for a single idempotent GET retry.
+    Excludes HTTP status errors, chunked/incomplete body reads, TLS/SSL errors, URL/redirect
+    errors, and timeouts so only a concrete dropped socket (``RemoteDisconnected``,
+    ``ConnectionResetError``, ``BrokenPipeError``, ``ConnectionAbortedError``) is eligible for
+    a single idempotent GET retry.
     """
     if isinstance(exc, _NON_RETRYABLE_REQUEST_ERRORS):
         return False
     chain = tuple(_iter_exception_chain(exc))
-    if any(isinstance(node, _TIMEOUT_ERRORS) for node in chain):
+    if any(isinstance(node, _NON_RETRYABLE_CHAIN_ERRORS) for node in chain):
         return False
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return True
     return any(isinstance(node, _STALE_SOCKET_ERRORS) for node in chain)
 
 
@@ -263,7 +268,12 @@ def pooled_http_get(
                 raise
             pool.drain()
     with pool.borrow() as session:
-        return _invoke_session_get(session, request, stream=False)
+        try:
+            return _invoke_session_get(session, request, stream=False)
+        except _STALE_CONNECTION_CATCH as exc:
+            if is_stale_pooled_connection_error(exc):
+                pool.drain()
+            raise
 
 
 @contextmanager
@@ -289,7 +299,13 @@ def pooled_http_get_stream(
                 yield response
             return
     with pool.borrow() as session:
-        with closing(_invoke_session_get(session, request, stream=True)) as response:
+        try:
+            response = _invoke_session_get(session, request, stream=True)
+        except _STALE_CONNECTION_CATCH as exc:
+            if is_stale_pooled_connection_error(exc):
+                pool.drain()
+            raise
+        with closing(response):
             yield response
 
 

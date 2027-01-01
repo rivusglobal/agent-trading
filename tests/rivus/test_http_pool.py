@@ -8,6 +8,7 @@ import http.cookiejar
 import io
 import json
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -54,6 +55,7 @@ from rivus.adapters.local.http import (
     create_stateless_http_session,
     is_stale_pooled_connection_error,
     pooled_http_get,
+    pooled_http_get_stream,
 )
 from rivus.adapters.okx.client import OKXClient
 from rivus.adapters.polymarket.game_markets import bounded_json_get as bounded_get_mod
@@ -996,26 +998,36 @@ def _protocol_remote_disconnected_error() -> requests.exceptions.ConnectionError
     return requests.exceptions.ConnectionError(proto)
 
 
+def _proxy_wrapped_error(cause: BaseException) -> requests.exceptions.ProxyError:
+    inner = urllib3.exceptions.ProxyError("Cannot connect to proxy.", cause)
+    max_retry = urllib3.exceptions.MaxRetryError(None, "/markets/0xtest", reason=inner)
+    return requests.exceptions.ProxyError(max_retry)
+
+
 def test_stale_pooled_connection_classifier_is_narrow() -> None:
     assert is_stale_pooled_connection_error(_proxy_remote_disconnected_error())
     assert is_stale_pooled_connection_error(_protocol_remote_disconnected_error())
-    assert is_stale_pooled_connection_error(requests.exceptions.ProxyError("proxy dropped"))
+    assert is_stale_pooled_connection_error(_proxy_wrapped_error(ConnectionResetError("reset")))
     assert is_stale_pooled_connection_error(http.client.RemoteDisconnected("closed"))
     assert is_stale_pooled_connection_error(ConnectionResetError("reset by peer"))
     assert is_stale_pooled_connection_error(BrokenPipeError("broken pipe"))
+    assert is_stale_pooled_connection_error(ConnectionAbortedError("aborted"))
 
-    # Non-stale errors must never be retried.
-    assert not is_stale_pooled_connection_error(requests.exceptions.HTTPError("500 Server Error"))
-    assert not is_stale_pooled_connection_error(requests.exceptions.ReadTimeout("read timed out"))
+    # Blanket ProxyError, proxy denials, DNS/refusal, and generic OSError must NOT retry.
+    assert not is_stale_pooled_connection_error(requests.exceptions.ProxyError("proxy dropped"))
     assert not is_stale_pooled_connection_error(
-        requests.exceptions.ConnectTimeout("connect timed out")
+        _proxy_wrapped_error(OSError("Tunnel connection failed: 407 Proxy Authentication Required"))
     )
     assert not is_stale_pooled_connection_error(
-        requests.exceptions.SSLError("certificate verify failed")
+        _proxy_wrapped_error(OSError("Tunnel connection failed: 403 Forbidden"))
     )
     assert not is_stale_pooled_connection_error(
-        requests.exceptions.ConnectionError(ConnectionRefusedError("connection refused"))
+        _proxy_wrapped_error(socket.gaierror("nodename nor servname provided"))
     )
+    assert not is_stale_pooled_connection_error(
+        _proxy_wrapped_error(ConnectionRefusedError("connection refused"))
+    )
+    assert not is_stale_pooled_connection_error(_proxy_wrapped_error(OSError("generic error")))
     assert not is_stale_pooled_connection_error(
         requests.exceptions.ProxyError(
             urllib3.exceptions.MaxRetryError(
@@ -1024,6 +1036,61 @@ def test_stale_pooled_connection_classifier_is_narrow() -> None:
                 reason=urllib3.exceptions.ConnectTimeoutError(None, "host", "timed out"),
             )
         )
+    )
+
+    # TLS/SSL failures (direct or wrapped) must NOT retry even if caused by ConnectionResetError.
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.SSLError("certificate verify failed")
+    )
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.SSLError(ConnectionResetError("reset during tls"))
+    )
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.SSLError(
+            urllib3.exceptions.MaxRetryError(
+                None,
+                "/markets/0xtest",
+                reason=urllib3.exceptions.SSLError(ConnectionResetError("reset during tls")),
+            )
+        )
+    )
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.ProxyError(
+            urllib3.exceptions.MaxRetryError(
+                None,
+                "/markets/0xtest",
+                reason=urllib3.exceptions.SSLError(ssl.SSLCertVerificationError("cert failed")),
+            )
+        )
+    )
+
+    # Bare ProtocolError, chunked mid-body truncations, HTTP errors, and timeouts must NOT retry.
+    assert not is_stale_pooled_connection_error(
+        urllib3.exceptions.ProtocolError("Connection broken")
+    )
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.ChunkedEncodingError(
+            urllib3.exceptions.ProtocolError(
+                "Connection broken: IncompleteRead",
+                http.client.IncompleteRead(b"partial", 10),
+            )
+        )
+    )
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.ConnectionError(
+            urllib3.exceptions.ProtocolError(
+                "Connection broken",
+                http.client.IncompleteRead(b"partial", 10),
+            )
+        )
+    )
+    assert not is_stale_pooled_connection_error(requests.exceptions.HTTPError("500 Server Error"))
+    assert not is_stale_pooled_connection_error(requests.exceptions.ReadTimeout("read timed out"))
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.ConnectTimeout("connect timed out")
+    )
+    assert not is_stale_pooled_connection_error(
+        requests.exceptions.ConnectionError(ConnectionRefusedError("connection refused"))
     )
 
 
@@ -1145,6 +1212,8 @@ def test_pooled_http_get_propagates_persistent_error_after_single_retry_and_skip
     assert len(persistent_sessions) == 2
     assert sum(s.get_calls for s in persistent_sessions) == 2
     assert persistent_sessions[0].closed
+    assert persistent_sessions[1].closed
+    assert persistent_pool.idle_count == 0
     persistent_pool.close()
 
     # HTTP 500 and ReadTimeout must NEVER retry (exactly 1 attempt).
@@ -1273,3 +1342,207 @@ def test_pooled_http_get_recovers_real_closed_keepalive_socket_while_post_is_nev
     finally:
         pool.close()
         server.close()
+
+
+class _SingleResponseRawTcpServer:
+    """Local TCP server that sends a fixed raw HTTP response and closes each connection."""
+
+    def __init__(self, raw_response: bytes) -> None:
+        self._raw_response = raw_response
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.2)
+        self.port: int = self._sock.getsockname()[1]
+        self.seen_requests: list[str] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                conn.settimeout(2.0)
+                data = conn.recv(4096)
+                if not data:
+                    continue
+                self.seen_requests.append(data.decode("ascii", errors="replace").splitlines()[0])
+                conn.sendall(self._raw_response)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._sock.close()
+
+
+@pytest.mark.parametrize(
+    ("status_line", "label"),
+    [
+        (b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n", "407"),
+        (b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", "403"),
+    ],
+    ids=["connect_407", "connect_403"],
+)
+def test_pooled_http_get_never_retries_or_drains_on_proxy_connect_denial(
+    status_line: bytes,
+    label: str,
+) -> None:
+    proxy = _SingleResponseRawTcpServer(status_line)
+    created: list[requests.Session] = []
+
+    def _make_proxied_session() -> requests.Session:
+        sess = create_stateless_http_session()
+        sess.proxies = {"https": f"http://127.0.0.1:{proxy.port}"}
+        created.append(sess)
+        return sess
+
+    pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+        factory=_make_proxied_session,
+        close=lambda s: s.close(),
+        max_size=2,
+        name=f"test_proxy_{label}",
+    )
+    try:
+        with pytest.raises(requests.exceptions.ProxyError):
+            pooled_http_get(
+                pool, PooledGetRequest(url="https://example.invalid/markets/test", timeout=5.0)
+            )
+        assert len(proxy.seen_requests) == 1
+        assert proxy.seen_requests[0].startswith("CONNECT ")
+        assert len(created) == 1
+        assert pool.idle_count == 1
+    finally:
+        pool.close()
+        proxy.close()
+
+
+def test_pooled_http_get_never_retries_or_drains_on_http_500_chunked_mid_body_truncation() -> None:
+    truncated_500 = (
+        b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\na\r\npart"
+    )
+    server = _SingleResponseRawTcpServer(truncated_500)
+    created: list[requests.Session] = []
+
+    def _make_session() -> requests.Session:
+        sess = create_stateless_http_session()
+        created.append(sess)
+        return sess
+
+    pool: BoundedClientLeasePool[requests.Session] = BoundedClientLeasePool(
+        factory=_make_session,
+        close=lambda s: s.close(),
+        max_size=2,
+        name="test_chunked_500",
+    )
+    try:
+        with pytest.raises(requests.exceptions.ChunkedEncodingError):
+            pooled_http_get(
+                pool, PooledGetRequest(url=f"http://127.0.0.1:{server.port}/truncated", timeout=5.0)
+            )
+        assert len(server.seen_requests) == 1
+        assert len(created) == 1
+        assert pool.idle_count == 1
+    finally:
+        pool.close()
+        server.close()
+
+
+@pytest.mark.parametrize(
+    "non_retryable_exc",
+    [
+        _proxy_wrapped_error(
+            OSError("Tunnel connection failed: 407 Proxy Authentication Required")
+        ),
+        _proxy_wrapped_error(OSError("Tunnel connection failed: 403 Forbidden")),
+        requests.exceptions.ProxyError(
+            urllib3.exceptions.MaxRetryError(
+                None,
+                "/markets/0xtest",
+                reason=urllib3.exceptions.SSLError(ssl.SSLCertVerificationError("cert failed")),
+            )
+        ),
+        _proxy_wrapped_error(socket.gaierror("dns lookup failed")),
+        _proxy_wrapped_error(ConnectionRefusedError("refused")),
+        _proxy_wrapped_error(OSError("generic proxy error")),
+        requests.exceptions.SSLError(
+            urllib3.exceptions.MaxRetryError(
+                None,
+                "/markets/0xtest",
+                reason=urllib3.exceptions.SSLError(ConnectionResetError("reset during tls")),
+            )
+        ),
+    ],
+    ids=[
+        "proxy_407",
+        "proxy_403",
+        "proxy_ssl_cert",
+        "proxy_gaierror",
+        "proxy_conn_refused",
+        "proxy_generic_oserror",
+        "ssl_conn_reset",
+    ],
+)
+def test_pooled_http_get_never_retries_or_drains_non_stale_proxy_or_ssl_errors(
+    non_retryable_exc: Exception,
+) -> None:
+    sessions: list[_TrackingSession] = []
+
+    def _factory() -> _TrackingSession:
+        def _fail(_url: str, **_kw: object) -> _FakeStreamResponse:
+            raise non_retryable_exc
+
+        return _register(sessions, _TrackingSession(_fail))
+
+    pool: BoundedClientLeasePool[_TrackingSession] = BoundedClientLeasePool(
+        factory=_factory,
+        close=lambda s: s.close(),
+        max_size=2,
+        name="test_non_stale_no_drain",
+    )
+    try:
+        with pytest.raises(type(non_retryable_exc)):
+            pooled_http_get(
+                cast(BoundedClientLeasePool[requests.Session], pool),
+                PooledGetRequest(url="https://clob.polymarket.com/markets/0xabc", timeout=5.0),
+            )
+        assert len(sessions) == 1
+        assert sessions[0].get_calls == 1
+        assert not sessions[0].closed
+        assert pool.idle_count == 1
+    finally:
+        pool.close()
+
+
+def test_pooled_http_get_stream_discards_attempt_two_stale_session_without_third_attempt() -> None:
+    sessions: list[_TrackingSession] = []
+
+    def _factory() -> _TrackingSession:
+        def _fail(_url: str, **_kw: object) -> _FakeStreamResponse:
+            raise _proxy_remote_disconnected_error()
+
+        return _register(sessions, _TrackingSession(_fail))
+
+    pool: BoundedClientLeasePool[_TrackingSession] = BoundedClientLeasePool(
+        factory=_factory,
+        close=lambda s: s.close(),
+        max_size=2,
+        name="test_stream_persistent_stale",
+    )
+    try:
+        with pytest.raises(requests.exceptions.ProxyError):
+            with pooled_http_get_stream(
+                cast(BoundedClientLeasePool[requests.Session], pool),
+                PooledGetRequest(url="https://gamma-api.polymarket.com/events", timeout=5.0),
+            ):
+                pass
+        assert len(sessions) == 2
+        assert sum(s.get_calls for s in sessions) == 2
+        assert sessions[0].closed and sessions[1].closed
+        assert pool.idle_count == 0
+    finally:
+        pool.close()
