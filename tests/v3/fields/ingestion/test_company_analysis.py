@@ -798,7 +798,7 @@ def test_tesla_non_dividend_and_stopped_debt_tag() -> None:
                     long_term_debt=None if fy >= 2025 else 5.0e9,  # Stopped debt tags (>400d)
                     cash_and_short_term_investments=33.0e9,
                     equity=72.0e9,
-                    dividends_per_share=None,
+                    dividends_per_share=0.0,
                 )
             )
     daily = _daily_series(
@@ -823,12 +823,68 @@ def test_tesla_non_dividend_and_stopped_debt_tag() -> None:
     assert report.dividend_yield is None
     assert _check(report, "dividend", "paid_10y").state is CheckState.NOT_MET
     assert _check(report, "dividend", "no_cut_10y").state is CheckState.NOT_APPLICABLE
+    assert _check(report, "dividend", "no_cut_10y").reason == "Company does not pay a dividend"
     assert _check(report, "dividend", "fcf_cover").state is CheckState.NOT_APPLICABLE
     assert not any(
         row.key == "dividends_per_share" for grp in report.yearly_table.groups for row in grp.rows
     )
     # Missing LT debt must NOT be treated as 0 debt
     assert _check(report, "health", "net_debt_to_equity_under_40").state is CheckState.MISSING
+
+
+def test_missing_dividend_data_never_claims_company_does_not_pay() -> None:
+    """When DPS is None (missing/unextracted), never claim the company does not pay a dividend."""
+    meta = SecCompanyMetadata(sic="7389", sic_description="Business Services")
+    periods: list[SecFundamentalPeriod] = []
+    for fy in range(2023, 2027):
+        fend = date(fy, 9, 30)
+        fdate = date(fy, 11, 5)
+        for ptype in (FundamentalPeriodType.ANNUAL, FundamentalPeriodType.TTM):
+            periods.append(
+                SecFundamentalPeriod(
+                    instrument_id="us_equity:PAYR",
+                    period_type=ptype,
+                    form="10-K",
+                    fiscal_period_end=fend,
+                    filing_date=fdate,
+                    accepted_at=datetime(fdate.year, fdate.month, fdate.day, 21, tzinfo=UTC),
+                    split_basis_verified=True,
+                    revenue=40.0e9,
+                    operating_profit=25.0e9,
+                    net_profit=20.0e9,
+                    diluted_eps=10.0,
+                    diluted_shares=2.0e9,
+                    operating_cash_flow=22.0e9,
+                    capital_spending=1.0e9,
+                    current_assets=30.0e9,
+                    total_assets=90.0e9,
+                    current_liabilities=15.0e9,
+                    total_liabilities=50.0e9,
+                    short_term_debt=0.0,
+                    long_term_debt=20.0e9,
+                    cash_and_short_term_investments=15.0e9,
+                    equity=40.0e9,
+                    dividends_per_share=None,
+                )
+            )
+    daily = _daily_series(date(2023, 1, 3), date(2026, 12, 23), lambda _d: 300.0)
+    report = build_company_analysis(
+        CompanyAnalysisInput(
+            ticker="PAYR",
+            company_name="Payer Corp.",
+            bundle=SecFundamentalsBundle(periods=tuple(periods), splits=(), company_metadata=meta),
+            daily_closes=daily,
+            as_of=DEFAULT_AS_OF,
+        )
+    )
+    _assert_clean_report_invariants(report)
+    div_area = next(a for a in report.areas if a.key == "dividend")
+    assert report.dividend_yield is None
+    assert div_area.headline == "Not enough data"
+    for chk in div_area.checks:
+        assert chk.state is CheckState.MISSING
+        assert chk.reason is not None
+        assert "does not pay a dividend" not in chk.reason.lower()
 
 
 @pytest.mark.parametrize(

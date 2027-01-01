@@ -3728,14 +3728,12 @@ def _build_dividend_area(ctx: _AreaBuildContext) -> AnalysisArea:
     eps_ok = ctx.latest.split_basis_verified
     dps_now = _non_negative(ctx.latest.dividends_per_share) if eps_ok else None
     annual_dps = [
-        p.dividends_per_share
-        for p in ctx.annual_periods
-        if p.split_basis_verified and p.dividends_per_share is not None
+        p.dividends_per_share for p in ctx.annual_periods if p.dividends_per_share is not None
     ]
     pays = (dps_now is not None and dps_now > 0.0) or any(v > 0.0 for v in annual_dps)
     div_yield = _ratio(dps_now, ctx.latest_price) if dps_now is not None and dps_now > 0.0 else None
 
-    if not pays and eps_ok:
+    if not pays and eps_ok and dps_now is not None:
         no_div_reason = "Company does not pay a dividend"
         no_div_checks = (
             AnalysisCheck(
@@ -3786,6 +3784,58 @@ def _build_dividend_area(ctx: _AreaBuildContext) -> AnalysisArea:
         )
         return _area_from_checks(
             ("dividend", "Dividend"), "No dividend", no_div_checks, meta=(True, src)
+        )
+
+    if not pays and eps_ok:
+        missing_reason = "Dividend data is unavailable in the filings read"
+        missing_checks = (
+            _check_missing(
+                ("paid_10y", "Dividend paid every year for 10 years", "all 10 years"),
+                end,
+                src,
+                missing_reason,
+            ),
+            _check_missing(
+                ("no_cut_10y", "No dividend cut in 10 years", "no cuts"),
+                end,
+                src,
+                missing_reason,
+            ),
+            _check_missing(
+                ("higher_10y", "Dividend higher than 10 years ago", "above 10 years ago"),
+                end,
+                src,
+                missing_reason,
+            ),
+            _check_missing(
+                ("earnings_cover", "Dividend covered by earnings", "earnings above dividend"),
+                end,
+                src,
+                missing_reason,
+            ),
+            _check_missing(
+                (
+                    "fcf_cover",
+                    "Dividend covered by free cash flow",
+                    "free cash flow above dividend",
+                ),
+                end,
+                src,
+                missing_reason,
+            ),
+            _check_missing(
+                (
+                    "yield_above_payer_median",
+                    "Yield above the middle of dividend payers",
+                    "above payer middle",
+                ),
+                end,
+                src,
+                missing_reason,
+            ),
+        )
+        return _area_from_checks(
+            ("dividend", "Dividend"), "Not enough data", missing_checks, meta=(True, src)
         )
 
     paid_chk, cut_chk, hi_chk = _dividend_10y_checks(ctx)
