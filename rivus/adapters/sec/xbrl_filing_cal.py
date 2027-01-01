@@ -120,14 +120,43 @@ _NONOPERATING_REVENUE_CHILD_PATTERNS: tuple[str, ...] = (
 )
 
 
+_STANDARD_NON_EXTENSION_PREFIXES: frozenset[str] = frozenset(
+    {
+        "us-gaap",
+        "srt",
+        "dei",
+        "ifrs-full",
+        "ecd",
+        "ffd",
+        "country",
+        "currency",
+        "exch",
+        "invest",
+        "naics",
+        "sic",
+        "stpr",
+    }
+)
+_DEI_NS_PREFIX = "http://xbrl.sec.gov/dei/"
+_SEC_XSD_NS_PREFIX = "http://xbrl.sec.gov/"
+_IFRS_NS_PREFIX = "https://xbrl.ifrs.org/"
+_FASB_NS_PREFIX = "http://fasb.org/"
+
+
 @dataclass(frozen=True)
 class _CalDebtTags:
     short_term: frozenset[str]
     long_term: frozenset[str]
+    ext_short_term: frozenset[tuple[str, str]] = frozenset()
+    ext_long_term: frozenset[tuple[str, str]] = frozenset()
 
     @property
     def all_tags(self) -> frozenset[str]:
-        return self.short_term | self.long_term
+        return (
+            self.short_term
+            | self.long_term
+            | frozenset(local for _, local in self.ext_short_term | self.ext_long_term)
+        )
 
 
 @dataclass(frozen=True)
@@ -150,6 +179,7 @@ class _RawUsdFact:
     context_ref: str
     unit_ref: str
     value: float
+    bound_prefixes: frozenset[str] = frozenset()
 
 
 def _is_safe_name(name: str) -> bool:
@@ -238,6 +268,8 @@ def balance_sheet_debt_tags_from_cal(cal_bytes: bytes) -> _CalDebtTags:
     """Identify ST and LT debt tags rolling into Balance Sheet liabilities in ``_cal.xml``."""
     short_term: set[str] = set()
     long_term: set[str] = set()
+    ext_short_term: set[tuple[str, str]] = set()
+    ext_long_term: set[tuple[str, str]] = set()
     for arcs in _parse_calculation_arcs(cal_bytes):
         parents = {parent[1] for parent, _, _ in arcs}
         if not (
@@ -245,15 +277,30 @@ def balance_sheet_debt_tags_from_cal(cal_bytes: bytes) -> _CalDebtTags:
         ):
             continue
         for (p_prefix, p_local), (c_prefix, c_local), weight in arcs:
-            if weight <= 0.0 or p_prefix != "us-gaap" or c_prefix != "us-gaap":
+            if weight <= 0.0 or p_prefix != "us-gaap" or not c_prefix:
+                continue
+            is_us_gaap = c_prefix == "us-gaap"
+            is_ext = (not is_us_gaap) and (c_prefix not in _STANDARD_NON_EXTENSION_PREFIXES)
+            if not is_us_gaap and not (is_ext and math.isclose(weight, 1.0)):
                 continue
             if p_local == "LiabilitiesCurrent" and c_local in _BS_ST_DEBT_TAGS:
-                short_term.add(c_local)
+                if is_us_gaap:
+                    short_term.add(c_local)
+                else:
+                    ext_short_term.add((c_prefix, c_local))
             elif (
                 p_local in ("Liabilities", "LiabilitiesNoncurrent") and c_local in _BS_LT_DEBT_TAGS
             ):
-                long_term.add(c_local)
-    return _CalDebtTags(frozenset(short_term), frozenset(long_term))
+                if is_us_gaap:
+                    long_term.add(c_local)
+                else:
+                    ext_long_term.add((c_prefix, c_local))
+    return _CalDebtTags(
+        frozenset(short_term),
+        frozenset(long_term),
+        frozenset(ext_short_term),
+        frozenset(ext_long_term),
+    )
 
 
 def nonoperating_revenue_children_from_cal(cal_bytes: bytes) -> frozenset[str]:
@@ -373,6 +420,7 @@ def _parse_raw_usd_fact(
     target_locals: frozenset[str],
     *,
     us_gaap_only: bool,
+    ns_map: Mapping[str, str] | None = None,
 ) -> _RawUsdFact | None:
     ns_uri, local = split_clark_tag(elem.tag)
     if local not in target_locals:
@@ -388,8 +436,18 @@ def _parse_raw_usd_fact(
     unit_ref = elem.attrib.get("unitRef", "").strip()
     if value is None or not ctx_ref or not unit_ref:
         return None
+    bound = (
+        frozenset(p for p, u in ns_map.items() if p and u == ns_uri)
+        if (ns_map and ns_uri)
+        else frozenset()
+    )
     return _RawUsdFact(
-        ns_uri=ns_uri, local=local, context_ref=ctx_ref, unit_ref=unit_ref, value=value
+        ns_uri=ns_uri,
+        local=local,
+        context_ref=ctx_ref,
+        unit_ref=unit_ref,
+        value=value,
+        bound_prefixes=bound,
     )
 
 
@@ -436,6 +494,7 @@ def _iterparse_segment_debt_xml(
     expected_cik: int,
     filing_date_parsed: date,
     target_tags: frozenset[str],
+    allow_extension_tags: bool = False,
 ) -> tuple[dict[str, _SegmentInstantContext], set[str], list[_RawUsdFact]]:
     contexts: dict[str, _SegmentInstantContext] = {}
     seen_ctxs: set[str] = set()
@@ -468,7 +527,7 @@ def _iterparse_segment_debt_xml(
                 if in_meta:
                     ns_by_elem[elem] = curr_ns
                 continue
-            ns_stack.pop()
+            elem_ns = ns_stack.pop()
             if depth == 2:
                 if elem.tag == TAG_UNIT:
                     _record_usd_unit(elem, ns_by_elem, seen_units, usd_units)
@@ -481,7 +540,12 @@ def _iterparse_segment_debt_xml(
                     clear_subtree_ns(elem, ns_by_elem)
                     in_meta = False
                 elif (
-                    fact := _parse_raw_usd_fact(elem, target_tags, us_gaap_only=True)
+                    fact := _parse_raw_usd_fact(
+                        elem,
+                        target_tags,
+                        us_gaap_only=not allow_extension_tags,
+                        ns_map=elem_ns if allow_extension_tags else None,
+                    )
                 ) is not None:
                     raw_facts.append(fact)
                 elem.clear()
@@ -527,15 +591,82 @@ def _select_segment_target_tags(
     *,
     include_short_term: bool,
     include_long_term: bool,
-) -> frozenset[str]:
+) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
     if cal_bytes is not None:
         cal_tags = balance_sheet_debt_tags_from_cal(cal_bytes)
         st_tags = cal_tags.short_term if include_short_term else frozenset()
         lt_tags = cal_tags.long_term if include_long_term else frozenset()
-        return st_tags | lt_tags
+        ext_st = cal_tags.ext_short_term if include_short_term else frozenset()
+        ext_lt = cal_tags.ext_long_term if include_long_term else frozenset()
+        return st_tags | lt_tags, ext_st | ext_lt
     st_tags = _BS_ST_DEBT_TAGS if include_short_term else frozenset()
     lt_tags = _BS_LT_DEBT_TAGS if include_long_term else frozenset()
-    return st_tags | lt_tags
+    return st_tags | lt_tags, frozenset()
+
+
+def _is_valid_extension_ns(ns_uri: str) -> bool:
+    return bool(ns_uri) and not ns_uri.startswith(
+        (_SRT_NS_PREFIX, _DEI_NS_PREFIX, _SEC_XSD_NS_PREFIX, _IFRS_NS_PREFIX, _FASB_NS_PREFIX)
+    )
+
+
+def _collapse_extension_debt_totals(
+    ext_undim: Mapping[tuple[str, str], Mapping[str, set[float]]],
+    gaap_tag_instants: frozenset[tuple[str, str]],
+) -> dict[tuple[str, str], float]:
+    resolved: dict[tuple[str, str], float] = {}
+    for key, ns_values in sorted(ext_undim.items()):
+        if key in gaap_tag_instants or len(ns_values) != 1:
+            continue
+        vals = next(iter(ns_values.values()))
+        if len(vals) != 1:
+            continue
+        value = next(iter(vals))
+        if math.isfinite(value) and value > 0.0:
+            resolved[key] = value
+    return resolved
+
+
+def _group_balance_sheet_debt_facts(
+    raw_facts: Iterable[_RawUsdFact],
+    contexts: Mapping[str, _SegmentInstantContext],
+    usd_units: Collection[str],
+    gaap_tags: frozenset[str],
+    ext_pairs: frozenset[tuple[str, str]],
+) -> tuple[
+    dict[tuple[str, str, str], dict[str, set[float]]],
+    dict[tuple[str, str], dict[str, set[float]]],
+    frozenset[tuple[str, str]],
+    frozenset[tuple[str, str]],
+]:
+    ext_locals = frozenset(local for _, local in ext_pairs)
+    undim_tag_instants: set[tuple[str, str]] = set()
+    gaap_tag_instants: set[tuple[str, str]] = set()
+    grouped: dict[tuple[str, str, str], dict[str, set[float]]] = {}
+    ext_undim: dict[tuple[str, str], dict[str, set[float]]] = {}
+    for fact in raw_facts:
+        ctx = contexts.get(fact.context_ref) if fact.unit_ref in usd_units else None
+        if ctx is None:
+            continue
+        if fact.ns_uri.startswith(US_GAAP_NS_PREFIX):
+            if fact.local in gaap_tags or fact.local in ext_locals:
+                gaap_tag_instants.add((fact.local, ctx.instant))
+            if ctx.axis is None:
+                if fact.local in gaap_tags:
+                    undim_tag_instants.add((fact.local, ctx.instant))
+            elif fact.local in gaap_tags and ctx.member is not None:
+                grouped.setdefault((fact.local, ctx.instant, ctx.axis), {}).setdefault(
+                    ctx.member, set()
+                ).add(fact.value)
+        elif (
+            ctx.axis is None
+            and _is_valid_extension_ns(fact.ns_uri)
+            and any((prefix, fact.local) in ext_pairs for prefix in fact.bound_prefixes)
+        ):
+            ext_undim.setdefault((fact.local, ctx.instant), {}).setdefault(fact.ns_uri, set()).add(
+                fact.value
+            )
+    return grouped, ext_undim, frozenset(undim_tag_instants), frozenset(gaap_tag_instants)
 
 
 def extract_segmented_balance_sheet_debt(
@@ -546,17 +677,20 @@ def extract_segmented_balance_sheet_debt(
     include_short_term: bool = True,
     include_long_term: bool = True,
 ) -> dict[str, list[SecFactEntry]]:
-    """Sum single-segment-axis Balance Sheet debt lines from one 10-Q/10-K filing."""
+    """Sum single-segment-axis Balance Sheet debt lines (and unambiguous undimensioned
+    custom-namespace debt tags matching standard local names in ``_cal.xml``) from one
+    10-Q/10-K filing."""
     filing_date_parsed = parse_iso_date(filing.filing_date)
     if filing_date_parsed is None:
         raise ValueError(f"Invalid filing_date {filing.filing_date!r}")
     if filing.form not in ("10-Q", "10-K"):
         return {}
-    target_tags = _select_segment_target_tags(
+    gaap_tags, ext_pairs = _select_segment_target_tags(
         cal_bytes,
         include_short_term=include_short_term,
         include_long_term=include_long_term,
     )
+    target_tags = gaap_tags | frozenset(local for _, local in ext_pairs)
     if not target_tags:
         return {}
 
@@ -565,23 +699,14 @@ def extract_segmented_balance_sheet_debt(
         expected_cik=filing.cik,
         filing_date_parsed=filing_date_parsed,
         target_tags=target_tags,
+        allow_extension_tags=bool(ext_pairs),
     )
-    undim_tag_instants: set[tuple[str, str]] = set()
-    grouped: dict[tuple[str, str, str], dict[str, set[float]]] = {}
-    for fact in raw_facts:
-        if fact.unit_ref not in usd_units:
-            continue
-        ctx = contexts.get(fact.context_ref)
-        if ctx is None:
-            continue
-        if ctx.axis is None or ctx.member is None:
-            undim_tag_instants.add((fact.local, ctx.instant))
-            continue
-        grouped.setdefault((fact.local, ctx.instant, ctx.axis), {}).setdefault(
-            ctx.member, set()
-        ).add(fact.value)
-
-    collapsed = _collapse_segment_debt_totals(grouped, frozenset(undim_tag_instants))
+    grouped, ext_undim, undim_frozen, gaap_seen = _group_balance_sheet_debt_facts(
+        raw_facts, contexts, usd_units, gaap_tags, ext_pairs
+    )
+    collapsed = _collapse_segment_debt_totals(grouped, undim_frozen)
+    for key, value in _collapse_extension_debt_totals(ext_undim, gaap_seen).items():
+        collapsed.setdefault(key, value)
     extracted: dict[str, list[SecFactEntry]] = {}
     for (tag, instant), total in sorted(collapsed.items()):
         entry: SecFactEntry = {
@@ -884,7 +1009,6 @@ def _needs_for_accession(
         for tag in (
             *_BS_LT_DEBT_TAGS,
             "LongTermDebt",
-            "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
         )
         for e in raw_facts.get(tag, [])
     )
@@ -1017,9 +1141,9 @@ def _enrich_one_filing(
             debt_cal_actionable = needs.segment_debt_st and needs.segment_debt_lt
         else:
             cal_tags = balance_sheet_debt_tags_from_cal(cal_bytes)
-            debt_cal_actionable = (needs.segment_debt_st and bool(cal_tags.short_term)) or (
-                needs.segment_debt_lt and bool(cal_tags.long_term)
-            )
+            debt_cal_actionable = (
+                needs.segment_debt_st and bool(cal_tags.short_term | cal_tags.ext_short_term)
+            ) or (needs.segment_debt_lt and bool(cal_tags.long_term | cal_tags.ext_long_term))
     rev_cal_actionable = (
         needs.revenue_cal
         and cal_bytes is not None
