@@ -137,7 +137,7 @@ def _media_type(content_type: str) -> str:
 
 
 def _peek_bounded_prefix(response: requests.Response, max_bytes: int) -> bytes:
-    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    encoding = response.headers.get("Content-Encoding", "").strip(" \t").lower()
     if encoding not in IDENTITY_ENCODINGS:
         return b""
     buf = bytearray()
@@ -230,12 +230,12 @@ def read_bounded_response_bytes(
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
 ) -> bytes:
     """Stream ``response`` (identity encoding), failing past ``max_bytes`` or ``deadline``."""
-    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    encoding = response.headers.get("Content-Encoding", "").strip(" \t").lower()
     if encoding not in IDENTITY_ENCODINGS:
         raise ValueError(f"Unexpected Content-Encoding {encoding!r} for {url}")
     raw_length = response.headers.get("Content-Length")
     if raw_length is not None:
-        length_text = raw_length.strip()
+        length_text = raw_length.strip(" \t")
         if (
             not length_text.isascii()
             or not length_text.isdigit()
@@ -265,6 +265,8 @@ def retry_with_budget(
     max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> _T:
     """Call ``fn``, retrying ``transient`` errors on ``DEFAULT_BACKOFF`` until ``deadline``."""
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int):
+        raise TypeError(f"max_retries must be an int, got {type(max_retries).__name__}")
     if max_retries < 0:
         raise ValueError(f"max_retries must be >= 0, got {max_retries}")
     for attempt in range(max_retries + 1):

@@ -6,7 +6,7 @@ import datetime as dt
 import io
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import override
+from typing import cast, override
 
 import pandas as pd
 import pytest
@@ -18,6 +18,8 @@ from rivus.adapters.local.http_retry import (
     DEFAULT_CHUNK_BYTES,
     HttpAccessBlockedError,
     HttpBlockReason,
+    _peek_bounded_prefix,
+    retry_with_budget,
 )
 
 
@@ -76,6 +78,7 @@ class _StubAdapter(BaseAdapter):
         response = requests.Response()
         response.status_code = spec.status_code
         response.url = request.url or ""
+        response.request = request
         if spec.headers:
             response.headers.update(spec.headers)
         raw = _TrackingBytesIO(spec.raw_bytes)
@@ -396,7 +399,21 @@ def test_fetch_constituent_list_rejects_non_identity_encoding_and_oversized_stre
     )
 
 
-@pytest.mark.parametrize("raw_length", ["abc", "10, 10", "9" * 5000])
+@pytest.mark.parametrize(
+    "raw_length",
+    [
+        "abc",
+        "10, 10",
+        "9" * 5000,
+        "123\n",
+        "\n123",
+        "123\r",
+        "123\r\n",
+        "123\v",
+        "123\f",
+        "123\u00a0",
+    ],
+)
 def test_fetch_constituent_list_rejects_malformed_content_length(raw_length: str) -> None:
     session, adapter = _session_with(
         [_StubSpec(200, raw_bytes=b"x", headers={"Content-Length": raw_length})]
@@ -405,6 +422,69 @@ def test_fetch_constituent_list_rejects_malformed_content_length(raw_length: str
         constituents.fetch_constituent_list("300", session=session)
     assert adapter.raw_handles[0].bytes_read == 0
     assert adapter.raw_handles[0].was_closed
+
+
+@pytest.mark.parametrize(
+    "encoding",
+    ["identity\n", "\nidentity", "identity\r", "identity\r\n", "identity\v", "identity\f"],
+)
+def test_fetch_constituent_list_rejects_non_ows_content_encoding(encoding: str) -> None:
+    session, adapter = _session_with(
+        [_StubSpec(200, raw_bytes=_workbook_bytes(), headers={"Content-Encoding": encoding})]
+    )
+    with session, pytest.raises(RuntimeError, match="Unexpected Content-Encoding"):
+        constituents.fetch_constituent_list("300", session=session)
+    assert adapter.raw_handles[0].was_closed
+
+    response = requests.Response()
+    response.headers["Content-Encoding"] = encoding
+    response.raw = _TrackingBytesIO(b"<html>captcha</html>")
+    assert _peek_bounded_prefix(response, 64) == b""
+
+
+def test_fetch_constituent_list_accepts_rfc9110_ows_in_content_headers() -> None:
+    payload = _workbook_bytes()
+    session, adapter = _session_with(
+        [
+            _StubSpec(
+                200,
+                raw_bytes=payload,
+                headers={
+                    "Content-Encoding": " \tidentity\t ",
+                    "Content-Length": f" \t{len(payload)}\t ",
+                },
+            )
+        ]
+    )
+    with session:
+        result = constituents.fetch_constituent_list("300", session=session)
+    assert result.members == ("000001.SZ", "600519.SH")
+    assert adapter.raw_handles[0].was_closed
+
+    response = requests.Response()
+    response.headers["Content-Encoding"] = " \tidentity\t "
+    response.raw = _TrackingBytesIO(b"hello")
+    assert _peek_bounded_prefix(response, 64) == b"hello"
+
+
+@pytest.mark.parametrize("bad_max_retries", [True, False, 1.5])
+def test_retry_with_budget_rejects_bool_and_non_int_max_retries(bad_max_retries: object) -> None:
+    calls = 0
+
+    def once() -> int:
+        nonlocal calls
+        calls += 1
+        return 1
+
+    with pytest.raises(TypeError, match="max_retries must be an int"):
+        retry_with_budget(
+            once,
+            transient=(RuntimeError,),
+            deadline=0.0,
+            label="test",
+            max_retries=cast(int, bad_max_retries),
+        )
+    assert calls == 0
 
 
 def test_fetch_constituent_list_accepts_mislabeled_excel_workbook() -> None:

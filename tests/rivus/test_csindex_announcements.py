@@ -105,6 +105,7 @@ class _StubAdapter(BaseAdapter):
         response = requests.Response()
         response.status_code = spec.status_code
         response.url = request.url or ""
+        response.request = request
         if spec.headers:
             response.headers.update(spec.headers)
         body = (
@@ -563,7 +564,14 @@ def test_fetch_rebalance_notices_caps_detail_fetches_and_rejects_redirects() -> 
     assert len(notices) == 20
     assert len(adapter.calls) == 21
 
-    redirect_session, redirect_adapter = _session_with([(302, {})])
+    redirect_session, redirect_adapter = _session_with(
+        [
+            _StubResponseSpec(
+                302,
+                headers={"Location": "https://other.example/announcements"},
+            )
+        ]
+    )
     with redirect_session, pytest.raises(RuntimeError, match="Unexpected HTTP redirect"):
         fetch_rebalance_notices(redirect_session)
     assert all(handle.was_closed for handle in redirect_adapter.raw_handles)
