@@ -1373,6 +1373,10 @@ def test_cover_shares_single_observation_and_malformed_metadata_rejected() -> No
     with pytest.raises(TypeError, match="numeric"):
         _decode_cover_shares({_COVER_SHARES_KEY: bool_payload})
 
+    for bad_payload in (b"{}", b"[123]"):
+        with pytest.raises(TypeError, match="JSON list"):
+            _decode_cover_shares({_COVER_SHARES_KEY: bad_payload})
+
 
 def test_unclassified_reit_does_not_double_count_mat12m() -> None:
     reit_facts = filter_fundamental_facts(
