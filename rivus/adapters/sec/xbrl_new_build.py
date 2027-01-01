@@ -36,7 +36,10 @@ from rivus.adapters.sec.xbrl_filing_facts import (
     OmittedFilingRequest,
     fetch_omitted_filing_facts,
 )
-from rivus.adapters.sec.xbrl_filing_shares import SecFilingDocumentsClient
+from rivus.adapters.sec.xbrl_filing_shares import (
+    CachedFilingDocumentsClient,
+    SecFilingDocumentsClient,
+)
 from rivus.adapters.sec.xbrl_fundamentals import (
     FUNDAMENTAL_FILING_TAG_SPEC,
     FundamentalHolderFacts,
@@ -295,9 +298,12 @@ def _filer_facts_combined(
             window_sweeps[cik] = sweep
         else:
             sweep = None
+        cik_docs_client = (
+            CachedFilingDocumentsClient(docs_client) if docs_client is not None else None
+        )
         omitted_facts = (
             fetch_omitted_filing_facts(
-                docs_client,
+                cik_docs_client,
                 cik=cik,
                 companyfacts=companyfacts,
                 request=OmittedFilingRequest(
@@ -309,14 +315,14 @@ def _filer_facts_combined(
                 ),
                 submissions_sweep=sweep,
             )
-            if docs_client is not None
+            if cik_docs_client is not None
             else None
         )
         m2_found.append(
             _facts_from_companyfacts(
                 companyfacts,
                 omitted_facts,
-                _CikShareFallback(docs_client, cik, window, bounds, sweep),
+                _CikShareFallback(cik_docs_client, cik, window, bounds, sweep),
             )
         )
         cik_meta = company_metadata_from_submissions(
@@ -332,14 +338,14 @@ def _filer_facts_combined(
                 instrument_id=instrument_id,
                 sic=None if cik_meta is None else cik_meta.sic,
             )
-            if docs_client is not None
+            if cik_docs_client is not None
             else None
         )
         fund_found.append(
             fundamental_facts_from_companyfacts(
                 companyfacts,
                 omitted_facts=omitted_facts,
-                enrichment_client=docs_client,
+                enrichment_client=cik_docs_client,
                 enrichment_request=enrichment_req,
                 submissions_sweep=sweep,
             )
