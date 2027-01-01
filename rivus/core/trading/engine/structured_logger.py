@@ -166,8 +166,9 @@ class EvaluationSpan:
 
 @dataclass(frozen=True)
 class EvaluationSignals:
-    """What a dispatch that returned signals decided. ``evaluation_id``, ``decision_index`` and
-    ``decision_count`` link the per-decision records of one multi-signal dispatch."""
+    """Engine execution state and, when signals were returned, their per-decision details.
+    ``evaluation_id``, ``decision_index`` and ``decision_count`` link the per-decision records
+    of one multi-signal dispatch."""
 
     execution_state: StrategyExecutionState
     signal_details: list[dict[str, object]]
@@ -298,15 +299,16 @@ def log_strategy_evaluated(
     }
     if signals is not None:
         event["execution_state"] = signals.execution_state
-        if signals.evaluation_id is not None:
-            event["evaluation_id"] = signals.evaluation_id
-        if signals.decision_index is not None:
-            event["decision_index"] = signals.decision_index
-        if signals.decision_count is not None:
-            event["decision_count"] = signals.decision_count
+        if signals.signal_details:
+            if signals.evaluation_id is not None:
+                event["evaluation_id"] = signals.evaluation_id
+            if signals.decision_index is not None:
+                event["decision_index"] = signals.decision_index
+            if signals.decision_count is not None:
+                event["decision_count"] = signals.decision_count
     if diagnostics is not None:
         event["diagnostics"] = diagnostics
-    if signals is not None:
+    if signals is not None and signals.signal_details:
         signal_details = signals.signal_details
         event["decision_stage"] = "strategy_output_pre_risk"
         event["authoritative_execution_event"] = StructuredEventType.ORDER_SUBMITTED

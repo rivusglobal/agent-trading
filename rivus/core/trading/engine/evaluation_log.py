@@ -81,9 +81,15 @@ class EngineEvaluationLog(TradingEngineState):
                     self._single_evaluation_span(bar, freq),
                     StrategyEvaluationState.HOLD,
                     signal_count=0,
+                    signals=EvaluationSignals(execution_state, []),
                     diagnostics=strategy_detail,
                 )
                 return
+            if key in self._hold_evaluations and (
+                key not in self._hold_evaluation_states
+                or self._hold_evaluation_states[key] != execution_state
+            ):
+                self._flush_hold_evaluation(key)
             if key not in self._hold_evaluations:
                 # The first hold is immediate so an interrupted paper run still
                 # proves that the strategy dispatch completed successfully.
@@ -91,12 +97,14 @@ class EngineEvaluationLog(TradingEngineState):
                     self._single_evaluation_span(bar, freq),
                     StrategyEvaluationState.HOLD,
                     signal_count=0,
+                    signals=EvaluationSignals(execution_state, []),
                 )
                 self._hold_evaluations[key] = (
                     0,
                     self._bar_end_instant(bar, freq),
                     self._bar_end_instant(bar, freq),
                 )
+                self._hold_evaluation_states[key] = execution_state
                 return
             count, first_timestamp, _ = self._hold_evaluations[key]
             if count == 0:
@@ -224,6 +232,7 @@ class EngineEvaluationLog(TradingEngineState):
     def _flush_hold_evaluation(self, key: Tuple[str, str]) -> None:
         """Emit and clear one bounded aggregate of completed hold evaluations."""
         aggregate = self._hold_evaluations.pop(key, None)
+        execution_state = self._hold_evaluation_states.pop(key, None)
         if aggregate is None:
             return
         count, first_timestamp, last_timestamp = aggregate
@@ -241,6 +250,7 @@ class EngineEvaluationLog(TradingEngineState):
             ),
             StrategyEvaluationState.HOLD,
             signal_count=0,
+            signals=None if execution_state is None else EvaluationSignals(execution_state, []),
         )
 
     def _flush_hold_evaluations(self) -> None:

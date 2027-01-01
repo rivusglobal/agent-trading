@@ -665,6 +665,7 @@ class TradingEngine(
         # (count, first_timestamp, last_timestamp). It is cleared on emission,
         # keeping each aggregate bounded by _MAX_HOLD_EVALUATIONS_PER_LOG.
         self._hold_evaluations = {}
+        self._hold_evaluation_states = {}
         # Paused data-sync bars are tracked separately from holds. A hold
         # proves evaluation completed; a paused bar explicitly proves it did
         # not, so the two must never share an event or aggregate.
