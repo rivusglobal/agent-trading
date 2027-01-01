@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from typing import cast
 
 import pytest
@@ -67,10 +67,17 @@ def _wire_client(
 def _freeze_utc(monkeypatch: pytest.MonkeyPatch, fixed_now: datetime) -> None:
     class _FixedDateTime(datetime):
         @classmethod
-        def now(cls, tz: object = None) -> datetime:
-            if tz is None:
-                return fixed_now.replace(tzinfo=None)
-            return fixed_now
+        def now(cls, tz: tzinfo | None = None) -> _FixedDateTime:
+            return cls(
+                fixed_now.year,
+                fixed_now.month,
+                fixed_now.day,
+                fixed_now.hour,
+                fixed_now.minute,
+                fixed_now.second,
+                fixed_now.microsecond,
+                tzinfo=None if tz is None else fixed_now.tzinfo,
+            )
 
     monkeypatch.setattr(okx_client_module, "datetime", _FixedDateTime)
 
@@ -196,3 +203,149 @@ def test_configured_gap_recovery_pauses_mid_hour_and_reconnect_until_complete(
     reconnected_event = client.next_event(0.2)
     assert reconnected_event is not None
     assert reconnected_event.payload["price"] == 49500.0
+
+
+@pytest.mark.parametrize(
+    ("frequencies", "startup_utc"),
+    [
+        (["1h"], datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)),
+        (["6h"], datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)),
+        (["6h"], datetime(2026, 12, 1, 6, 0, 0, tzinfo=timezone.utc)),
+        (["1d"], datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)),
+        (["1h", "6h", "1d"], datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)),
+    ],
+)
+def test_exact_bar_boundary_startup_does_not_pause(
+    frequencies: list[str],
+    startup_utc: datetime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_utc(monkeypatch, startup_utc)
+    gap_calls: list[str] = []
+    reconnect_cutoffs: list[datetime] = []
+
+    client = OKXClient()
+    client.configure_gap_recovery(
+        on_gap=lambda: gap_calls.append("gap"),
+        on_transport_restored=reconnect_cutoffs.append,
+    )
+    ws = _wire_client(client, monkeypatch, frequencies=frequencies)
+
+    client._on_open(ws)
+
+    assert client.is_paused() is False
+    assert client.data_sync_state is DataSyncState.NORMAL
+    assert gap_calls == []
+    assert reconnect_cutoffs == []
+
+    client._on_message(ws, _trade_frame(int(startup_utc.timestamp() * 1000), price="52000.0"))
+    delivered = client.next_event(0.2)
+    assert delivered is not None
+    assert delivered.payload["price"] == 52000.0
+
+
+@pytest.mark.parametrize(
+    ("frequencies", "startup_utc", "expected_bucket_start"),
+    [
+        (
+            ["6h"],
+            datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["1d"],
+            datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["1h"],
+            datetime(2026, 12, 1, 0, 10, 20, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["6h"],
+            datetime(2026, 12, 1, 0, 10, 20, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["1d"],
+            datetime(2026, 12, 1, 0, 10, 20, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["1h"],
+            datetime(2026, 12, 1, 0, 0, 0, 1, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["1d"],
+            datetime(2026, 12, 1, 0, 0, 0, 500000, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+        (
+            ["1h", "1d"],
+            datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+        ),
+    ],
+)
+def test_mid_bar_startup_pauses_across_frequencies(
+    frequencies: list[str],
+    startup_utc: datetime,
+    expected_bucket_start: datetime,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _freeze_utc(monkeypatch, startup_utc)
+    gap_calls: list[str] = []
+    reconnect_cutoffs: list[datetime] = []
+    reconnect_called = threading.Event()
+
+    def _on_restored(cutoff: datetime) -> None:
+        reconnect_cutoffs.append(cutoff)
+        reconnect_called.set()
+
+    client = OKXClient()
+    client.configure_gap_recovery(
+        on_gap=lambda: gap_calls.append("gap"),
+        on_transport_restored=_on_restored,
+    )
+    ws = _wire_client(client, monkeypatch, frequencies=frequencies)
+    caplog.set_level(logging.WARNING)
+
+    client._on_open(ws)
+
+    assert client.is_paused() is True
+    assert client.data_sync_state is DataSyncState.PAUSED
+    assert gap_calls == ["gap"]
+    assert reconnect_called.wait(timeout=1.0)
+    assert reconnect_cutoffs == [startup_utc]
+    assert any(
+        rec.levelno == logging.WARNING
+        and f"from {expected_bucket_start.isoformat()}" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.parametrize("frequencies", [[], ["1w"]])
+def test_mid_bar_startup_skips_when_frequencies_empty_or_unrecognized(
+    frequencies: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_utc(monkeypatch, datetime(2026, 12, 1, 0, 10, 20, tzinfo=timezone.utc))
+    gap_calls: list[str] = []
+    reconnect_cutoffs: list[datetime] = []
+
+    client = OKXClient()
+    client.configure_gap_recovery(
+        on_gap=lambda: gap_calls.append("gap"),
+        on_transport_restored=reconnect_cutoffs.append,
+    )
+    _wire_client(client, monkeypatch, frequencies=frequencies)
+
+    client._handle_mid_hour_startup()
+
+    assert client.is_paused() is False
+    assert client.data_sync_state is DataSyncState.NORMAL
+    assert gap_calls == []
+    assert reconnect_cutoffs == []
