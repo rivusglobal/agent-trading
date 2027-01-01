@@ -100,6 +100,9 @@ TIINGO_FETCH_FIELD_ID: dict[str, str] = {
 }
 
 TIINGO_EOD_PRICES_URL_TEMPLATE = "https://api.tiingo.com/tiingo/daily/{symbol}/prices"
+# Lists announced ex-dates ahead of the daily row. A beta endpoint: paid plans switch it on in
+# the account profile.
+TIINGO_SPLITS_URL_TEMPLATE = "https://api.tiingo.com/tiingo/corporate-actions/{symbol}/splits"
 
 # The ``tiingo_bars`` ingestion job: stored 1h and 1d bars of the US names marked at 1h.
 CLIENT_TIINGO_BARS = "tiingo_bars"

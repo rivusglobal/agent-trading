@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+import requests
 
 from rivus.adapters.tiingo import adapter
 from rivus.adapters.tiingo.adapter import (
@@ -188,3 +189,78 @@ def test_unconfirmed_plan_requests_full_window_in_one_span(monkeypatch):
     _fetch(vendor, "1h", TIINGO_IEX_HISTORY_START, _utc(2026, 12, 23))
 
     assert vendor.iex_requests == [("2016-12-12", "2026-12-23")]
+
+
+class _LiveVendor(_Vendor):
+    """``_Vendor`` that also answers the splits list (``None``: the request fails)."""
+
+    def __init__(self, daily, hourly, splits=()):
+        super().__init__(daily, hourly)
+        self._splits = None if splits is None else list(splits)
+
+    def get(self, url, *, params, headers, timeout):
+        if not url.endswith("/splits"):
+            return super().get(url, params=params, headers=headers, timeout=timeout)
+        if self._splits is None:
+            raise requests.ConnectionError("splits down")
+        return _Response(self._splits)
+
+
+def _live_closes(vendor, now, **kwargs):
+    source = TiingoIexBarFetchSource(api_key="k", session=vendor, clock=lambda: now)
+    bars = source.fetch_window(
+        "tiingo_iex:X", _utc(2026, 12, 21), _utc(2026, 12, 25), "1h", **kwargs
+    )
+    return [b.close for b in bars]
+
+
+# 2026-12-21 has a daily row; neither 12-22 nor 12-23 has one.
+_DAILY = [_day("2026-12-21", 100.0, 1.0)]
+_HOURS = [_hour("2026-12-21", 100.0), _hour("2026-12-22", 101.0), _hour("2026-12-23", 102.0)]
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        _utc(2026, 12, 23, 16),
+        # 22:00 ET on the 23rd: already the 24th in UTC.
+        _utc(2026, 12, 24, 3),
+    ],
+)
+def test_live_feed_serves_only_todays_hours_without_a_daily_bar(now):
+    assert _live_closes(_LiveVendor(_DAILY, _HOURS), now, live_feed=True) == [100.0, 102.0]
+
+
+def test_a_stored_history_fetch_serves_no_hours_without_a_daily_bar():
+    assert _live_closes(_LiveVendor(_DAILY, _HOURS), _utc(2026, 12, 23, 16)) == [100.0]
+
+
+@pytest.mark.parametrize(
+    ("ex_date", "status", "expected"),
+    [
+        ("2026-12-23", "a", [100.0]),
+        ("2026-12-23T00:00:00.000Z", "a", [100.0]),
+        ("2026-12-23", "c", [100.0, 102.0]),
+        ("2027-01-15", "a", [100.0, 102.0]),
+    ],
+)
+def test_live_feed_drops_todays_hours_on_an_ex_split_day(ex_date, status, expected):
+    vendor = _LiveVendor(_DAILY, _HOURS, splits=[{"exDate": ex_date, "splitStatus": status}])
+
+    assert _live_closes(vendor, _utc(2026, 12, 23, 16), live_feed=True) == expected
+
+
+def test_a_published_split_day_takes_the_daily_basis_on_the_live_feed_too():
+    vendor = _LiveVendor(
+        daily=[_day("2026-12-21", 100.0, 4.0), _day("2026-12-23", 25.0, 1.0, split=4.0)],
+        hourly=[_hour("2026-12-21", 100.0), _hour("2026-12-23", 25.0)],
+    )
+
+    assert _live_closes(vendor, _utc(2026, 12, 23, 23), live_feed=True) == [25.0, 25.0]
+
+
+def test_live_feed_fails_when_the_splits_list_cannot_be_read():
+    with pytest.raises(requests.ConnectionError):
+        _live_closes(
+            _LiveVendor(_DAILY, _HOURS, splits=None), _utc(2026, 12, 23, 16), live_feed=True
+        )
