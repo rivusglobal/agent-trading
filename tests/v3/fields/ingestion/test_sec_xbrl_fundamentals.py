@@ -12,6 +12,7 @@ Covers all real-filing traps documented in the standard company analysis build s
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -28,6 +29,8 @@ from rivus.adapters.sec.xbrl_client import HttpSecXbrlClient, SecXbrlClient
 from rivus.adapters.sec.xbrl_fundamentals import (
     FUNDAMENTAL_FILING_TAG_SPEC,
     FundamentalBuildStatus,
+    _eps_confirms_split,
+    _snap_split_ratio,
     build_company_fundamentals,
     detect_split_events,
     extract_fundamental_periods,
@@ -1379,8 +1382,10 @@ def test_split_aware_per_share_ttm_normalizes_current_when_year_accepted_after_s
             "EarningsPerShareDiluted": (
                 "USD/shares",
                 [
+                    _qflow("2023-01-01", "2023-09-30", 7.5, "2023-11-01", accn="q3_23"),
                     _qflow("2023-01-01", "2023-06-30", 5.0, "2024-08-01", accn="q2_24"),
                     _qflow("2024-01-01", "2024-06-30", 6.0, "2024-08-01", accn="q2_24"),
+                    _qflow("2023-01-01", "2023-09-30", 0.75, "2024-11-01", accn="q3_24"),
                     _flow("2023-01-01", "2023-12-31", 1.0, "2025-02-01", accn="k24"),
                     _flow("2024-01-01", "2024-12-31", 1.2, "2025-02-01", accn="k24"),
                 ],
@@ -2014,3 +2019,260 @@ def test_basic_shares_fallback_when_basic_equals_diluted_eps() -> None:
     )
     (bad_scale_ttm,) = _ttm_at(bad_scale_cf, date(2025, 12, 31))
     assert bad_scale_ttm.diluted_shares is None
+
+
+@pytest.mark.parametrize(
+    ("raw_ratio", "expected"),
+    [
+        # Common canonical forward splits (AAPL, AMZN, GOOGL, NVDA, TSLA, WMT, KO, PCAR, CMG, ORLY)
+        (2.002, 2.0),
+        (2.991, 3.0),
+        (4.01, 4.0),
+        (4.98, 5.0),
+        (7.02, 7.0),
+        (10.03, 10.0),
+        (15.05, 15.0),
+        (19.95, 20.0),
+        (49.8, 50.0),
+        (1.504, 1.5),
+        (1.335, 4.0 / 3.0),
+        (2.502, 2.5),
+        # HEICO 5-for-4 splits and near-1.25 stock dividends snap cleanly to 1.25.
+        (1.25001, 1.25),
+        (1.2561, 1.25),
+        (1.25903, 1.25),
+        (1.26191, 1.25),
+        (1.2598, 1.25),
+        (1.25117, 1.25),
+        # Canonical reverse splits (DD/DUK 1:3, GE 1:8, C 1:10).
+        (1.0 / 3.005, 1.0 / 3.0),
+        (0.1252, 0.125),
+        (0.0998, 0.1),
+        (0.501, 0.5),
+        (0.752, 0.75),
+        # Non-canonical ratios (including 1.81798 and high-range arbitrary floats) are refused.
+        (1.81798, None),
+        (1.0 / 1.81798, None),
+        (1.42, None),
+        (2.37, None),
+        (67.43, None),
+        (1.0 / 67.43, None),
+        (0.0, None),
+        (-2.0, None),
+        (math.inf, None),
+        (math.nan, None),
+    ],
+)
+def test_snap_split_ratio_accepts_only_canonical_fractions(
+    raw_ratio: float, expected: float | None
+) -> None:
+    snapped = _snap_split_ratio(raw_ratio)
+    if expected is None:
+        assert snapped is None
+    else:
+        assert snapped == pytest.approx(expected, rel=1e-12)
+
+
+def test_eps_confirms_split_requires_eps_in_both_filings() -> None:
+    span = ("f1", "f2", "2018-01-01", "2018-12-31")
+    # Missing EPS on either or both sides must refuse.
+    assert _eps_confirms_split({}, span, 2.0) is False
+    assert _eps_confirms_split({("f1", "2018-01-01", "2018-12-31"): 10.0}, span, 2.0) is False
+    assert _eps_confirms_split({("f2", "2018-01-01", "2018-12-31"): 5.0}, span, 2.0) is False
+    # Tiny pre-split EPS, zero post-split EPS, or sign flip must refuse.
+    assert (
+        _eps_confirms_split(
+            {("f1", "2018-01-01", "2018-12-31"): 0.02, ("f2", "2018-01-01", "2018-12-31"): 0.01},
+            span,
+            2.0,
+        )
+        is False
+    )
+    assert (
+        _eps_confirms_split(
+            {("f1", "2018-01-01", "2018-12-31"): 2.0, ("f2", "2018-01-01", "2018-12-31"): 0.0},
+            span,
+            2.0,
+        )
+        is False
+    )
+    assert (
+        _eps_confirms_split(
+            {("f1", "2018-01-01", "2018-12-31"): 2.0, ("f2", "2018-01-01", "2018-12-31"): -1.0},
+            span,
+            2.0,
+        )
+        is False
+    )
+    # Matching EPS drop confirms both forward and reverse splits.
+    assert (
+        _eps_confirms_split(
+            {("f1", "2018-01-01", "2018-12-31"): 10.0, ("f2", "2018-01-01", "2018-12-31"): 5.0},
+            span,
+            2.0,
+        )
+        is True
+    )
+    assert (
+        _eps_confirms_split(
+            {("f1", "2018-01-01", "2018-12-31"): 1.0, ("f2", "2018-01-01", "2018-12-31"): 3.0},
+            span,
+            1.0 / 3.0,
+        )
+        is True
+    )
+
+
+def test_berkshire_nov_2019_transition_refuses_phantom_split(tmp_path: Path) -> None:
+    """BRK-B Nov 2019 1.81798x share jump without comparative EPS emits no split."""
+    acc = {
+        "k17": _utc("2018-02-26T21:00:00"),
+        "k18": _utc("2019-02-25T21:00:00"),
+        "q3_19": _utc("2019-11-04T21:00:00"),
+    }
+    cf = _cf(
+        {
+            "NetIncomeLoss": (
+                "USD",
+                [
+                    _flow("2017-01-01", "2017-12-31", 44_940e6, "2018-02-26", accn="k17"),
+                    _flow("2018-01-01", "2018-12-31", 4_021e6, "2019-02-25", accn="k18"),
+                ],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [
+                    _flow("2017-01-01", "2017-12-31", 2_466_919_092.0, "2018-02-26", accn="k17"),
+                    _flow("2018-01-01", "2018-12-31", 2_465_688_300.0, "2019-02-25", accn="k18"),
+                    # Nov 2019 filing shifts comparative basis by 1.81798x with no EPS on same span.
+                    _flow("2018-01-01", "2018-12-31", 4_482_572_014.0, "2019-11-04", accn="q3_19"),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [
+                    _flow("2017-01-01", "2017-12-31", 18.22, "2018-02-26", accn="k17"),
+                    _flow("2018-01-01", "2018-12-31", 1.63, "2019-02-25", accn="k18"),
+                ],
+            ),
+        }
+    )
+    facts = filter_fundamental_facts(cf)
+    periods, splits = extract_fundamental_periods(
+        facts, "BRK-B", date(2017, 1, 1), date(2020, 1, 1), acc
+    )
+    assert splits == ()
+    store = SecFundamentalsStore(tmp_path / "sec_fundamentals")
+    store.write("BRK-B", periods, splits)
+    annual = store.read_periods(
+        "BRK-B", period_type=FundamentalPeriodType.ANNUAL, as_of=_utc("2020-01-01T00:00:00")
+    )
+    by_end = {p.fiscal_period_end: p for p in annual}
+    assert by_end[date(2017, 12, 31)].diluted_eps == pytest.approx(18.22)
+    assert by_end[date(2018, 12, 31)].diluted_eps == pytest.approx(1.63)
+    assert by_end[date(2017, 12, 31)].diluted_shares == pytest.approx(2_466_919_092.0, rel=1e-4)
+    assert by_end[date(2018, 12, 31)].diluted_shares == pytest.approx(2_465_688_300.0, rel=1e-4)
+    assert by_end[date(2017, 12, 31)].split_basis_verified is True
+    assert by_end[date(2018, 12, 31)].split_basis_verified is True
+
+
+def test_canonical_ratio_share_jump_refused_without_comparative_eps() -> None:
+    """Even an exact 2x share-count jump is refused when EPS is missing on one filing."""
+    acc = {
+        "k18": _utc("2019-02-25T21:00:00"),
+        "k19": _utc("2020-02-24T21:00:00"),
+    }
+    cf = _cf(
+        {
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [
+                    _flow("2018-01-01", "2018-12-31", 1_000e6, "2019-02-25", accn="k18"),
+                    _flow("2018-01-01", "2018-12-31", 2_000e6, "2020-02-24", accn="k19"),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2018-01-01", "2018-12-31", 4.00, "2019-02-25", accn="k18")],
+            ),
+        }
+    )
+    assert detect_split_events(filter_fundamental_facts(cf), acc) == ()
+
+
+def test_heico_five_for_four_splits_snap_to_1_25() -> None:
+    """Real 5-for-4 stock splits with ~0.7%-0.95% share drift snap cleanly to 1.25."""
+    acc = {
+        "k12": _utc("2012-12-20T21:00:00"),
+        "q13": _utc("2013-08-29T21:00:00"),
+        "k17": _utc("2017-12-20T21:00:00"),
+        "q18a": _utc("2018-05-30T21:00:00"),
+        "q18b": _utc("2018-12-20T21:00:00"),
+        "k19": _utc("2019-12-20T21:00:00"),
+    }
+    cf = _cf(
+        {
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [
+                    _flow("2011-11-01", "2012-10-31", 100_000_000.0, "2012-12-20", accn="k12"),
+                    _flow("2011-11-01", "2012-10-31", 125_903_000.0, "2013-08-29", accn="q13"),
+                    _flow("2016-11-01", "2017-10-31", 100_000_000.0, "2017-12-20", accn="k17"),
+                    _flow("2016-11-01", "2017-10-31", 126_191_000.0, "2018-05-30", accn="q18a"),
+                    _flow("2017-11-01", "2018-10-31", 100_000_000.0, "2018-12-20", accn="q18b"),
+                    _flow("2017-11-01", "2018-10-31", 125_980_000.0, "2019-12-20", accn="k19"),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [
+                    _flow("2011-11-01", "2012-10-31", 2.00, "2012-12-20", accn="k12"),
+                    _flow("2011-11-01", "2012-10-31", 1.60, "2013-08-29", accn="q13"),
+                    _flow("2016-11-01", "2017-10-31", 2.50, "2017-12-20", accn="k17"),
+                    _flow("2016-11-01", "2017-10-31", 2.00, "2018-05-30", accn="q18a"),
+                    _flow("2017-11-01", "2018-10-31", 3.00, "2018-12-20", accn="q18b"),
+                    _flow("2017-11-01", "2018-10-31", 2.40, "2019-12-20", accn="k19"),
+                ],
+            ),
+        }
+    )
+    splits = detect_split_events(filter_fundamental_facts(cf), acc)
+    assert [(s.split_filing_date, s.ratio) for s in splits] == [
+        (date(2013, 8, 29), 1.25),
+        (date(2018, 5, 30), 1.25),
+        (date(2019, 12, 20), 1.25),
+    ]
+
+
+def test_unsnappable_split_edge_is_skipped_without_blocking_later_canonical_split() -> None:
+    """An unsnappable ratio at an earlier filing does not prevent detecting a later 2:1 split."""
+    acc = {
+        "k18": _utc("2019-02-20T21:00:00"),
+        "q19": _utc("2019-11-04T21:00:00"),
+        "k20": _utc("2021-02-20T21:00:00"),
+        "k21": _utc("2022-02-20T21:00:00"),
+    }
+    cf = _cf(
+        {
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [
+                    _flow("2018-01-01", "2018-12-31", 100e6, "2019-02-20", accn="k18"),
+                    _flow("2018-01-01", "2018-12-31", 181.798e6, "2019-11-04", accn="q19"),
+                    _flow("2020-01-01", "2020-12-31", 100e6, "2021-02-20", accn="k20"),
+                    _flow("2020-01-01", "2020-12-31", 200e6, "2022-02-20", accn="k21"),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [
+                    _flow("2018-01-01", "2018-12-31", 10.0, "2019-02-20", accn="k18"),
+                    _flow("2018-01-01", "2018-12-31", 5.5, "2019-11-04", accn="q19"),
+                    _flow("2020-01-01", "2020-12-31", 8.0, "2021-02-20", accn="k20"),
+                    _flow("2020-01-01", "2020-12-31", 4.0, "2022-02-20", accn="k21"),
+                ],
+            ),
+        }
+    )
+    splits = detect_split_events(filter_fundamental_facts(cf), acc)
+    assert [(s.split_filing_date, s.ratio) for s in splits] == [(date(2022, 2, 20), 2.0)]

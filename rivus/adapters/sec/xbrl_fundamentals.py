@@ -584,6 +584,33 @@ _SPLIT_RATIO_HIGH = 1.25
 _SPLIT_RATIO_MIN_PLAUSIBLE = 0.01
 _SPLIT_RATIO_MAX_PLAUSIBLE = 100.0
 _SPLIT_SNAP_TOLERANCE = 0.01
+# Canonical coprime (new_shares, old_shares) forward split ratios (inverted for reverse splits).
+# Explicit entries avoid overlapping 1% snap windows at large ratios (above 50:1).
+_SIMPLE_SPLIT_FRACTIONS: tuple[tuple[int, int], ...] = (
+    (5, 4),
+    (4, 3),
+    (3, 2),
+    (2, 1),
+    (5, 2),
+    (3, 1),
+    (4, 1),
+    (5, 1),
+    (6, 1),
+    (7, 1),
+    (8, 1),
+    (9, 1),
+    (10, 1),
+    (12, 1),
+    (15, 1),
+    (20, 1),
+    (25, 1),
+    (30, 1),
+    (40, 1),
+    (50, 1),
+    (60, 1),
+    (75, 1),
+    (100, 1),
+)
 _SPLIT_EPS_CONFIRM_TOLERANCE = 0.15
 _SPLIT_EPS_MIN_ABS = 0.05
 _SPLIT_EPS_POST_MIN_ABS = 0.01
@@ -888,18 +915,24 @@ def filter_fundamental_facts(companyfacts: SecCompanyFacts) -> dict[str, list[Se
     return finalize_fundamental_facts(extract_raw_fundamental_facts(companyfacts))
 
 
-def _snap_split_ratio(raw_ratio: float) -> float:
-    """Snap a split ratio within 1% of a clean integer/half-integer (forward or reverse)."""
-    if raw_ratio >= 1.0:
-        snapped = round(raw_ratio * 2.0) / 2.0
-        if snapped >= 1.0 and abs(raw_ratio - snapped) / snapped <= _SPLIT_SNAP_TOLERANCE:
-            return snapped
-        return round(raw_ratio, 6)
-    inv = 1.0 / raw_ratio
-    snapped_inv = round(inv * 2.0) / 2.0
-    if snapped_inv >= 1.0 and abs(inv - snapped_inv) / snapped_inv <= _SPLIT_SNAP_TOLERANCE:
-        return 1.0 / snapped_inv
-    return round(raw_ratio, 6)
+def _snap_split_ratio(raw_ratio: float) -> float | None:
+    """Snap a split ratio within 1% of a canonical simple split fraction, or return None."""
+    if not math.isfinite(raw_ratio) or raw_ratio <= 0.0:
+        return None
+    is_forward = raw_ratio >= 1.0
+    magnitude = raw_ratio if is_forward else 1.0 / raw_ratio
+    best_fraction: tuple[int, int] | None = None
+    best_error = _SPLIT_SNAP_TOLERANCE
+    for numerator, denominator in _SIMPLE_SPLIT_FRACTIONS:
+        target = numerator / denominator
+        rel_error = abs(magnitude - target) / target
+        if rel_error <= best_error:
+            best_error = rel_error
+            best_fraction = (numerator, denominator)
+    if best_fraction is None:
+        return None
+    numerator, denominator = best_fraction
+    return numerator / denominator if is_forward else denominator / numerator
 
 
 def _eps_lookup(
@@ -923,7 +956,7 @@ def _eps_confirms_split(
     eps1 = eps_by_key.get((f1, start, end))
     eps2 = eps_by_key.get((f2, start, end))
     if eps1 is None or eps2 is None or abs(eps1) < _SPLIT_EPS_MIN_ABS or eps2 == 0.0:
-        return True
+        return False
     if (eps1 > 0.0) != (eps2 > 0.0):
         return False
     return abs((eps1 / eps2) / ratio - 1.0) <= _SPLIT_EPS_CONFIRM_TOLERANCE
@@ -1054,6 +1087,9 @@ def _cluster_split_edges(edges: list[_SplitEdge]) -> tuple[SecSplitEvent, ...]:
         earliest = min(remaining, key=lambda edge: edge.post_acc)
         split_acc = earliest.post_acc
         snapped = _snap_split_ratio(median(e.ratio for e in remaining if e.post_acc == split_acc))
+        if snapped is None:
+            remaining = [edge for edge in remaining if edge.post_acc != split_acc]
+            continue
         events.append(
             SecSplitEvent(
                 split_accepted_at=split_acc,
@@ -1088,9 +1124,10 @@ def detect_split_events(
     """Detect verified stock splits from comparative share-count restatements in SEC filings.
 
     Every candidate ratio is filtered through ``_plausible_share_count`` (rejecting 1,000x
-    and 1,000,000x XBRL unit-scale tagging bugs) and cross-checked against comparative
-    diluted EPS when present. Each event is stamped at the earliest post-split filing's
-    UTC ``accepted_at`` so readers never apply a split before it was filed.
+    and 1,000,000x XBRL unit-scale tagging bugs), confirmed against comparative diluted EPS in
+    both filings, and snapped to a canonical simple split fraction (or refused). Each event is
+    stamped at the earliest post-split filing's UTC ``accepted_at`` so readers never apply a
+    split before it was filed.
     """
     return _cluster_split_edges(_collect_split_edges(facts, acceptance_by_accn))
 
