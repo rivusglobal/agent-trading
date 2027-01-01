@@ -1786,3 +1786,649 @@ def test_cached_filing_documents_client_reuses_bytes_and_never_caches_errors() -
     second_pass = CachedFilingDocumentsClient(inner)
     assert second_pass.fetch_raw_document(url_ok) == b'{"ok": true}'
     assert inner.raw_doc_calls == [url_ok, url_flaky, url_flaky, url_ok]
+
+
+def test_gm_10k_ignores_footnote_including_current_maturities_and_sums_bs_debt() -> None:
+    cik = 1467858
+    accn_25 = "0001467858-26-000013"
+    accn_24 = "0001467858-25-000032"
+    base_25 = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accn_25.replace('-', '')}"
+    base_24 = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accn_24.replace('-', '')}"
+
+    gm_cal = _cal_xml(
+        [
+            (
+                "CONSOLIDATEDBALANCESHEETS",
+                [
+                    ("us-gaap_LiabilitiesCurrent", "us-gaap_DebtCurrent", "1.0"),
+                    (
+                        "us-gaap_LiabilitiesNoncurrent",
+                        "us-gaap_LongTermDebtAndCapitalLeaseObligations",
+                        "1.0",
+                    ),
+                    ("us-gaap_Liabilities", "us-gaap_LiabilitiesCurrent", "1.0"),
+                    ("us-gaap_Liabilities", "us-gaap_LiabilitiesNoncurrent", "1.0"),
+                ],
+            )
+        ]
+    )
+
+    def _gm_10k_xml(end: str, amounts: tuple[int, int, int, int, int]) -> bytes:
+        auto_st, gmf_st, auto_lt, gmf_lt, vie_lt = amounts
+        return (
+            f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL}>'
+            '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+            '<xbrli:context id="auto"><xbrli:entity>'
+            '<xbrli:identifier scheme="http://www.sec.gov/CIK">0001467858</xbrli:identifier>'
+            '<xbrli:segment><xbrldi:explicitMember dimension="gm:BusinessGroupAxis">'
+            "gm:AutomotiveMember</xbrldi:explicitMember></xbrli:segment>"
+            f"</xbrli:entity><xbrli:period><xbrli:instant>{end}</xbrli:instant></xbrli:period></xbrli:context>"
+            '<xbrli:context id="gmf"><xbrli:entity>'
+            '<xbrli:identifier scheme="http://www.sec.gov/CIK">0001467858</xbrli:identifier>'
+            '<xbrli:segment><xbrldi:explicitMember dimension="gm:BusinessGroupAxis">'
+            "gm:GmFinancialMember</xbrldi:explicitMember></xbrli:segment>"
+            f"</xbrli:entity><xbrli:period><xbrli:instant>{end}</xbrli:instant></xbrli:period></xbrli:context>"
+            '<xbrli:context id="vie"><xbrli:entity>'
+            '<xbrli:identifier scheme="http://www.sec.gov/CIK">0001467858</xbrli:identifier>'
+            "<xbrli:segment>"
+            '<xbrldi:explicitMember dimension="srt:ConsolidatedEntitiesAxis">'
+            "us-gaap:VariableInterestEntityPrimaryBeneficiaryMember</xbrldi:explicitMember>"
+            '<xbrldi:explicitMember dimension="gm:BusinessGroupAxis">'
+            "gm:GmFinancialMember</xbrldi:explicitMember></xbrli:segment>"
+            f"</xbrli:entity><xbrli:period><xbrli:instant>{end}</xbrli:instant></xbrli:period></xbrli:context>"
+            f'<us-gaap:DebtCurrent contextRef="auto" unitRef="usd">{auto_st}</us-gaap:DebtCurrent>'
+            f'<us-gaap:DebtCurrent contextRef="gmf" unitRef="usd">{gmf_st}</us-gaap:DebtCurrent>'
+            '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="auto" unitRef="usd">'
+            f"{auto_lt}</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+            '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="gmf" unitRef="usd">'
+            f"{gmf_lt}</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+            '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="vie" unitRef="usd">'
+            f"{vie_lt}</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+            "</xbrli:xbrl>"
+        ).encode("utf-8")
+
+    # Note 13 footnote reports LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities
+    # (131,574M FY25; 131,758M FY24) alongside segmented BS debt lines.
+    cf = _companyfacts(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _dur(
+                        ("2024-01-01", "2024-12-31"),
+                        187_442e6,
+                        "2025-01-28",
+                        form="10-K",
+                        accn=accn_24,
+                    ),
+                    _dur(
+                        ("2025-01-01", "2025-12-31"),
+                        185_019e6,
+                        "2026-01-27",
+                        form="10-K",
+                        accn=accn_25,
+                    ),
+                ],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [
+                    _dur(
+                        ("2024-01-01", "2024-12-31"),
+                        1_129e6,
+                        "2025-01-28",
+                        form="10-K",
+                        accn=accn_24,
+                    ),
+                    _dur(
+                        ("2025-01-01", "2025-12-31"),
+                        973e6,
+                        "2026-01-27",
+                        form="10-K",
+                        accn=accn_25,
+                    ),
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [
+                    _dur(
+                        ("2024-01-01", "2024-12-31"), 6.37, "2025-01-28", form="10-K", accn=accn_24
+                    ),
+                    _dur(
+                        ("2025-01-01", "2025-12-31"), 3.27, "2026-01-27", form="10-K", accn=accn_25
+                    ),
+                ],
+            ),
+            "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities": (
+                "USD",
+                [
+                    _inst("2024-12-31", 131_758e6, "2025-01-28", form="10-K", accn=accn_24),
+                    _inst("2025-12-31", 131_574e6, "2026-01-27", form="10-K", accn=accn_25),
+                ],
+            ),
+        },
+        cover_shares=[
+            _inst("2025-01-20", 1_000e6, "2025-01-28", form="10-K", accn=accn_24),
+            _inst("2026-01-20", 950e6, "2026-01-27", form="10-K", accn=accn_25),
+        ],
+    )
+    raw = {
+        "Revenues": [
+            _dur(("2024-01-01", "2024-12-31"), 187_442e6, "2025-01-28", form="10-K", accn=accn_24),
+            _dur(("2025-01-01", "2025-12-31"), 185_019e6, "2026-01-27", form="10-K", accn=accn_25),
+        ],
+        "WeightedAverageNumberOfSharesOutstandingBasic": [
+            _dur(("2024-01-01", "2024-12-31"), 1_129e6, "2025-01-28", form="10-K", accn=accn_24),
+            _dur(("2025-01-01", "2025-12-31"), 973e6, "2026-01-27", form="10-K", accn=accn_25),
+        ],
+        "EarningsPerShareDiluted": [
+            _dur(("2024-01-01", "2024-12-31"), 6.37, "2025-01-28", form="10-K", accn=accn_24),
+            _dur(("2025-01-01", "2025-12-31"), 3.27, "2026-01-27", form="10-K", accn=accn_25),
+        ],
+        "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities": [
+            _inst("2024-12-31", 131_758e6, "2025-01-28", form="10-K", accn=accn_24),
+            _inst("2025-12-31", 131_574e6, "2026-01-27", form="10-K", accn=accn_25),
+        ],
+        "EntityCommonStockSharesOutstanding": [
+            _inst("2025-01-20", 1_000e6, "2025-01-28", form="10-K", accn=accn_24),
+            _inst("2026-01-20", 950e6, "2026-01-27", form="10-K", accn=accn_25),
+        ],
+    }
+    subs: SecSubmissions = {
+        "sic": "3711",
+        "filings": {
+            "recent": {
+                "form": ["10-K", "10-K"],
+                "filingDate": ["2025-01-28", "2026-01-27"],
+                "acceptanceDateTime": [
+                    "2025-01-28T13:00:00.000Z",
+                    "2026-01-27T13:00:00.000Z",
+                ],
+                "items": ["", ""],
+                "accessionNumber": [accn_24, accn_25],
+                "primaryDocument": ["gm-20241231.htm", "gm-20251231.htm"],
+                "isXBRL": [1, 1],
+            },
+            "files": [],
+        },
+    }
+    docs = {
+        f"{base_24}/index.json": json.dumps(
+            {
+                "directory": {
+                    "item": [{"name": "gm-20241231_htm.xml"}, {"name": "gm-20241231_cal.xml"}]
+                }
+            }
+        ).encode("utf-8"),
+        f"{base_24}/gm-20241231_cal.xml": gm_cal,
+        f"{base_24}/gm-20241231_htm.xml": _gm_10k_xml(
+            "2024-12-31",
+            (2_141_000_000, 37_291_000_000, 13_327_000_000, 76_973_000_000, 25_000_000_000),
+        ),
+        f"{base_25}/index.json": json.dumps(
+            {
+                "directory": {
+                    "item": [{"name": "gm-20251231_htm.xml"}, {"name": "gm-20251231_cal.xml"}]
+                }
+            }
+        ).encode("utf-8"),
+        f"{base_25}/gm-20251231_cal.xml": gm_cal,
+        f"{base_25}/gm-20251231_htm.xml": _gm_10k_xml(
+            "2025-12-31",
+            (656_000_000, 35_012_000_000, 15_591_000_000, 79_018_000_000, 26_000_000_000),
+        ),
+    }
+    client = _StubSecClient(
+        ticker_map={"GM": cik}, companyfacts={cik: cf}, submissions={cik: subs}, docs=docs
+    )
+    enriched = enrich_fundamental_raw_facts(
+        client,
+        raw,
+        cf,
+        FilingEnrichmentRequest(
+            cik=cik,
+            window=FilerWindow(cik=cik, predecessors=(), filed_from=None, filed_before=None),
+            start=date(2024, 1, 1),
+            end=date(2026, 1, 1),
+            accepted_forms=frozenset({"10-K", "10-Q"}),
+            instrument_id="us_equity:GM",
+            sic="3711",
+        ),
+    )
+    periods, _ = extract_fundamental_periods(
+        finalize_fundamental_facts(enriched), "GM", date(2024, 1, 1), date(2026, 1, 1)
+    )
+    annual = {
+        p.fiscal_period_end: p for p in periods if p.period_type is FundamentalPeriodType.ANNUAL
+    }
+    fy24 = annual[date(2024, 12, 31)]
+    fy25 = annual[date(2025, 12, 31)]
+    assert fy24.short_term_debt == pytest.approx(39_432e6)
+    assert fy24.long_term_debt == pytest.approx(90_300e6)
+    assert (fy24.short_term_debt or 0.0) + (fy24.long_term_debt or 0.0) == pytest.approx(129_732e6)
+    assert fy25.short_term_debt == pytest.approx(35_668e6)
+    assert fy25.long_term_debt == pytest.approx(94_609e6)
+    assert (fy25.short_term_debt or 0.0) + (fy25.long_term_debt or 0.0) == pytest.approx(130_277e6)
+
+
+def test_ford_segmented_bs_debt_fy24_fy25_exact() -> None:
+    f_cal = _cal_xml(
+        [
+            (
+                "CONSOLIDATEDBALANCESHEETS",
+                [
+                    ("us-gaap_LiabilitiesCurrent", "us-gaap_DebtCurrent", "1.0"),
+                    (
+                        "us-gaap_Liabilities",
+                        "us-gaap_LongTermDebtAndCapitalLeaseObligations",
+                        "1.0",
+                    ),
+                    ("us-gaap_Liabilities", "us-gaap_LiabilitiesCurrent", "1.0"),
+                ],
+            )
+        ]
+    )
+    f_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL}>'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="auto24"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000037996</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "f:CompanyExcludingFordCreditMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2024-12-31</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="fc24"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000037996</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "f:FordCreditMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2024-12-31</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="auto25"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000037996</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "f:CompanyExcludingFordCreditMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="fc25"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000037996</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "f:FordCreditMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>"
+        '<us-gaap:DebtCurrent contextRef="auto24" unitRef="usd">1756000000</us-gaap:DebtCurrent>'
+        '<us-gaap:DebtCurrent contextRef="fc24" unitRef="usd">53193000000</us-gaap:DebtCurrent>'
+        '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="auto24" unitRef="usd">'
+        "18898000000</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+        '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="fc24" unitRef="usd">'
+        "84675000000</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+        '<us-gaap:DebtCurrent contextRef="auto25" unitRef="usd">5550000000</us-gaap:DebtCurrent>'
+        '<us-gaap:DebtCurrent contextRef="fc25" unitRef="usd">51752000000</us-gaap:DebtCurrent>'
+        '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="auto25" unitRef="usd">'
+        "16369000000</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+        '<us-gaap:LongTermDebtAndCapitalLeaseObligations contextRef="fc25" unitRef="usd">'
+        "89665000000</us-gaap:LongTermDebtAndCapitalLeaseObligations>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    f_debt = extract_segmented_balance_sheet_debt(
+        f_cal,
+        f_xml,
+        filing=FilingDescriptor(
+            cik=37996, form="10-K", filing_date="2026-02-11", accession_number="0000037996-26-15"
+        ),
+    )
+    st_by_end = {e["end"]: e["val"] for e in f_debt["DebtCurrent"]}
+    lt_by_end = {e["end"]: e["val"] for e in f_debt["LongTermDebtAndCapitalLeaseObligations"]}
+    assert st_by_end["2024-12-31"] + lt_by_end["2024-12-31"] == pytest.approx(158_522e6)
+    assert st_by_end["2025-12-31"] + lt_by_end["2025-12-31"] == pytest.approx(163_336e6)
+
+
+def test_extension_bs_debt_tag_recovers_undimensioned_de_lt_and_rejects_ambiguous() -> None:
+    cik = 315189
+    accn_26 = "0001104659-26-138268"
+    base_26 = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accn_26.replace('-', '')}"
+    de_cal = _cal_xml(
+        [
+            (
+                "StatementConsolidatedBalanceSheets",
+                [
+                    ("us-gaap_Liabilities", "us-gaap_DebtCurrent", "1.0"),
+                    ("us-gaap_Liabilities", "de_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                ],
+            )
+        ]
+    )
+    de_ns = 'xmlns:de="http://www.deere.com/20261101"'
+    de_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} {de_ns}>'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="c25"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2025-11-02</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="c26"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-11-01</xbrli:instant></xbrli:period></xbrli:context>"
+        '<de:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c25" unitRef="usd">'
+        "43544000000</de:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<de:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c26" unitRef="usd">'
+        "40612000000</de:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<de:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c26" unitRef="usd">'
+        "40612000000</de:LongTermDebtAndFinanceLeasesNoncurrent>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    filing = FilingDescriptor(
+        cik=cik, form="10-K", filing_date="2026-12-17", accession_number=accn_26
+    )
+
+    # Without _cal.xml, extension tags are never extracted.
+    assert extract_segmented_balance_sheet_debt(None, de_xml, filing=filing) == {}
+
+    # Conflicting duplicate values for the same extension tag are rejected.
+    conflict_xml = de_xml.replace(
+        b"40612000000</de:LongTermDebtAndFinanceLeasesNoncurrent></xbrli:xbrl>",
+        b"40999000000</de:LongTermDebtAndFinanceLeasesNoncurrent></xbrli:xbrl>",
+    )
+    conflict_out = extract_segmented_balance_sheet_debt(
+        de_cal, conflict_xml, filing=filing, include_short_term=False, include_long_term=True
+    )
+    assert [e["end"] for e in conflict_out["LongTermDebtAndFinanceLeasesNoncurrent"]] == [
+        "2025-11-02"
+    ]
+
+    # Standard us-gaap fact wins over an extension tag sharing the same local name.
+    both_xml = de_xml.replace(
+        b"</xbrli:xbrl>",
+        b'<us-gaap:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c26" unitRef="usd">'
+        b"40100000000</us-gaap:LongTermDebtAndFinanceLeasesNoncurrent></xbrli:xbrl>",
+    )
+    both_out = extract_segmented_balance_sheet_debt(
+        de_cal, both_xml, filing=filing, include_short_term=False, include_long_term=True
+    )
+    assert [e["end"] for e in both_out["LongTermDebtAndFinanceLeasesNoncurrent"]] == ["2025-11-02"]
+
+    # Unbound prefix, DEI/SRT/prefixless cal arcs, non-1.0 weights, and <=0 values are rejected.
+    spoof_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} '
+        'xmlns:evil="http://evil.example/2026" xmlns:de="http://www.deere.com/20261101">'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="c"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-11-01</xbrli:instant></xbrli:period></xbrli:context>"
+        '<evil:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "777000000</evil:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<dei:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "888000000</dei:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<srt:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "999000000</srt:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<de:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "0</de:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<de:LongTermNotesPayable contextRef="c" unitRef="usd">-100</de:LongTermNotesPayable>'
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    spoof_cal = _cal_xml(
+        [
+            (
+                "StatementConsolidatedBalanceSheets",
+                [
+                    ("us-gaap_Liabilities", "de_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                    ("us-gaap_Liabilities", "dei_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                    ("us-gaap_Liabilities", "srt_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                    ("us-gaap_Liabilities", "LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                    ("us-gaap_Liabilities", "de_LongTermNotesPayable", "0.5"),
+                ],
+            )
+        ]
+    )
+    assert extract_segmented_balance_sheet_debt(spoof_cal, spoof_xml, filing=filing) == {}
+
+    # Conflicting segmented us-gaap debt blocks fallback to an undimensioned extension tag.
+    seg_conflict_cal = _cal_xml(
+        [
+            (
+                "StatementConsolidatedBalanceSheets",
+                [
+                    (
+                        "us-gaap_Liabilities",
+                        "us-gaap_LongTermDebtAndFinanceLeasesNoncurrent",
+                        "1.0",
+                    ),
+                    ("us-gaap_Liabilities", "de_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                ],
+            )
+        ]
+    )
+    seg_conflict_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} {de_ns}>'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="c"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-11-01</xbrli:instant></xbrli:period></xbrli:context>"
+        '<xbrli:context id="s"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">'
+        "cat:FinancialProductsMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-11-01</xbrli:instant></xbrli:period></xbrli:context>"
+        '<us-gaap:LongTermDebtAndFinanceLeasesNoncurrent contextRef="s" unitRef="usd">'
+        "100</us-gaap:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<us-gaap:LongTermDebtAndFinanceLeasesNoncurrent contextRef="s" unitRef="usd">'
+        "200</us-gaap:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<de:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "999000000</de:LongTermDebtAndFinanceLeasesNoncurrent>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    assert (
+        extract_segmented_balance_sheet_debt(seg_conflict_cal, seg_conflict_xml, filing=filing)
+        == {}
+    )
+
+    # Multi-extension-prefix ambiguity on the same local name is rejected.
+    multi_cal = _cal_xml(
+        [
+            (
+                "StatementConsolidatedBalanceSheets",
+                [
+                    ("us-gaap_Liabilities", "de_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                    ("us-gaap_Liabilities", "alt_LongTermDebtAndFinanceLeasesNoncurrent", "1.0"),
+                ],
+            )
+        ]
+    )
+    multi_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} {de_ns} '
+        'xmlns:alt="http://alt.example/20261101">'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="c"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-11-01</xbrli:instant></xbrli:period></xbrli:context>"
+        '<de:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "40612000000</de:LongTermDebtAndFinanceLeasesNoncurrent>"
+        '<alt:LongTermDebtAndFinanceLeasesNoncurrent contextRef="c" unitRef="usd">'
+        "40612000000</alt:LongTermDebtAndFinanceLeasesNoncurrent>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    assert extract_segmented_balance_sheet_debt(multi_cal, multi_xml, filing=filing) == {}
+
+    # Extension short-term debt under LiabilitiesCurrent is also recovered cleanly.
+    ext_st_cal = _cal_xml(
+        [
+            (
+                "StatementConsolidatedBalanceSheets",
+                [("us-gaap_LiabilitiesCurrent", "de_ShortTermBorrowings", "1.0")],
+            )
+        ]
+    )
+    ext_st_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} {de_ns}>'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="c"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000315189</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2026-11-01</xbrli:instant></xbrli:period></xbrli:context>"
+        '<de:ShortTermBorrowings contextRef="c" unitRef="usd">1234000000</de:ShortTermBorrowings>'
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    ext_st_out = extract_segmented_balance_sheet_debt(
+        ext_st_cal, ext_st_xml, filing=filing, include_short_term=True, include_long_term=False
+    )
+    assert ext_st_out["ShortTermBorrowings"][0]["val"] == pytest.approx(1_234e6)
+
+    # End-to-end enrichment recovers DE FY26 LT debt alongside DebtCurrent.
+    cf = _companyfacts(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _dur(
+                        ("2025-11-03", "2026-11-01"),
+                        50_000e6,
+                        "2026-12-17",
+                        form="10-K",
+                        accn=accn_26,
+                    )
+                ],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [
+                    _dur(
+                        ("2025-11-03", "2026-11-01"), 270e6, "2026-12-17", form="10-K", accn=accn_26
+                    )
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_dur(("2025-11-03", "2026-11-01"), 20.0, "2026-12-17", form="10-K", accn=accn_26)],
+            ),
+            "DebtCurrent": (
+                "USD",
+                [_inst("2026-11-01", 15_102e6, "2026-12-17", form="10-K", accn=accn_26)],
+            ),
+        },
+        cover_shares=[_inst("2026-12-01", 270e6, "2026-12-17", form="10-K", accn=accn_26)],
+    )
+    raw = {
+        "Revenues": [
+            _dur(("2025-11-03", "2026-11-01"), 50_000e6, "2026-12-17", form="10-K", accn=accn_26)
+        ],
+        "WeightedAverageNumberOfSharesOutstandingBasic": [
+            _dur(("2025-11-03", "2026-11-01"), 270e6, "2026-12-17", form="10-K", accn=accn_26)
+        ],
+        "EarningsPerShareDiluted": [
+            _dur(("2025-11-03", "2026-11-01"), 20.0, "2026-12-17", form="10-K", accn=accn_26)
+        ],
+        "DebtCurrent": [_inst("2026-11-01", 15_102e6, "2026-12-17", form="10-K", accn=accn_26)],
+        "EntityCommonStockSharesOutstanding": [
+            _inst("2026-12-01", 270e6, "2026-12-17", form="10-K", accn=accn_26)
+        ],
+    }
+    subs: SecSubmissions = {
+        "sic": "3523",
+        "filings": {
+            "recent": {
+                "form": ["10-K"],
+                "filingDate": ["2026-12-17"],
+                "acceptanceDateTime": ["2026-12-17T21:00:00.000Z"],
+                "items": [""],
+                "accessionNumber": [accn_26],
+                "primaryDocument": ["de-20261101x10k.htm"],
+                "isXBRL": [1],
+            },
+            "files": [],
+        },
+    }
+    docs = {
+        f"{base_26}/index.json": json.dumps(
+            {
+                "directory": {
+                    "item": [{"name": "de-20261101x10k_htm.xml"}, {"name": "de-20261101_cal.xml"}]
+                }
+            }
+        ).encode("utf-8"),
+        f"{base_26}/de-20261101_cal.xml": de_cal,
+        f"{base_26}/de-20261101x10k_htm.xml": de_xml,
+    }
+    client = _StubSecClient(
+        ticker_map={"DE": cik}, companyfacts={cik: cf}, submissions={cik: subs}, docs=docs
+    )
+    enriched = enrich_fundamental_raw_facts(
+        client,
+        raw,
+        cf,
+        FilingEnrichmentRequest(
+            cik=cik,
+            window=FilerWindow(cik=cik, predecessors=(), filed_from=None, filed_before=None),
+            start=date(2025, 1, 1),
+            end=date(2026, 12, 31),
+            accepted_forms=frozenset({"10-K", "10-Q"}),
+            instrument_id="us_equity:DE",
+            sic="3523",
+        ),
+    )
+    periods, _ = extract_fundamental_periods(
+        finalize_fundamental_facts(enriched), "DE", date(2025, 1, 1), date(2026, 12, 31)
+    )
+    fy26 = [p for p in periods if p.period_type is FundamentalPeriodType.ANNUAL][0]
+    assert fy26.short_term_debt == pytest.approx(15_102e6)
+    assert fy26.long_term_debt == pytest.approx(40_612e6)
+    assert (fy26.short_term_debt or 0.0) + (fy26.long_term_debt or 0.0) == pytest.approx(55_714e6)
+
+
+def test_pcar_and_asset_manager_unmapped_debt_structures_stay_empty() -> None:
+    # PCAR: no _cal.xml, custom pcar:CommercialPaperAndBankLoans + mixed us-gaap:NotesPayable.
+    pcar_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} '
+        'xmlns:pcar="http://paccar.com/20251231">'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="c"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0000075362</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>"
+        '<pcar:CommercialPaperAndBankLoans contextRef="c" unitRef="usd">'
+        "4989500000</pcar:CommercialPaperAndBankLoans>"
+        '<us-gaap:NotesPayable contextRef="c" unitRef="usd">10646800000</us-gaap:NotesPayable>'
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    assert (
+        extract_segmented_balance_sheet_debt(
+            None,
+            pcar_xml,
+            filing=FilingDescriptor(
+                cik=75362, form="10-K", filing_date="2026-02-18", accession_number="pcar-25"
+            ),
+        )
+        == {}
+    )
+
+    # Asset manager (ARES-like): unclassified BS, LongTermDebt dimensioned on
+    # ConsolidatedEntitiesAxis plus custom VIE tags (FundBorrowings, CollateralizedLoanObligations).
+    ares_cal = _cal_xml(
+        [
+            (
+                "ConsolidatedStatementsofFinancialCondition",
+                [
+                    ("us-gaap_Liabilities", "us-gaap_LongTermDebt", "1.0"),
+                    ("us-gaap_Liabilities", "ares_FundBorrowings", "1.0"),
+                    ("us-gaap_Liabilities", "ares_CollateralizedLoanObligations", "1.0"),
+                ],
+            )
+        ]
+    )
+    ares_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL} '
+        'xmlns:ares="http://aresmgmt.com/20251231">'
+        '<xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="exvie"><xbrli:entity>'
+        '<xbrli:identifier scheme="http://www.sec.gov/CIK">0001176948</xbrli:identifier>'
+        '<xbrli:segment><xbrldi:explicitMember dimension="srt:ConsolidatedEntitiesAxis">'
+        "us-gaap:ConsolidatedEntityExcludingVieMember</xbrldi:explicitMember></xbrli:segment>"
+        "</xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>"
+        '<us-gaap:LongTermDebt contextRef="exvie" unitRef="usd">3941415000</us-gaap:LongTermDebt>'
+        '<ares:FundBorrowings contextRef="exvie" unitRef="usd">2251780000</ares:FundBorrowings>'
+        '<ares:CollateralizedLoanObligations contextRef="exvie" unitRef="usd">'
+        "7359072000</ares:CollateralizedLoanObligations>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    assert (
+        extract_segmented_balance_sheet_debt(
+            ares_cal,
+            ares_xml,
+            filing=FilingDescriptor(
+                cik=1176948, form="10-K", filing_date="2026-02-25", accession_number="ares-25"
+            ),
+        )
+        == {}
+    )
