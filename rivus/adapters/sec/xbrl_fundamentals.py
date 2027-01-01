@@ -55,7 +55,10 @@ from rivus.adapters.sec.xbrl_filing_facts import (
     OmittedFilingRequest,
     fetch_omitted_filing_facts,
 )
-from rivus.adapters.sec.xbrl_filing_shares import SecFilingDocumentsClient
+from rivus.adapters.sec.xbrl_filing_shares import (
+    CachedFilingDocumentsClient,
+    SecFilingDocumentsClient,
+)
 from rivus.adapters.sec.xbrl_job import (
     _ACCEPTED_FORMS,
     _CALENDAR_DRIFT_DAYS,
@@ -2278,10 +2281,13 @@ def fetch_fundamental_holders(
             )
             if sweep is not None:
                 sweeps[cik] = sweep
+            cik_docs_client = (
+                CachedFilingDocumentsClient(docs_client) if docs_client is not None else None
+            )
             cik_meta = company_metadata_from_submissions(submissions_client, (cik,), sweeps=sweeps)
             omitted = (
                 fetch_omitted_filing_facts(
-                    docs_client,
+                    cik_docs_client,
                     cik=cik,
                     companyfacts=companyfacts,
                     request=OmittedFilingRequest(
@@ -2293,7 +2299,7 @@ def fetch_fundamental_holders(
                     ),
                     submissions_sweep=sweep,
                 )
-                if docs_client is not None
+                if cik_docs_client is not None
                 else None
             )
             enrichment_req = (
@@ -2306,14 +2312,14 @@ def fetch_fundamental_holders(
                     instrument_id=instrument_id,
                     sic=None if cik_meta is None else cik_meta.sic,
                 )
-                if docs_client is not None
+                if cik_docs_client is not None
                 else None
             )
             found.append(
                 fundamental_facts_from_companyfacts(
                     companyfacts,
                     omitted_facts=omitted,
-                    enrichment_client=docs_client,
+                    enrichment_client=cik_docs_client,
                     enrichment_request=enrichment_req,
                     submissions_sweep=sweep,
                 )

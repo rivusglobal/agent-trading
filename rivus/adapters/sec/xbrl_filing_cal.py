@@ -65,6 +65,7 @@ from rivus.adapters.sec.xbrl_filing_shares import (
     resolve_qname,
     select_xbrl_instance_filename,
     split_clark_tag,
+    target_share_class_from_instrument,
 )
 
 logger = logging.getLogger(__name__)
@@ -834,7 +835,7 @@ def _needs_for_accession(
     accn: str,
     raw_facts: Mapping[str, list[SecFactEntry]],
     companyfacts: SecCompanyFacts,
-    sic: str | None,
+    request: FilingEnrichmentRequest,
 ) -> _FilingNeeds:
     has_cover = any(
         e.get("accn") == accn and float(e["val"]) > 0.0
@@ -858,9 +859,17 @@ def _needs_for_accession(
         )
         for e in raw_facts.get(tag, [])
     )
-    need_class = not (has_cover and has_dur_shares and has_any_eps)
+    has_dei_facts = bool(companyfacts.get("facts", {}).get("dei"))
+    has_class_suffix = target_share_class_from_instrument(request.instrument_id) is not None
+    need_class = (
+        (not has_dur_shares)
+        or (not has_any_eps)
+        or ((not has_cover) and (has_dei_facts or has_class_suffix))
+    )
 
-    is_bank_insurer = _sic_in_range(sic, _BANK_INSURER_SIC_MIN, _BANK_INSURER_SIC_MAX)
+    has_known_sic = request.sic is not None and request.sic.strip().isdigit()
+    is_bank_insurer = _sic_in_range(request.sic, _BANK_INSURER_SIC_MIN, _BANK_INSURER_SIC_MAX)
+    can_check_segment_debt = has_known_sic and not is_bank_insurer
     has_st = any(
         e.get("accn") == accn
         for tag in (
@@ -879,11 +888,11 @@ def _needs_for_accession(
         )
         for e in raw_facts.get(tag, [])
     )
-    need_rev = _needs_revenue_cal_check(accn, raw_facts, companyfacts, sic)
+    need_rev = _needs_revenue_cal_check(accn, raw_facts, companyfacts, request.sic)
     return _FilingNeeds(
         class_shares=need_class,
-        segment_debt_st=(not is_bank_insurer) and (not has_st),
-        segment_debt_lt=(not is_bank_insurer) and (not has_lt),
+        segment_debt_st=can_check_segment_debt and (not has_st),
+        segment_debt_lt=can_check_segment_debt and (not has_lt),
         revenue_cal=need_rev,
     )
 
@@ -1050,7 +1059,7 @@ def enrich_fundamental_raw_facts(
     accns = _filing_accns_in_window(raw_facts, request)
     needs_by_accn: dict[str, _FilingNeeds] = {}
     for accn in accns:
-        needs = _needs_for_accession(accn, raw_facts, companyfacts, request.sic)
+        needs = _needs_for_accession(accn, raw_facts, companyfacts, request)
         if needs.any_needed:
             needs_by_accn[accn] = needs
     if not needs_by_accn:

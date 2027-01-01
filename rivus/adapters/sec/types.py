@@ -75,3 +75,4 @@ class SecSubmissions(TypedDict):
 
     filings: SecFilings
     sic: NotRequired[str | None]
+    sicDescription: NotRequired[str | None]

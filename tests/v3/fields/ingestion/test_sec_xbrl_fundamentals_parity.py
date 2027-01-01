@@ -19,6 +19,7 @@ from rivus.adapters.sec.xbrl_filing_cal import (
     extract_segmented_balance_sheet_debt,
 )
 from rivus.adapters.sec.xbrl_filing_shares import (
+    CachedFilingDocumentsClient,
     FilingDescriptor,
     extract_class_of_stock_filing_facts,
     target_share_class_from_instrument,
@@ -30,6 +31,7 @@ from rivus.adapters.sec.xbrl_fundamentals import (
     filter_fundamental_facts,
     finalize_fundamental_facts,
 )
+from rivus.adapters.sec.xbrl_new_build import _filer_facts_combined
 from rivus.core.market_data.fields.ingestion.sec.fundamentals_store import (
     SecFundamentalsStore,
     select_cover_shares,
@@ -887,9 +889,13 @@ class _StubSecClient:
         self._companyfacts = companyfacts
         self._submissions = submissions
         self._docs = docs
+        self.raw_doc_calls: list[str] = []
 
     def ticker_cik_map(self) -> dict[str, int]:
         return dict(self._ticker_map)
+
+    def resolve_cik(self, symbol: str) -> int:
+        return self.filers(symbol)[-1].cik
 
     def filers(self, instrument_id: str) -> tuple[FilerWindow, ...]:
         sym = instrument_id.rsplit(":", 1)[-1]
@@ -912,6 +918,7 @@ class _StubSecClient:
         raise KeyError(document_name)
 
     def fetch_raw_document(self, url: str) -> bytes:
+        self.raw_doc_calls.append(url)
         return self._docs[url]
 
 
@@ -944,6 +951,7 @@ def test_build_company_fundamentals_end_to_end_brk_b_and_version_bump(tmp_path: 
                 "form": ["10-Q"],
                 "filingDate": ["2026-11-09"],
                 "acceptanceDateTime": ["2026-11-09T21:15:00.000Z"],
+                "items": [""],
                 "accessionNumber": [accn],
                 "primaryDocument": ["brka-20260930.htm"],
             },
@@ -1247,6 +1255,7 @@ def test_build_company_fundamentals_end_to_end_cat_debt_and_cvx_revenue(tmp_path
                     "form": ["10-Q"],
                     "filingDate": ["2026-11-04"],
                     "acceptanceDateTime": ["2026-11-04T20:00:00.000Z"],
+                    "items": [""],
                     "accessionNumber": [cat_accn],
                     "primaryDocument": ["cat-20260930.htm"],
                 },
@@ -1260,6 +1269,7 @@ def test_build_company_fundamentals_end_to_end_cat_debt_and_cvx_revenue(tmp_path
                     "form": ["10-K"],
                     "filingDate": ["2026-02-26"],
                     "acceptanceDateTime": ["2026-02-26T20:00:00.000Z"],
+                    "items": [""],
                     "accessionNumber": [cvx_accn],
                     "primaryDocument": ["cvx-20251231.htm"],
                 },
@@ -1543,3 +1553,232 @@ def test_segmented_debt_excludes_domain_nets_eliminations_and_scopes_sides() -> 
     )
     assert "LongTermDebtCurrent" not in lt_only
     assert lt_only["LongTermDebtNoncurrent"][0]["val"] == pytest.approx(5_000e6)
+
+
+def test_filer_facts_combined_single_fetch_omitted_filing_with_dual_class_and_skip_clean() -> None:
+    cik = 1067983
+    accn_prior = "0001193125-25-100001"
+    accn_omitted = "0001193125-26-452412"
+    base_omitted = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accn_omitted.replace('-', '')}"
+    omitted_xml = _brk_q3_instance_xml().replace(
+        b"</xbrli:xbrl>",
+        b'<us-gaap:Revenues contextRef="c_q3_undim" unitRef="u_usd">95000000000</us-gaap:Revenues>'
+        b"</xbrli:xbrl>",
+    )
+    cf = _companyfacts(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _dur(
+                        ("2025-07-01", "2025-09-30"),
+                        90_000e6,
+                        "2025-11-08",
+                        accn=accn_prior,
+                    )
+                ],
+            ),
+            "NetIncomeLoss": (
+                "USD",
+                [_dur(("2025-07-01", "2025-09-30"), 20_000e6, "2025-11-08", accn=accn_prior)],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [_dur(("2025-07-01", "2025-09-30"), 2_150e6, "2025-11-08", accn=accn_prior)],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_dur(("2025-07-01", "2025-09-30"), 9.30, "2025-11-08", accn=accn_prior)],
+            ),
+            "StockholdersEquity": (
+                "USD",
+                [_inst("2025-09-30", 700_000e6, "2025-11-08", accn=accn_prior)],
+            ),
+        },
+        cover_shares=[_inst("2025-10-27", 2_140e6, "2025-11-08", accn=accn_prior)],
+    )
+    subs: SecSubmissions = {
+        "sic": "6331",
+        "filings": {
+            "recent": {
+                "form": ["10-Q", "10-Q"],
+                "filingDate": ["2025-11-08", "2026-11-09"],
+                "acceptanceDateTime": [
+                    "2025-11-08T21:00:00.000Z",
+                    "2026-11-09T21:15:00.000Z",
+                ],
+                "items": ["", ""],
+                "accessionNumber": [accn_prior, accn_omitted],
+                "primaryDocument": ["brka-20250930.htm", "brka-20260930.htm"],
+                "isXBRL": [1, 1],
+            },
+            "files": [],
+        },
+    }
+    docs = {
+        f"{base_omitted}/index.json": json.dumps(
+            {"directory": {"item": [{"name": "brka-20260930_htm.xml"}]}}
+        ).encode("utf-8"),
+        f"{base_omitted}/brka-20260930_htm.xml": omitted_xml,
+    }
+    client = _StubSecClient(
+        ticker_map={"BRK-B": cik},
+        companyfacts={cik: cf},
+        submissions={cik: subs},
+        docs=docs,
+    )
+    window = FilerWindow(cik=cik, predecessors=(), filed_from=None, filed_before=None)
+    m2_holder, fund_holder, missing = _filer_facts_combined(
+        client,
+        window,
+        (date(2025, 1, 1), date(2026, 12, 31)),
+        {},
+        instrument_id="us_equity:BRK-B",
+    )
+    assert missing == []
+    assert client.raw_doc_calls == [
+        f"{base_omitted}/index.json",
+        f"{base_omitted}/brka-20260930_htm.xml",
+    ]
+    assert m2_holder.facts is not None and fund_holder.facts is not None
+    omitted_revs = [e for e in fund_holder.facts["Revenues"] if e.get("accn") == accn_omitted]
+    assert omitted_revs and omitted_revs[0]["val"] == pytest.approx(95_000e6)
+    omitted_cover = [
+        e
+        for e in fund_holder.facts["EntityCommonStockSharesOutstanding"]
+        if e.get("accn") == accn_omitted
+    ]
+    assert omitted_cover and omitted_cover[0]["val"] == pytest.approx(2_124_519_594.0)
+    omitted_eps = [
+        e for e in fund_holder.facts["EarningsPerShareBasic"] if e.get("accn") == accn_omitted
+    ]
+    assert omitted_eps and omitted_eps[0]["val"] == pytest.approx(10.33)
+
+
+def test_filer_facts_combined_skips_unneeded_accession_without_sic_or_dei() -> None:
+    cik = 77777
+    accn_24 = "0000077777-25-000001"
+    accn_25 = "0000077777-26-000001"
+    base_25 = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accn_25.replace('-', '')}"
+    xml_25 = (
+        f'<?xml version="1.0" encoding="UTF-8"?><xbrli:xbrl {_NS_DECL}>'
+        '<xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        '<xbrli:unit id="s"><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unit>'
+        '<xbrli:context id="fy25"><xbrli:entity>'
+        f'<xbrli:identifier scheme="http://www.sec.gov/CIK">{cik:010d}</xbrli:identifier>'
+        "</xbrli:entity><xbrli:period>"
+        "<xbrli:startDate>2025-01-01</xbrli:startDate><xbrli:endDate>2025-12-31</xbrli:endDate>"
+        "</xbrli:period></xbrli:context>"
+        '<us-gaap:Revenues contextRef="fy25" unitRef="u">2400000000</us-gaap:Revenues>'
+        '<us-gaap:NetIncomeLoss contextRef="fy25" unitRef="u">300000000</us-gaap:NetIncomeLoss>'
+        '<us-gaap:WeightedAverageNumberOfSharesOutstandingBasic contextRef="fy25" unitRef="s">'
+        "100000000</us-gaap:WeightedAverageNumberOfSharesOutstandingBasic>"
+        "</xbrli:xbrl>"
+    ).encode("utf-8")
+    cf = _companyfacts(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _dur(
+                        ("2024-01-01", "2024-12-31"),
+                        2_000e6,
+                        "2025-02-20",
+                        form="10-K",
+                        accn=accn_24,
+                    )
+                ],
+            ),
+            "NetIncomeLoss": (
+                "USD",
+                [
+                    _dur(
+                        ("2024-01-01", "2024-12-31"), 200e6, "2025-02-20", form="10-K", accn=accn_24
+                    )
+                ],
+            ),
+            "WeightedAverageNumberOfSharesOutstandingBasic": (
+                "shares",
+                [
+                    _dur(
+                        ("2024-01-01", "2024-12-31"), 100e6, "2025-02-20", form="10-K", accn=accn_24
+                    )
+                ],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_dur(("2024-01-01", "2024-12-31"), 2.0, "2025-02-20", form="10-K", accn=accn_24)],
+            ),
+        }
+    )
+    subs: SecSubmissions = {
+        "filings": {
+            "recent": {
+                "form": ["10-K", "10-K"],
+                "filingDate": ["2025-02-20", "2026-02-20"],
+                "acceptanceDateTime": [
+                    "2025-02-20T21:00:00.000Z",
+                    "2026-02-20T21:00:00.000Z",
+                ],
+                "items": ["", ""],
+                "accessionNumber": [accn_24, accn_25],
+                "primaryDocument": [f"{accn_24}.htm", f"{accn_25}.htm"],
+                "isXBRL": [1, 1],
+            },
+            "files": [],
+        },
+    }
+    docs = {
+        f"{base_25}/index.json": json.dumps(
+            {"directory": {"item": [{"name": f"{accn_25}_htm.xml"}]}}
+        ).encode("utf-8"),
+        f"{base_25}/{accn_25}_htm.xml": xml_25,
+    }
+    client = _StubSecClient(
+        ticker_map={"OMIT": cik},
+        companyfacts={cik: cf},
+        submissions={cik: subs},
+        docs=docs,
+    )
+    window = FilerWindow(cik=cik, predecessors=(), filed_from=None, filed_before=None)
+    _, fund_holder, _ = _filer_facts_combined(
+        client, window, (date(2024, 1, 1), date(2026, 12, 31)), {}, instrument_id="OMIT"
+    )
+    assert client.raw_doc_calls == [f"{base_25}/index.json", f"{base_25}/{accn_25}_htm.xml"]
+    assert fund_holder.facts is not None
+    assert sorted(e["end"] for e in fund_holder.facts["Revenues"]) == ["2024-12-31", "2025-12-31"]
+
+
+def test_cached_filing_documents_client_reuses_bytes_and_never_caches_errors() -> None:
+    url_ok = "https://www.sec.gov/Archives/edgar/data/1/0001/index.json"
+    url_flaky = "https://www.sec.gov/Archives/edgar/data/1/0001/flaky.xml"
+    flaky_attempts = 0
+
+    class _FlakyClient(_StubSecClient):
+        def fetch_raw_document(self, url: str) -> bytes:
+            nonlocal flaky_attempts
+            self.raw_doc_calls.append(url)
+            if url == url_flaky:
+                flaky_attempts += 1
+                if flaky_attempts == 1:
+                    raise OSError("transient network error")
+                return b"<recovered/>"
+            return self._docs[url]
+
+    inner = _FlakyClient(
+        ticker_map={}, companyfacts={}, submissions={}, docs={url_ok: b'{"ok": true}'}
+    )
+    first_pass = CachedFilingDocumentsClient(inner)
+    assert first_pass.fetch_raw_document(url_ok) == b'{"ok": true}'
+    assert first_pass.fetch_raw_document(url_ok) == b'{"ok": true}'
+    assert inner.raw_doc_calls == [url_ok]
+
+    with pytest.raises(OSError, match="transient network error"):
+        first_pass.fetch_raw_document(url_flaky)
+    assert first_pass.fetch_raw_document(url_flaky) == b"<recovered/>"
+    assert first_pass.fetch_raw_document(url_flaky) == b"<recovered/>"
+    assert inner.raw_doc_calls == [url_ok, url_flaky, url_flaky]
+
+    second_pass = CachedFilingDocumentsClient(inner)
+    assert second_pass.fetch_raw_document(url_ok) == b'{"ok": true}'
+    assert inner.raw_doc_calls == [url_ok, url_flaky, url_flaky, url_ok]

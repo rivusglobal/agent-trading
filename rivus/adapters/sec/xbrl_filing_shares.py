@@ -198,6 +198,34 @@ class SecFilingDocumentsClient(Protocol):
         ...
 
 
+class CachedFilingDocumentsClient:
+    """Per-CIK cache for EDGAR filing documents within a single extraction pass.
+
+    Scoped strictly to one CIK pass (never process-global) so omitted-filing recovery,
+    share-basis fallback, and filing enrichment reuse already-fetched ``index.json`` and
+    filing XML bytes without duplicate SEC requests. Failed fetches are never cached.
+    """
+
+    def __init__(self, inner: SecFilingDocumentsClient) -> None:
+        self._inner = inner
+        self._raw_docs: dict[str, bytes] = {}
+
+    def fetch_submissions(self, cik: int) -> SecSubmissions:
+        return self._inner.fetch_submissions(cik)
+
+    def fetch_submissions_page(self, document_name: str) -> SecFilingArrays:
+        return self._inner.fetch_submissions_page(document_name)
+
+    def fetch_raw_document(self, url: str) -> bytes:
+        cached = self._raw_docs.get(url)
+        if cached is not None:
+            return cached
+        payload = self._inner.fetch_raw_document(url)
+        if payload is not None:
+            self._raw_docs[url] = payload
+        return payload
+
+
 def _is_safe_filename(name: str) -> bool:
     return bool(name) and ".." not in name and _SAFE_FILENAME_RE.match(name) is not None
 
