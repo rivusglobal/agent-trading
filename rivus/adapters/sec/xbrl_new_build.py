@@ -11,10 +11,12 @@ from __future__ import annotations
 import functools
 import json
 import logging
-from collections.abc import Collection, Iterable, Mapping
+import math
+import time
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Protocol
 
@@ -128,9 +130,6 @@ class XbrlBuildStatus(StrEnum):
     BLOCKED = "cannot_build"
     BEHIND = "filing_not_in_sec_figures"
     FAILED = "failed"
-
-
-_RETRIED_NIGHTLY = frozenset({XbrlBuildStatus.BEHIND, XbrlBuildStatus.FAILED})
 
 
 @dataclass(frozen=True)
@@ -579,10 +578,76 @@ def _build_company(
     )
 
 
+def _validate_max_runtime_seconds(max_runtime_seconds: float | None) -> None:
+    if max_runtime_seconds is None:
+        return
+    if isinstance(max_runtime_seconds, bool) or not isinstance(max_runtime_seconds, (int, float)):
+        raise TypeError(
+            "max_runtime_seconds must be a finite positive number or None, "
+            f"got {type(max_runtime_seconds).__name__}"
+        )
+    if not math.isfinite(max_runtime_seconds) or max_runtime_seconds <= 0:
+        raise ValueError(
+            f"max_runtime_seconds must be a finite positive number, got {max_runtime_seconds!r}"
+        )
+
+
+@dataclass(frozen=True)
+class XbrlBuildOptions:
+    """Optional instrument scope and soft runtime budget for :func:`build_new_series`."""
+
+    instruments: Collection[str] = ()
+    max_runtime_seconds: float | None = None
+    clock: Callable[[], float] = time.monotonic
+
+    def __post_init__(self) -> None:
+        _validate_max_runtime_seconds(self.max_runtime_seconds)
+
+
+class _DuePriority(IntEnum):
+    NEW_FILING = 0
+    NEVER_BUILT = 1
+    BEHIND_RETRY = 2
+    METHOD_REBUILD = 3
+    FAILED_RETRY = 4
+
+
+@dataclass(frozen=True)
+class _DueWork:
+    instrument_id: str
+    state: CompanyState | None
+    priority: _DuePriority
+    filed: date | None
+
+    def sort_key(self) -> tuple[int, int, str]:
+        if self.priority is _DuePriority.NEW_FILING:
+            assert self.filed is not None
+            return (int(self.priority), -self.filed.toordinal(), self.instrument_id)
+        if self.priority is _DuePriority.BEHIND_RETRY:
+            newest = None if self.state is None else self.state.newest_filing
+            ordinal = 0 if newest is None else -newest.toordinal()
+            return (int(self.priority), ordinal, self.instrument_id)
+        return (int(self.priority), 0, self.instrument_id)
+
+
+def _due_priority(state: CompanyState | None, filed: date | None) -> _DuePriority | None:
+    if filed is not None and (
+        state is None or state.newest_filing is None or filed > state.newest_filing
+    ):
+        return _DuePriority.NEW_FILING
+    if state is None or not state.method:
+        return _DuePriority.NEVER_BUILT
+    if state.status is XbrlBuildStatus.BEHIND:
+        return _DuePriority.BEHIND_RETRY
+    if state.status is XbrlBuildStatus.FAILED:
+        return _DuePriority.FAILED_RETRY
+    if state.method != CompanyState.method:
+        return _DuePriority.METHOD_REBUILD
+    return None
+
+
 def _is_due(state: CompanyState | None, filed: date | None) -> bool:
-    if state is None or state.method != CompanyState.method or state.status in _RETRIED_NIGHTLY:
-        return True
-    return filed is not None and (state.newest_filing is None or filed > state.newest_filing)
+    return _due_priority(state, filed) is not None
 
 
 @dataclass(frozen=True)
@@ -598,10 +663,31 @@ class XbrlRun:
 
     builds: list[XbrlBuild]
     not_due: int
+    deferred: tuple[str, ...] = ()
 
     @property
     def failed(self) -> list[XbrlBuild]:
         return [b for b in self.builds if b.status is XbrlBuildStatus.FAILED]
+
+    @property
+    def stopped_early(self) -> bool:
+        return bool(self.deferred)
+
+
+@dataclass(frozen=True)
+class _BuildContext:
+    client: SecXbrlClient
+    store: FieldStore
+    new_store: FieldStore
+    catalog: FieldCatalogStore
+    today: date
+
+
+@dataclass(frozen=True)
+class _PlanResult:
+    due: list[_DueWork]
+    builds: list[XbrlBuild]
+    not_due: int
 
 
 def _newest_by_cik(feed: FilingFeed, start: date, end: date) -> dict[int, date]:
@@ -612,18 +698,117 @@ def _newest_by_cik(feed: FilingFeed, start: date, end: date) -> dict[int, date]:
     return filed
 
 
+def _record_cannot_serve(
+    store: FieldStore, instrument_id: str, exc: SourceCannotServeInstrumentError
+) -> None:
+    # Not a failure and not a try, so it cannot hide one. No method has built it,
+    # so it is due as soon as the ledger has its filer.
+    reasons = {name: exc.reason for name in XBRL_NEW_SERIES}
+    state = CompanyState(instrument_id, XbrlBuildStatus.BLOCKED, None, reasons, method="")
+    _write_state(store, state)
+
+
+def _record_company_failure(
+    store: FieldStore,
+    instrument_id: str,
+    state: CompanyState | None,
+    exc: Exception,
+) -> XbrlBuild:
+    error = stored_class_name(exc)
+    logger.exception(
+        "sec_xbrl_new_series_build_failed",
+        extra={"instrument_id": instrument_id, "error_type": error},
+    )
+    newest = None if state is None else state.newest_filing
+    reasons = {name: error for name in XBRL_NEW_SERIES}
+    failed_state = CompanyState(instrument_id, XbrlBuildStatus.FAILED, newest, reasons)
+    _write_state(store, failed_state)
+    build = XbrlBuild(instrument_id, XbrlBuildStatus.FAILED, error)
+    logger.info(
+        "sec_xbrl_new_series_build",
+        extra={"instrument_id": instrument_id, "status": build.status.value},
+    )
+    return build
+
+
+def _plan_due_work(
+    ctx: _BuildContext,
+    filed_by_cik: Mapping[int, date],
+    names: Iterable[str],
+) -> _PlanResult:
+    due: list[_DueWork] = []
+    builds: list[XbrlBuild] = []
+    not_due = 0
+    for instrument_id in names:
+        state = read_company_state(ctx.store, instrument_id)
+        try:
+            ciks = [
+                cik for window in resolve_filers(ctx.client, instrument_id) for cik in window.ciks
+            ]
+        except SourceCannotServeInstrumentError as exc:
+            _record_cannot_serve(ctx.store, instrument_id, exc)
+            not_due += 1
+            continue
+        except _COMPANY_ERRORS as exc:
+            builds.append(_record_company_failure(ctx.store, instrument_id, state, exc))
+            continue
+        filed = max((filed_by_cik[c] for c in ciks if c in filed_by_cik), default=None)
+        priority = _due_priority(state, filed)
+        if priority is None:
+            # Today's index may not be published yet, so only the days before are checked.
+            assert state is not None
+            _checked(
+                ctx.catalog,
+                instrument_id,
+                ctx.today - timedelta(days=1),
+                unbuilt=state.reasons,
+                newest_filing=state.newest_filing,
+            )
+            not_due += 1
+            continue
+        due.append(_DueWork(instrument_id, state, priority, filed))
+    due.sort(key=lambda item: item.sort_key())
+    return _PlanResult(due=due, builds=builds, not_due=not_due)
+
+
+def _execute_due_company(ctx: _BuildContext, item: _DueWork) -> XbrlBuild | None:
+    try:
+        state = _build_company(ctx.client, ctx.new_store, ctx.catalog, item.instrument_id)
+    except SourceCannotServeInstrumentError as exc:
+        _record_cannot_serve(ctx.store, item.instrument_id, exc)
+        return None
+    except _COMPANY_ERRORS as exc:
+        return _record_company_failure(ctx.store, item.instrument_id, item.state, exc)
+    _write_state(ctx.store, state)
+    build = XbrlBuild(item.instrument_id, state.status)
+    logger.info(
+        "sec_xbrl_new_series_build",
+        extra={"instrument_id": item.instrument_id, "status": build.status.value},
+    )
+    return build
+
+
 def build_new_series(
     client: SecXbrlClient,
     store: FieldStore,
     catalog: FieldCatalogStore,
     feed: FilingFeed,
-    instruments: Collection[str] = (),
+    instruments: Collection[str] | XbrlBuildOptions = (),
 ) -> XbrlRun:
-    """Build every company that is due; ``instruments`` empty means every stored one."""
+    """Build due companies prioritized by freshness, with an optional soft runtime budget.
+
+    ``instruments`` may be a collection of instrument IDs (empty means every stored one)
+    or an :class:`XbrlBuildOptions` configuring instrument scope and ``max_runtime_seconds``.
+    """
+    options = (
+        instruments
+        if isinstance(instruments, XbrlBuildOptions)
+        else XbrlBuildOptions(instruments=instruments)
+    )
+    start = options.clock() if options.max_runtime_seconds is not None else 0.0
     # A broken ticker file would otherwise read as "no filer" for every company.
     if not client.ticker_cik_map():
         raise RuntimeError("SEC's ticker file lists no company")
-    new_store = new_series_store(store)
     today = datetime.now(timezone.utc).date()
     index_path = _state_dir(store) / XBRL_NEW_INDEX_STATE_FILE
     newest_day = (
@@ -634,51 +819,39 @@ def build_new_series(
     filed_by_cik = _newest_by_cik(
         feed, newest_day - timedelta(days=XBRL_NEW_INDEX_OVERLAP_DAYS), today
     )
-    builds: list[XbrlBuild] = []
-    not_due = 0
-    for instrument_id in stored_names(catalog, instruments):
-        state = read_company_state(store, instrument_id)
-        try:
-            ciks = [cik for window in resolve_filers(client, instrument_id) for cik in window.ciks]
-            filed = max((filed_by_cik[c] for c in ciks if c in filed_by_cik), default=None)
-            if not _is_due(state, filed):
-                # Today's index may not be published yet, so only the days before are checked.
-                assert state is not None
-                _checked(
-                    catalog,
-                    instrument_id,
-                    today - timedelta(days=1),
-                    unbuilt=state.reasons,
-                    newest_filing=state.newest_filing,
+    ctx = _BuildContext(
+        client=client,
+        store=store,
+        new_store=new_series_store(store),
+        catalog=catalog,
+        today=today,
+    )
+    plan = _plan_due_work(ctx, filed_by_cik, stored_names(catalog, options.instruments))
+    builds = list(plan.builds)
+    not_due = plan.not_due
+    remaining: list[_DueWork] = []
+    for idx, item in enumerate(plan.due):
+        if options.max_runtime_seconds is not None:
+            elapsed = options.clock() - start
+            if elapsed >= options.max_runtime_seconds:
+                remaining = plan.due[idx:]
+                logger.warning(
+                    "xbrl_new_build_budget_reached",
+                    extra={
+                        "processed": len(builds),
+                        "deferred": len(remaining),
+                        "elapsed_seconds": round(elapsed, 3),
+                        "max_runtime_seconds": options.max_runtime_seconds,
+                    },
                 )
-                not_due += 1
-                continue
-            state = _build_company(client, new_store, catalog, instrument_id)
-            build = XbrlBuild(instrument_id, state.status)
-        except SourceCannotServeInstrumentError as exc:
-            # Not a failure and not a try, so it cannot hide one. No method has built it,
-            # so it is due as soon as the ledger has its filer.
-            reasons = {name: exc.reason for name in XBRL_NEW_SERIES}
-            state = CompanyState(instrument_id, XbrlBuildStatus.BLOCKED, None, reasons, method="")
-            _write_state(store, state)
+                break
+        build = _execute_due_company(ctx, item)
+        if build is None:
             not_due += 1
-            continue
-        except _COMPANY_ERRORS as exc:
-            error = stored_class_name(exc)
-            logger.exception(
-                "sec_xbrl_new_series_build_failed",
-                extra={"instrument_id": instrument_id, "error_type": error},
-            )
-            newest = None if state is None else state.newest_filing
-            reasons = {name: error for name in XBRL_NEW_SERIES}
-            state = CompanyState(instrument_id, XbrlBuildStatus.FAILED, newest, reasons)
-            build = XbrlBuild(instrument_id, XbrlBuildStatus.FAILED, error)
-        _write_state(store, state)
-        logger.info(
-            "sec_xbrl_new_series_build",
-            extra={"instrument_id": instrument_id, "status": build.status.value},
-        )
-        builds.append(build)
-    if not instruments:
+        else:
+            builds.append(build)
+    deferred = tuple(item.instrument_id for item in remaining)
+    deferred_new_filing = any(item.priority is _DuePriority.NEW_FILING for item in remaining)
+    if not options.instruments and not deferred_new_filing:
         _write_json(index_path, today.isoformat())
-    return XbrlRun(builds, not_due)
+    return XbrlRun(builds, not_due, deferred=deferred)
