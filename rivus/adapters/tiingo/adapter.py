@@ -3,7 +3,9 @@
 Daily and intraday bars are split-adjusted, dividend-unadjusted; raw prices are never
 emitted. A day's split factor comes from the Tiingo daily rows (``_split_adjusted_daily_bars``)
 and the IEX bars of that day take the same one, so a day without a published daily bar has no
-intraday bars yet. IEX intraday is the IEX venue only (its volume is a small share of the
+intraday bars yet. The exception is a ``live_feed`` fetch: today's hours (New York date) are
+served as the vendor sends them, unless Tiingo's splits list has an ex-date today.
+IEX intraday is the IEX venue only (its volume is a small share of the
 market), regular session, on the clock hour: the 09:30-10:00 ET half hour is in no 1h bar.
 
 Tiingo terms of use 1.6: data may be stored only while a paid plan is active, and all of it
@@ -16,14 +18,15 @@ import logging
 import math
 import statistics
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, NotRequired, TypedDict, TypeVar
 
 import requests
 
 from rivus.adapters.local.http import (
+    US_EQUITY_SESSION_TIMEZONE,
     BarRowSkipReason,
     bar_from_values,
     classify_bar_row_skip_reason,
@@ -37,7 +40,10 @@ from rivus.adapters.local.http import (
     symbol_from_instrument_id,
     vendor_key,
 )
-from rivus.adapters.tiingo.constant import TIINGO_EOD_PRICES_URL_TEMPLATE
+from rivus.adapters.tiingo.constant import (
+    TIINGO_EOD_PRICES_URL_TEMPLATE,
+    TIINGO_SPLITS_URL_TEMPLATE,
+)
 from rivus.adapters.tiingo.symbol_url import symbol_url
 from rivus.core.market_data.bars.delisted_restore import CorporateActionAuditBar
 from rivus.core.market_data.bars.fetch_source import BarFetchSource
@@ -60,6 +66,8 @@ TIINGO_INTRADAY_DAYS_PER_REQUEST = {
 }
 
 logger = logging.getLogger(__name__)
+
+_TIINGO_SPLIT_CANCELLED = "c"
 
 # Fields each branch's bar builder reads. Tiingo daily additionally derives the
 # split factor from ``adjVolume / volume``, so both must be present and positive.
@@ -102,6 +110,13 @@ class _TiingoRow(TypedDict):
     adjVolume: NotRequired[float]
     splitFactor: NotRequired[float]
     divCash: NotRequired[float]
+
+
+class _TiingoSplitRow(TypedDict):
+    """A corporate-actions split row, as far as it is read."""
+
+    exDate: str
+    splitStatus: str
 
 
 @dataclass(frozen=True)
@@ -371,11 +386,17 @@ def _row_is_in_window(row: Mapping[str, object], start_utc: datetime, end_utc: d
 class TiingoIexBarFetchSource(BarFetchSource):
     """Tiingo EOD/IEX-backed US equity bar source."""
 
-    def __init__(self, api_key: str, session: requests.Session | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        session: requests.Session | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
         if not api_key:
             raise ValueError("TiingoIexBarFetchSource requires api_key")
         self._api_key = vendor_key(api_key)
         self._session = session or requests.Session()
+        self._clock = clock
         self._last_daily_audit: tuple[str, datetime, datetime, tuple[_TiingoRow, ...]] | None = None
 
     def fetch_window(
@@ -384,8 +405,15 @@ class TiingoIexBarFetchSource(BarFetchSource):
         start: datetime,
         end: datetime,
         frequency: str,
+        *,
+        live_feed: bool = False,
         **kwargs,
     ) -> List[Bar]:
+        """Bars of ``[start, end)``.
+
+        ``live_feed`` is for a caller polling for current prices and not storing them: intraday
+        rows of today's session are then served before the day's daily bar is published.
+        """
         del kwargs
         symbol = symbol_from_instrument_id(instrument_id, TIINGO_IEX_PROVIDER_NAME)
         # A row matching one of the enumerated ``BarRowSkipReason`` defects is a
@@ -403,7 +431,7 @@ class TiingoIexBarFetchSource(BarFetchSource):
                 raise ValueError(f"Unsupported Tiingo bar frequency {frequency!r}")
             rows = self._intraday_rows(symbol, resample, start, end)
             bars, skipped_by_reason = self._split_adjusted_intraday_bars(
-                instrument_id, symbol, rows, start, end
+                instrument_id, rows, start, end, live_feed=live_feed
             )
         log_skipped_bar_rows(
             provider_name=TIINGO_IEX_PROVIDER_NAME,
@@ -413,8 +441,8 @@ class TiingoIexBarFetchSource(BarFetchSource):
         )
         return filter_sort_bars(bars, start, end)
 
-    def _get_rows(self, url: str, params: dict[str, str]) -> list[_TiingoRow]:
-        payload: list[_TiingoRow] = get_bar_response(
+    def _get_rows(self, url: str, params: dict[str, str]) -> list:
+        payload: list = get_bar_response(
             self._session,
             TIINGO_IEX_PROVIDER_NAME,
             url,
@@ -484,20 +512,23 @@ class TiingoIexBarFetchSource(BarFetchSource):
     def _split_adjusted_intraday_bars(
         self,
         instrument_id: str,
-        symbol: str,
         rows: list[_TiingoRow],
         start: datetime,
         end: datetime,
+        *,
+        live_feed: bool,
     ) -> tuple[list[Bar], Counter[BarRowSkipReason]]:
         """IEX rows on the share basis of the daily bar of their day.
 
         A day with no daily bar has no known factor. Once TIINGO_PAID_PLAN_CONFIRMED it gets no
         intraday bars (on the morning of a split the raw new-basis prices would sit beside
-        not-yet-restated ones); until then its rows are served as the vendor sends them.
+        not-yet-restated ones), except today's on a ``live_feed`` fetch without a split today;
+        until then its rows are served as the vendor sends them.
         """
         skipped: Counter[BarRowSkipReason] = Counter()
         if not rows:
             return [], skipped
+        symbol = symbol_from_instrument_id(instrument_id, TIINGO_IEX_PROVIDER_NAME)
         daily_rows, _ = self._daily_rows(symbol, start, end)
         factors = {
             bar.timestamp.date(): bar.split_factor
@@ -506,7 +537,7 @@ class TiingoIexBarFetchSource(BarFetchSource):
         start_utc = _plain_utc_datetime(start)
         end_utc = _plain_utc_datetime(end)
         bars: list[Bar] = []
-        unpublished = 0
+        unpublished: list[Bar] = []
         for row in rows:
             reason = classify_bar_row_skip_reason(
                 row,
@@ -520,13 +551,11 @@ class TiingoIexBarFetchSource(BarFetchSource):
             timestamp = parse_provider_datetime(row["date"])
             split_factor = factors.get(timestamp.date())
             if split_factor is None:
-                if TIINGO_PAID_PLAN_CONFIRMED:
-                    unpublished += 1
-                else:
-                    values = OhlcvValues(
-                        row["open"], row["high"], row["low"], row["close"], row["volume"]
-                    )
-                    bars.append(bar_from_values(instrument_id, timestamp, values))
+                values = OhlcvValues(
+                    row["open"], row["high"], row["low"], row["close"], row["volume"]
+                )
+                as_sent = bar_from_values(instrument_id, timestamp, values)
+                (unpublished if TIINGO_PAID_PLAN_CONFIRMED else bars).append(as_sent)
                 continue
             bars.append(
                 Bar(
@@ -541,11 +570,38 @@ class TiingoIexBarFetchSource(BarFetchSource):
                 )
             )
         if unpublished:
+            today = self._clock().astimezone(US_EQUITY_SESSION_TIMEZONE).date()
+            todays = [
+                bar
+                for bar in unpublished
+                if live_feed
+                and start_utc <= bar.timestamp < end_utc
+                and bar.timestamp.astimezone(US_EQUITY_SESSION_TIMEZONE).date() == today
+            ]
+            split_today = bool(todays) and self._splits_on(symbol, today)
+            served = [] if split_today else todays
+            bars.extend(served)
             logger.info(
                 "tiingo_intraday_rows_without_daily_bar",
-                extra={"instrument_id": instrument_id, "rows": unpublished},
+                extra={
+                    "instrument_id": instrument_id,
+                    "rows_served_today": len(served),
+                    "rows_dropped": len(unpublished) - len(served),
+                    "split_today": split_today,
+                },
             )
         return bars, skipped
+
+    def _splits_on(self, symbol: str, day: date) -> bool:
+        """Whether Tiingo lists a split going ex on ``day``; a failed request raises."""
+        rows: list[_TiingoSplitRow] = self._get_rows(
+            symbol_url(TIINGO_SPLITS_URL_TEMPLATE, symbol), {"startExDate": day.isoformat()}
+        )
+        return any(
+            row["splitStatus"] != _TIINGO_SPLIT_CANCELLED
+            and date.fromisoformat(row["exDate"][:10]) == day
+            for row in rows
+        )
 
     def fetch_corporate_action_audit(
         self,
