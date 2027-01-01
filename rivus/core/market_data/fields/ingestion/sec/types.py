@@ -189,12 +189,45 @@ class SecCompanyMetadata:
 
 
 @dataclass(frozen=True)
+class SecCoverShareObservation:
+    """One SEC filing cover-page common share count (``dei:EntityCommonStockSharesOutstanding``).
+
+    ``as_of_date`` is the cover-page share balance date reported in the filing.
+    ``filing_date`` is the SEC ``filed`` date (window / holder filter).
+    ``accepted_at`` is the UTC ``acceptanceDateTime`` (strict point-in-time availability).
+    ``shares`` is the as-filed, unadjusted common share count (strictly positive).
+    """
+
+    as_of_date: date
+    filing_date: date
+    accepted_at: datetime
+    shares: float
+
+    def __post_init__(self) -> None:
+        if self.accepted_at.tzinfo is None:
+            raise ValueError(
+                "SecCoverShareObservation.accepted_at must be tz-aware UTC, "
+                f"got {self.accepted_at!r}"
+            )
+        if self.accepted_at.utcoffset() != timezone.utc.utcoffset(None):
+            raise ValueError(
+                f"SecCoverShareObservation.accepted_at must be UTC, got {self.accepted_at!r}"
+            )
+        if not math.isfinite(self.shares) or self.shares <= 0.0:
+            raise ValueError(
+                "SecCoverShareObservation.shares must be finite and strictly positive, "
+                f"got {self.shares}"
+            )
+
+
+@dataclass(frozen=True)
 class SecFundamentalsBundle:
-    """All stored SEC XBRL periods, verified splits, and issuer metadata from one Parquet read."""
+    """All stored SEC XBRL periods, splits, issuer metadata, and cover-page shares."""
 
     periods: tuple[SecFundamentalPeriod, ...] = ()
     splits: tuple[SecSplitEvent, ...] = ()
     company_metadata: SecCompanyMetadata | None = None
+    cover_shares: tuple[SecCoverShareObservation, ...] = ()
 
 
 @dataclass(frozen=True)

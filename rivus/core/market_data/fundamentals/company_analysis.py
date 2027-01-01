@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import re
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
@@ -659,6 +659,17 @@ class _AreaBuildContext:
     prior_5y: SecFundamentalPeriod | None
     src: str
     val_source: str
+    field_period_ends: Mapping[str, date] | None = None
+
+
+def _fields_same_period(ctx: _AreaBuildContext, *field_names: str) -> bool:
+    ends = ctx.field_period_ends
+    if ends is None or not field_names:
+        return True
+    first = ends.get(field_names[0])
+    if first is None:
+        return False
+    return all(ends.get(name) == first for name in field_names[1:])
 
 
 # ---------------------------------------------------------------------------
@@ -3153,7 +3164,10 @@ def _build_growth_area(ctx: _AreaBuildContext) -> AnalysisArea:
 
 def _profitability_non_financial_checks(ctx: _AreaBuildContext) -> tuple[AnalysisCheck, ...]:
     end, src = ctx.latest.fiscal_period_end, ctx.src
-    total_debt = ctx.derived.total_debt
+    debt_aligned = _fields_same_period(
+        ctx, "equity", "net_profit", "short_term_debt", "long_term_debt"
+    )
+    total_debt = ctx.derived.total_debt if debt_aligned else None
     capital = (
         total_debt + ctx.latest.equity
         if total_debt is not None and ctx.latest.equity is not None
@@ -3394,7 +3408,11 @@ def _health_cash_flow_checks(ctx: _AreaBuildContext) -> tuple[AnalysisCheck, ...
         )
 
     cfo = _finite(ctx.latest.operating_cash_flow)
-    debt = ctx.derived.total_debt
+    debt = (
+        ctx.derived.total_debt
+        if _fields_same_period(ctx, "operating_cash_flow", "short_term_debt", "long_term_debt")
+        else None
+    )
     if cfo is not None and debt is not None:
         if debt == 0.0:
             cfo_chk = AnalysisCheck(
@@ -3548,7 +3566,17 @@ def _build_health_area(ctx: _AreaBuildContext) -> AnalysisArea:
     nd_spec = ("net_debt_to_equity_under_40", "Net debt to equity under 40%", "under 40%")
     if non_pos_eq:
         nd_chk = _check_na(nd_spec, end, src, "Does not apply when equity is zero or negative")
-    elif ctx.derived.net_debt is not None and eq_pos is not None:
+    elif (
+        ctx.derived.net_debt is not None
+        and eq_pos is not None
+        and _fields_same_period(
+            ctx,
+            "short_term_debt",
+            "long_term_debt",
+            "cash_and_short_term_investments",
+            "equity",
+        )
+    ):
         nd_to_eq = ctx.derived.net_debt / eq_pos
         nd_chk = AnalysisCheck(
             "net_debt_to_equity_under_40",
@@ -4112,6 +4140,18 @@ def build_company_analysis(inp: CompanyAnalysisInput) -> CompanyAnalysisReport:
         inp, latest, latest_price, rev_growth_by_end, (cutoff, anchor_date, kind)
     )
     valid_covers = tuple(c for c in inp.shares_on_cover if c.filing_date <= cutoff.date())
+    if not valid_covers and inp.bundle.cover_shares:
+        valid_covers = tuple(
+            ShareCountObservation(
+                shares=obs.shares,
+                period_end=obs.as_of_date,
+                filing_date=obs.filing_date,
+                source="SEC filings",
+                split_adjusted=False,
+            )
+            for obs in inp.bundle.cover_shares
+            if obs.accepted_at <= cutoff
+        )
     owners, owner_missing = _build_ownership(
         inp.ownership, valid_covers, inp.bundle.splits, cutoff, anchor_date
     )
@@ -4137,10 +4177,11 @@ def build_company_analysis(inp: CompanyAnalysisInput) -> CompanyAnalysisReport:
         )
         if prior_5y is None and len(annual) >= 2:
             prior_5y = _match_prior_period(annual, latest.fiscal_period_end, years=5)
+        field_period_ends = snapshot.field_period_ends if snapshot is not None else None
         area_ctx = _AreaBuildContext(
             kind,
             latest,
-            compute_period_metrics(latest),
+            compute_period_metrics(latest, field_period_ends=field_period_ends),
             ttm,
             annual,
             weekly_points,
@@ -4155,6 +4196,7 @@ def build_company_analysis(inp: CompanyAnalysisInput) -> CompanyAnalysisReport:
             prior_5y,
             src,
             val_src,
+            field_period_ends=field_period_ends,
         )
         areas = _build_seven_areas(area_ctx)
 
