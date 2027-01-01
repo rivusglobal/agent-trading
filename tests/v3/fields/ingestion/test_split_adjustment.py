@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -56,9 +57,13 @@ from rivus.core.market_data.fields.ingestion.field.writer import (
     write_field_series,
 )
 from rivus.core.market_data.fields.split_adjustment import (
+    FINRA_SPLIT_FLAGS_DIRNAME,
     SPLIT_FACTORS_FILENAME,
+    FinraSplitMetadata,
     SplitFactors,
+    _classify_step_changes,
     factors_from_bars,
+    read_finra_split_metadata,
     split_factors,
     write_finra_split_metadata,
     write_split_factors,
@@ -1395,3 +1400,102 @@ def test_field_descriptions_document_split_adjusted_basis() -> None:
     assert "spin-off" in f13_desc.lower()
     assert "exit records" in div_desc.lower()
     assert "split" in div_desc.lower()
+
+
+def test_finra_settlement_cutoff_handles_t1_t2_lag_and_fails_closed_when_next_cycle_missing() -> (
+    None
+):
+    # T+1: ex_date == settlement_date (2024-06-14); stockSplitFlag=S lands on next cycle 2024-06-28.
+    t1_steps = ((date(2024, 1, 1), 10.0), (date(2024, 6, 14), 1.0))
+    t1_meta = FinraSplitMetadata(
+        settlement_dates=(date(2024, 6, 14), date(2024, 6, 28)),
+        split_settlement_dates=frozenset({date(2024, 6, 28)}),
+    )
+    assert _classify_step_changes(t1_steps, t1_meta) == ((), ())
+
+    # T+1 cutoff with next cycle not yet published must fail closed as unverified (never spin-off).
+    t1_pending = FinraSplitMetadata(
+        settlement_dates=(date(2024, 6, 14),),
+        split_settlement_dates=frozenset(),
+    )
+    assert _classify_step_changes(t1_steps, t1_pending) == ((), (date(2024, 6, 14),))
+
+    # T+1 true spin-off on settlement_date once next cycle confirms no stockSplitFlag=S.
+    t1_spinoff = FinraSplitMetadata(
+        settlement_dates=(date(2024, 6, 14), date(2024, 6, 28)),
+        split_settlement_dates=frozenset(),
+    )
+    assert _classify_step_changes(t1_steps, t1_spinoff) == (((date(2024, 6, 14), 10.0),), ())
+
+    # T+2 (before 2024-05-28): ex_date == settlement_date - 1 (2023-06-14 vs 2023-06-15).
+    t2_steps = ((date(2023, 1, 1), 4.0), (date(2023, 6, 14), 1.0))
+    t2_meta = FinraSplitMetadata(
+        settlement_dates=(date(2023, 6, 15), date(2023, 6, 30)),
+        split_settlement_dates=frozenset({date(2023, 6, 30)}),
+    )
+    assert _classify_step_changes(t2_steps, t2_meta) == ((), ())
+
+    # T+2 cutoff with next cycle missing must also fail closed as unverified.
+    t2_pending = FinraSplitMetadata(
+        settlement_dates=(date(2023, 6, 15),),
+        split_settlement_dates=frozenset(),
+    )
+    assert _classify_step_changes(t2_steps, t2_pending) == ((), (date(2023, 6, 14),))
+
+    # True spin-off well before settlement cutoff classifies immediately on first settlement cycle.
+    early_steps = ((date(2024, 1, 1), 1.185), (date(2024, 4, 1), 1.0))
+    early_meta = FinraSplitMetadata(
+        settlement_dates=(date(2024, 4, 15),),
+        split_settlement_dates=frozenset(),
+    )
+    spinoffs, unverified = _classify_step_changes(early_steps, early_meta)
+    assert unverified == ()
+    assert len(spinoffs) == 1
+    assert spinoffs[0][0] == date(2024, 4, 1)
+    assert spinoffs[0][1] == pytest.approx(1.185)
+
+
+def test_write_finra_split_metadata_is_thread_safe_under_concurrent_updates(
+    tmp_path: Path,
+) -> None:
+    batch_a = [date(2020, 1, 1) + timedelta(days=i) for i in range(40)]
+    batch_b = [date(2021, 1, 1) + timedelta(days=i) for i in range(40)]
+    splits_a = {batch_a[5], batch_a[20]}
+    splits_b = {batch_b[10], batch_b[30]}
+
+    def _writer(dates: list[date], splits: set[date]) -> None:
+        for day in dates:
+            write_finra_split_metadata(
+                tmp_path,
+                "us_equity:NVDA",
+                [day],
+                [day] if day in splits else [],
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_writer, batch_a, splits_a)
+        f2 = pool.submit(_writer, batch_b, splits_b)
+        f1.result()
+        f2.result()
+
+    meta = read_finra_split_metadata(tmp_path, "us_equity:NVDA")
+    assert meta is not None
+    assert len(meta.settlement_dates) == 80
+    assert set(meta.settlement_dates) == set(batch_a) | set(batch_b)
+    assert meta.split_settlement_dates == frozenset(splits_a | splits_b)
+
+
+def test_finra_metadata_path_rejects_symlinks_and_supports_class_shares(tmp_path: Path) -> None:
+    write_finra_split_metadata(tmp_path, "us_equity:BRK-B", [date(2024, 6, 14)], [])
+    meta = read_finra_split_metadata(tmp_path, "us_equity:BRK-B")
+    assert meta is not None and meta.settlement_dates == (date(2024, 6, 14),)
+
+    meta_dir = tmp_path / FINRA_SPLIT_FLAGS_DIRNAME
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="utf-8")
+    symlink_file = meta_dir / "EVIL.json"
+    symlink_file.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        read_finra_split_metadata(tmp_path, "us_equity:EVIL")
+    with pytest.raises(ValueError, match="symlink"):
+        write_finra_split_metadata(tmp_path, "us_equity:EVIL", [date(2024, 6, 14)], [])

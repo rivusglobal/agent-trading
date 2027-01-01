@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Callable, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 import requests
 from pydantic import (
@@ -90,6 +91,7 @@ POLYGON_CASH_FLOW_STATEMENTS_URL = (
 )
 POLYGON_DIVIDENDS_URL = "https://api.polygon.io/v3/reference/dividends"
 POLYGON_SPLITS_URL = "https://api.polygon.io/v3/reference/splits"
+_POLYGON_ALLOWED_NEXT_URL_HOSTS: frozenset[str] = frozenset({"api.polygon.io", "api.massive.com"})
 
 _DEFAULT_MAX_ATTEMPTS = 5
 _DEFAULT_BACKOFF_BASE_SECONDS = 15.0
@@ -308,20 +310,35 @@ class HttpPolygonFinancialsClient:
             split = _Split.model_validate(entry)
             split_from = to_decimal(split.split_from)
             split_to = to_decimal(split.split_to)
-            if split_from is None or split_to is None or split_from <= 0 or split_to <= 0:
+            if (
+                split_from is None
+                or split_to is None
+                or not split_from.is_finite()
+                or not split_to.is_finite()
+                or split_from <= 0
+                or split_to <= 0
+            ):
                 raise ValueError(
                     f"Polygon split row for {ticker!r} on {split.execution_date!r} has "
-                    f"non-positive ratio split_from={split.split_from!r}, "
+                    f"invalid ratio split_from={split.split_from!r}, "
                     f"split_to={split.split_to!r}"
                 )
-            pairs.append((date.fromisoformat(split.execution_date[:10]), split_to / split_from))
+            ratio = split_to / split_from
+            if not ratio.is_finite() or ratio <= 0:
+                raise ValueError(
+                    f"Polygon split row for {ticker!r} on {split.execution_date!r} has "
+                    f"non-finite ratio split_from={split.split_from!r}, "
+                    f"split_to={split.split_to!r}"
+                )
+            pairs.append((date.fromisoformat(split.execution_date[:10]), ratio))
         return sorted(pairs, key=lambda pair: pair[0])
 
     def _fetch_all_pages(self, url: str, params: dict[str, str]) -> list[dict[str, Any]]:
         """Follow ``next_url`` pagination, stitching ``results``.
 
-        Later requests use ``next_url`` verbatim with only ``apiKey`` re-appended. A
-        malformed ``next_url`` or a chain over ``_MAX_PAGES`` raises rather than truncating.
+        Later requests use ``next_url`` verbatim with only ``apiKey`` re-appended after verifying
+        an ``https`` scheme and allowed host. A malformed or off-origin ``next_url`` or a chain
+        over ``_MAX_PAGES`` raises rather than truncating.
         """
         rows: list[dict[str, Any]] = []
         current_url = url
@@ -332,7 +349,7 @@ class HttpPolygonFinancialsClient:
             rows.extend(row for row in page.results or () if row is not None)
             if page.next_url is None:
                 return rows
-            current_url = page.next_url
+            current_url = _validate_next_url(page.next_url, expected_origin_url=url)
             current_params = {"apiKey": self._api_key}
         raise ValueError(
             f"Polygon pagination for {url} exceeded {_MAX_PAGES} pages without exhausting "
@@ -397,6 +414,33 @@ class _Page(BaseModel):
         Field(union_mode="left_to_right"),
     ] = None
     next_url: Annotated[StrictStr, Field(min_length=1)] | None = None
+
+
+def _validate_next_url(next_url: str, *, expected_origin_url: str) -> str:
+    """Require ``https``, no embedded credentials, and an allowed API host on ``next_url``."""
+    expected = urlsplit(expected_origin_url)
+    candidate = urlsplit(next_url)
+    expected_host = expected.hostname.lower() if expected.hostname is not None else None
+    candidate_host = candidate.hostname.lower() if candidate.hostname is not None else None
+    allowed_hosts = (
+        _POLYGON_ALLOWED_NEXT_URL_HOSTS
+        if expected_host in _POLYGON_ALLOWED_NEXT_URL_HOSTS
+        else (frozenset({expected_host}) if expected_host is not None else frozenset())
+    )
+    if (
+        candidate.scheme.lower() != "https"
+        or candidate.username is not None
+        or candidate.password is not None
+        or candidate_host is None
+        or candidate_host not in allowed_hosts
+        or candidate.port != expected.port
+    ):
+        raise ValueError(
+            "Polygon returned an untrusted next_url for "
+            f"{expected_origin_url.partition('?')[0]}: "
+            f"{redact_vendor_text(next_url.partition('?')[0])}"
+        )
+    return next_url
 
 
 def _decode_page(payload: Mapping[str, object], url: str) -> _Page:

@@ -53,6 +53,8 @@ _SEC_13F_FILING_LAG_DAYS = 45
 # FINRA reports settle semi-monthly (~15 calendar days apart); 25 days covers month-end and
 # holiday shifts while failing closed on a missing settlement report.
 _FINRA_SPLIT_MATCH_WINDOW_DAYS = 25
+# US equities transitioned from T+2 to T+1 settlement on this effective date.
+_US_T_PLUS_1_EFFECTIVE_DATE = date(2024, 5, 28)
 _UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9_\-]")
 
 
@@ -234,6 +236,41 @@ def _step_changes(steps: Sequence[tuple[date, float]]) -> list[tuple[date, float
     return changes
 
 
+def _ex_date_settlement_day(ex_date: date) -> date:
+    """NYSE session when trades on ``ex_date`` settle (T+1 from effective date, else T+2)."""
+    lag = 1 if ex_date >= _US_T_PLUS_1_EFFECTIVE_DATE else 2
+    calendar = calendar_through(
+        MarketCalendar.XNYS,
+        datetime(ex_date.year, ex_date.month, ex_date.day, tzinfo=timezone.utc),
+    )
+    session = calendar.date_to_session(pd.Timestamp(ex_date), direction="next")
+    return calendar.session_offset(session, lag).date()
+
+
+def _match_finra_settlement(
+    ex_date: date,
+    settlements: Sequence[date],
+    split_settlements: frozenset[date],
+) -> date | None:
+    """Settlement cycle that reflects ``ex_date`` under T+1/T+2 rules, or ``None`` if unverified."""
+    idx = bisect.bisect_left(settlements, ex_date)
+    if idx >= len(settlements):
+        return None
+    matched = settlements[idx]
+    if (matched - ex_date).days > _FINRA_SPLIT_MATCH_WINDOW_DAYS:
+        return None
+    # When ex_date has not yet settled by ``matched`` (T+1/T+2 cutoff), that snapshot still
+    # reflects pre-split settled positions; FINRA stamps stockSplitFlag=S on the next cycle.
+    if matched < _ex_date_settlement_day(ex_date) and matched not in split_settlements:
+        if idx + 1 >= len(settlements):
+            return None
+        next_settlement = settlements[idx + 1]
+        if (next_settlement - matched).days > _FINRA_SPLIT_MATCH_WINDOW_DAYS:
+            return None
+        return next_settlement
+    return matched
+
+
 def _classify_step_changes(
     steps: Sequence[tuple[date, float]],
     finra_metadata: FinraSplitMetadata | None,
@@ -251,12 +288,8 @@ def _classify_step_changes(
     unverified: list[date] = []
 
     for ex_date, ratio in changes:
-        idx = bisect.bisect_left(settlements, ex_date)
-        if idx >= len(settlements):
-            unverified.append(ex_date)
-            continue
-        matched = settlements[idx]
-        if (matched - ex_date).days > _FINRA_SPLIT_MATCH_WINDOW_DAYS:
+        matched = _match_finra_settlement(ex_date, settlements, split_settlements)
+        if matched is None:
             unverified.append(ex_date)
             continue
         if matched not in grouped:
@@ -277,21 +310,27 @@ def _classify_step_changes(
 def _finra_metadata_path(root: Path, instrument_id: str) -> Path:
     canonical = canonical_field_instrument_id(instrument_id)
     safe = _UNSAFE_PATH_CHARS.sub("_", canonical)
-    if not safe:
+    if not safe or safe in (".", ".."):
         raise ValueError(f"cannot derive FINRA split metadata filename for {instrument_id!r}")
-    base = (root / FINRA_SPLIT_FLAGS_DIRNAME).resolve()
-    target = (base / f"{safe}.json").resolve()
-    if target.parent != base:
+    if root.is_symlink():
+        raise ValueError(f"FINRA split metadata root may not be a symlink: {root}")
+    resolved_root = root.resolve()
+    raw_dir = root / FINRA_SPLIT_FLAGS_DIRNAME
+    if raw_dir.is_symlink():
+        raise ValueError(f"FINRA split metadata directory may not be a symlink: {raw_dir}")
+    base = raw_dir.resolve()
+    if base != resolved_root / FINRA_SPLIT_FLAGS_DIRNAME:
+        raise ValueError(f"FINRA split metadata directory escapes {resolved_root}: {raw_dir}")
+    raw_target = base / f"{safe}.json"
+    if raw_target.is_symlink():
+        raise ValueError(f"FINRA split metadata file may not be a symlink: {raw_target}")
+    target = raw_target.resolve()
+    if target.parent != base or target.name != f"{safe}.json":
         raise ValueError(f"FINRA split metadata path escapes {base}: {instrument_id!r}")
-    return root / FINRA_SPLIT_FLAGS_DIRNAME / f"{safe}.json"
+    return target
 
 
-def read_finra_split_metadata(root: Path, instrument_id: str) -> FinraSplitMetadata | None:
-    """Read FINRA settlement and ``stockSplitFlag=S`` dates stored for ``instrument_id``."""
-    canonical = canonical_field_instrument_id(instrument_id)
-    if not canonical:
-        return None
-    path = _finra_metadata_path(root, instrument_id)
+def _read_finra_split_metadata_at(path: Path) -> FinraSplitMetadata | None:
     if not path.exists():
         return None
     file_port = require_local_file_io()
@@ -301,6 +340,14 @@ def read_finra_split_metadata(root: Path, instrument_id: str) -> FinraSplitMetad
     return FinraSplitMetadata(settlement_dates=settlements, split_settlement_dates=splits)
 
 
+def read_finra_split_metadata(root: Path, instrument_id: str) -> FinraSplitMetadata | None:
+    """Read FINRA settlement and ``stockSplitFlag=S`` dates stored for ``instrument_id``."""
+    canonical = canonical_field_instrument_id(instrument_id)
+    if not canonical:
+        return None
+    return _read_finra_split_metadata_at(_finra_metadata_path(root, instrument_id))
+
+
 def write_finra_split_metadata(
     root: Path,
     instrument_id: str,
@@ -308,20 +355,27 @@ def write_finra_split_metadata(
     split_settlement_dates: Iterable[date],
 ) -> None:
     """Merge and atomically persist FINRA settlement and ``stockSplitFlag=S`` dates."""
-    existing = read_finra_split_metadata(root, instrument_id)
-    merged_settlements = set(existing.settlement_dates) if existing is not None else set()
-    merged_splits = set(existing.split_settlement_dates) if existing is not None else set()
-    merged_settlements.update(settlement_dates)
-    merged_splits.update(split_settlement_dates)
-    payload: _FinraSplitMetadataPayload = {
-        "settlement_dates": [day.isoformat() for day in sorted(merged_settlements)],
-        "split_settlement_dates": [day.isoformat() for day in sorted(merged_splits)],
-    }
+    path = _finra_metadata_path(root, instrument_id)
+    lock_path = path.with_suffix(".lock")
+    if lock_path.is_symlink():
+        raise ValueError(f"FINRA split metadata lock file may not be a symlink: {lock_path}")
+    new_settlements = tuple(settlement_dates)
+    new_splits = tuple(split_settlement_dates)
     file_port = require_local_file_io()
-    file_port.atomic_write_bytes(
-        _finra_metadata_path(root, instrument_id),
-        json.dumps(payload, sort_keys=True).encode(),
-    )
+
+    def _merge_and_write() -> None:
+        existing = _read_finra_split_metadata_at(path)
+        merged_settlements = set(existing.settlement_dates) if existing is not None else set()
+        merged_splits = set(existing.split_settlement_dates) if existing is not None else set()
+        merged_settlements.update(new_settlements)
+        merged_splits.update(new_splits)
+        payload: _FinraSplitMetadataPayload = {
+            "settlement_dates": [day.isoformat() for day in sorted(merged_settlements)],
+            "split_settlement_dates": [day.isoformat() for day in sorted(merged_splits)],
+        }
+        file_port.atomic_write_bytes(path, json.dumps(payload, sort_keys=True).encode())
+
+    file_port.with_file_lock(lock_path, _merge_and_write)
 
 
 def factors_from_bars(

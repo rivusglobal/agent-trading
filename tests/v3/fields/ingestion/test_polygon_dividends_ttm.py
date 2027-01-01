@@ -14,6 +14,7 @@ from rivus.adapters.polygon.financials_client import (
     _derive_dividend_only_records,
     _ttm_dividend_ps,
 )
+from rivus.adapters.polygon.reference_client import to_decimal
 
 
 class _JsonResponse:
@@ -186,5 +187,114 @@ def test_http_polygon_client_fetches_splits_and_applies_before_summing_in_both_m
         session=cast(requests.Session, _SessionBadSplit()),
         sleep=lambda _s: None,
     )
-    with pytest.raises(ValueError, match="non-positive ratio"):
+    with pytest.raises(ValueError, match="invalid ratio"):
         bad_client.fetch_fundamentals("us_equity:NVDA", date(2024, 1, 1), date(2024, 12, 31))
+
+
+@pytest.mark.parametrize(
+    ("split_from", "split_to"),
+    [
+        (1, float("inf")),
+        (float("inf"), 10),
+        (1, float("nan")),
+        (float("nan"), 10),
+        (1, float("-inf")),
+    ],
+)
+def test_non_finite_split_values_are_rejected_loudly(split_from: float, split_to: float) -> None:
+    assert to_decimal(float("inf")) is None
+    assert to_decimal(float("-inf")) is None
+    assert to_decimal(float("nan")) is None
+
+    class _SessionNonFiniteSplit:
+        def get(self, url: str, *, params: dict[str, str], timeout: float) -> _JsonResponse:
+            del params, timeout
+            if "dividends" in url:
+                return _JsonResponse(
+                    200,
+                    {"results": [{"ex_dividend_date": "2024-03-05", "cash_amount": 0.04}]},
+                )
+            if "splits" in url:
+                return _JsonResponse(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "execution_date": "2024-06-10",
+                                "split_from": split_from,
+                                "split_to": split_to,
+                            }
+                        ]
+                    },
+                )
+            return _JsonResponse(403, {"status": "NOT_AUTHORIZED"})
+
+    client = HttpPolygonFinancialsClient(
+        api_key="test-key",
+        session=cast(requests.Session, _SessionNonFiniteSplit()),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(ValueError, match="invalid ratio"):
+        client.fetch_fundamentals("us_equity:NVDA", date(2024, 1, 1), date(2024, 12, 31))
+
+
+@pytest.mark.parametrize(
+    "bad_next_url",
+    [
+        "https://evil.example/v3/reference/dividends?cursor=secret-cursor",
+        "http://api.polygon.io/v3/reference/dividends?cursor=secret-cursor",
+        "https://user:pass@api.polygon.io/v3/reference/dividends?cursor=secret-cursor",
+        "https://api.polygon.io:8443/v3/reference/dividends?cursor=secret-cursor",
+    ],
+)
+def test_fetch_all_pages_rejects_untrusted_next_url_before_forwarding_api_key(
+    bad_next_url: str,
+) -> None:
+    seen_urls: list[str] = []
+
+    class _SessionRedirect:
+        def get(self, url: str, *, params: dict[str, str], timeout: float) -> _JsonResponse:
+            del params, timeout
+            seen_urls.append(url)
+            return _JsonResponse(200, {"results": [], "next_url": bad_next_url})
+
+    client = HttpPolygonFinancialsClient(
+        api_key="secretPolygonKey12345",
+        session=cast(requests.Session, _SessionRedirect()),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(ValueError, match="untrusted next_url") as exc_info:
+        client._fetch_all_pages("https://api.polygon.io/v3/reference/dividends", {"apiKey": "k"})
+
+    assert len(seen_urls) == 1
+    assert "secret-cursor" not in str(exc_info.value)
+    assert "secretPolygonKey12345" not in str(exc_info.value)
+
+
+def test_fetch_all_pages_accepts_allowed_polygon_and_massive_hosts() -> None:
+    replies = [
+        _JsonResponse(
+            200,
+            {
+                "results": [{"ex_dividend_date": "2024-03-05", "cash_amount": 0.04}],
+                "next_url": "https://api.massive.com/v3/reference/dividends?cursor=page2",
+            },
+        ),
+        _JsonResponse(
+            200,
+            {"results": [{"ex_dividend_date": "2024-06-11", "cash_amount": 0.01}]},
+        ),
+    ]
+
+    class _SessionAllowed:
+        def get(self, _url: str, *, params: dict[str, str], timeout: float) -> _JsonResponse:
+            del params, timeout
+            return replies.pop(0)
+
+    client = HttpPolygonFinancialsClient(
+        api_key="test-key",
+        session=cast(requests.Session, _SessionAllowed()),
+        sleep=lambda _s: None,
+    )
+    rows = client._fetch_all_pages("https://api.polygon.io/v3/reference/dividends", {"apiKey": "k"})
+    assert len(rows) == 2

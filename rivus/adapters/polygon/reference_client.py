@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import os
 import re
 import time
@@ -270,7 +271,11 @@ _MAX_DECIMAL_EXP_DIGITS = 15
 def to_decimal(value: object) -> Decimal | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
         return Decimal(str(value))
     if isinstance(value, str):
         text = value.strip()
