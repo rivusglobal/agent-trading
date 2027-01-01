@@ -32,6 +32,7 @@ from rivus.core.market_data.fields.ingestion.sec.types import (
     SEC_FUNDAMENTALS_DIRNAME,
     FundamentalPeriodType,
     SecCompanyMetadata,
+    SecCoverShareObservation,
     SecFundamentalPeriod,
     SecFundamentalsBundle,
     SecFundamentalSnapshot,
@@ -44,6 +45,7 @@ _SCHEMA_VERSION_KEY = b"rivus_sec_fundamentals_schema"
 _SCHEMA_VERSION_VALUE = b"1"
 _SPLIT_EVENTS_KEY = b"rivus_sec_split_events"
 _COMPANY_METADATA_KEY = b"rivus_sec_company_metadata"
+_COVER_SHARES_KEY = b"rivus_sec_cover_shares"
 
 _PERIOD_SCHEMA = pa.schema(
     [
@@ -138,6 +140,40 @@ def _decode_company_metadata(metadata: Mapping[bytes, bytes] | None) -> SecCompa
     )
 
 
+def _encode_cover_shares(cover_shares: tuple[SecCoverShareObservation, ...]) -> bytes | None:
+    if not cover_shares:
+        return None
+    payload = [
+        {
+            "as_of_date": obs.as_of_date.isoformat(),
+            "filing_date": obs.filing_date.isoformat(),
+            "accepted_at": obs.accepted_at.astimezone(timezone.utc).isoformat(),
+            "shares": obs.shares,
+        }
+        for obs in sorted(
+            cover_shares, key=lambda item: (item.as_of_date, item.filing_date, item.accepted_at)
+        )
+    ]
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def _decode_cover_shares(
+    metadata: Mapping[bytes, bytes] | None,
+) -> tuple[SecCoverShareObservation, ...]:
+    if not metadata or _COVER_SHARES_KEY not in metadata:
+        return ()
+    raw = json.loads(metadata[_COVER_SHARES_KEY].decode("utf-8"))
+    return tuple(
+        SecCoverShareObservation(
+            as_of_date=date.fromisoformat(item["as_of_date"]),
+            filing_date=date.fromisoformat(item["filing_date"]),
+            accepted_at=datetime.fromisoformat(item["accepted_at"]).astimezone(timezone.utc),
+            shares=float(item["shares"]),
+        )
+        for item in raw
+    )
+
+
 def _split_multiplier_for_period(
     period: SecFundamentalPeriod,
     splits: tuple[SecSplitEvent, ...],
@@ -191,6 +227,7 @@ def _table_from_periods(
     periods: Iterable[SecFundamentalPeriod],
     splits: tuple[SecSplitEvent, ...],
     company_metadata: SecCompanyMetadata | None = None,
+    cover_shares: tuple[SecCoverShareObservation, ...] = (),
 ) -> pa.Table:
     ordered = sorted(
         periods,
@@ -220,6 +257,9 @@ def _table_from_periods(
     encoded_meta = _encode_company_metadata(company_metadata)
     if encoded_meta is not None:
         schema_meta[_COMPANY_METADATA_KEY] = encoded_meta
+    encoded_covers = _encode_cover_shares(cover_shares)
+    if encoded_covers is not None:
+        schema_meta[_COVER_SHARES_KEY] = encoded_covers
     schema = _PERIOD_SCHEMA.with_metadata(schema_meta)
     return pa.table(columns, schema=schema)
 
@@ -407,6 +447,43 @@ def build_fundamental_snapshot(
     )
 
 
+def select_cover_shares(
+    bundle: SecFundamentalsBundle,
+    *,
+    as_of: datetime | None = None,
+    split_adjusted: bool = True,
+) -> tuple[SecCoverShareObservation, ...]:
+    """Filter ``bundle.cover_shares`` strictly PIT at ``as_of``, oldest ``as_of_date`` first."""
+    if not bundle.cover_shares:
+        return ()
+    cutoff = (
+        _require_utc(as_of, "as_of")
+        if as_of is not None
+        else max(
+            *(obs.accepted_at for obs in bundle.cover_shares),
+            *(p.accepted_at for p in bundle.periods),
+        )
+    )
+    visible = sorted(
+        (obs for obs in bundle.cover_shares if obs.accepted_at <= cutoff),
+        key=lambda obs: (obs.as_of_date, obs.filing_date, obs.accepted_at),
+    )
+    if not split_adjusted or not bundle.splits:
+        return tuple(visible)
+    adjusted: list[SecCoverShareObservation] = []
+    for obs in visible:
+        factor = 1.0
+        for event in bundle.splits:
+            if obs.accepted_at < event.split_accepted_at <= cutoff:
+                factor *= event.ratio
+        adjusted.append(
+            obs
+            if math.isclose(factor, 1.0, rel_tol=1e-9)
+            else replace(obs, shares=obs.shares * factor)
+        )
+    return tuple(adjusted)
+
+
 class SecFundamentalsStore:
     """Atomic per-company Parquet store for SEC XBRL fundamental periods and splits."""
 
@@ -431,9 +508,10 @@ class SecFundamentalsStore:
         splits: Iterable[SecSplitEvent] = (),
         *,
         metadata: SecCompanyMetadata | None = None,
+        cover_shares: Iterable[SecCoverShareObservation] = (),
     ) -> Path:
-        """Atomically persist all periods, verified split events, and issuer metadata."""
-        table = _table_from_periods(periods, tuple(splits), metadata)
+        """Atomically persist all periods, split events, issuer metadata, and cover shares."""
+        table = _table_from_periods(periods, tuple(splits), metadata, tuple(cover_shares))
         buf = io.BytesIO()
         pq.write_table(table, buf, compression="snappy")
         path = self.path_for(instrument_id)
@@ -453,29 +531,42 @@ class SecFundamentalsStore:
     def _read_raw_with_metadata(
         self, instrument_id: str
     ) -> tuple[
-        tuple[SecFundamentalPeriod, ...], tuple[SecSplitEvent, ...], SecCompanyMetadata | None
+        tuple[SecFundamentalPeriod, ...],
+        tuple[SecSplitEvent, ...],
+        SecCompanyMetadata | None,
+        tuple[SecCoverShareObservation, ...],
     ]:
         path = self.path_for(instrument_id)
         if not path.is_file():
-            return (), (), None
+            return (), (), None, ()
         file_port = require_local_file_io()
         raw = file_port.read_bytes(path)
         table = pq.read_table(io.BytesIO(raw))
         meta = table.schema.metadata
-        return _periods_from_table(table), _decode_splits(meta), _decode_company_metadata(meta)
+        return (
+            _periods_from_table(table),
+            _decode_splits(meta),
+            _decode_company_metadata(meta),
+            _decode_cover_shares(meta),
+        )
 
     def read_bundle(self, instrument_id: str) -> SecFundamentalsBundle:
-        """Read as-filed periods, verified splits, and issuer metadata in one Parquet read."""
-        periods, splits, company_metadata = self._read_raw_with_metadata(instrument_id)
+        """Read periods, splits, issuer metadata, and cover shares in one Parquet read."""
+        periods, splits, company_metadata, cover_shares = self._read_raw_with_metadata(
+            instrument_id
+        )
         return SecFundamentalsBundle(
-            periods=periods, splits=splits, company_metadata=company_metadata
+            periods=periods,
+            splits=splits,
+            company_metadata=company_metadata,
+            cover_shares=cover_shares,
         )
 
     def read_raw(
         self, instrument_id: str
     ) -> tuple[tuple[SecFundamentalPeriod, ...], tuple[SecSplitEvent, ...]]:
         """Read as-filed periods and verified splits for ``instrument_id``."""
-        periods, splits, _ = self._read_raw_with_metadata(instrument_id)
+        periods, splits, _, _ = self._read_raw_with_metadata(instrument_id)
         return periods, splits
 
     def read_periods(

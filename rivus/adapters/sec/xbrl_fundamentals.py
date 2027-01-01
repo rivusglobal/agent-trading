@@ -46,6 +46,10 @@ from rivus.adapters.sec.xbrl_equity import (
 from rivus.adapters.sec.xbrl_equity import (
     has_noncontrolling_interest as _has_noncontrolling_interest,
 )
+from rivus.adapters.sec.xbrl_filing_cal import (
+    FilingEnrichmentRequest,
+    enrich_fundamental_raw_facts,
+)
 from rivus.adapters.sec.xbrl_filing_facts import (
     FilingTagSpec,
     OmittedFilingRequest,
@@ -101,6 +105,7 @@ from rivus.core.market_data.fields.ingestion.sec.types import (
     FUNDAMENTAL_FIELD_MAX_AGE_DAYS,
     FundamentalPeriodType,
     SecCompanyMetadata,
+    SecCoverShareObservation,
     SecFundamentalPeriod,
     SecSplitEvent,
 )
@@ -461,10 +466,13 @@ _CURRENT_LT_DEBT_TAGS: tuple[str, ...] = (
     "NotesPayableCurrent",
 )
 _DEBT_CURRENT_TOTAL_TAG = "DebtCurrent"
+_LT_DEBT_MATURITIES_12M_TAG = "LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths"
 _LONG_TERM_DEBT_NONCURRENT_TAGS: tuple[str, ...] = (
     "LongTermDebtNoncurrent",
     "LongTermDebtAndCapitalLeaseObligations",
+    "LongTermDebtAndFinanceLeasesNoncurrent",
     "LongTermNotesPayable",
+    "LongTermNotesAndLoans",
     "ConvertibleDebtNoncurrent",
 )
 _LONG_TERM_DEBT_TOTAL_TAGS: tuple[str, ...] = (
@@ -539,6 +547,7 @@ _INSTANT_USD_TAGS: tuple[str, ...] = tuple(
             *_SHORT_TERM_BORROWING_PART_TAGS,
             *_CURRENT_LT_DEBT_TAGS,
             _DEBT_CURRENT_TOTAL_TAG,
+            _LT_DEBT_MATURITIES_12M_TAG,
             *_LONG_TERM_DEBT_NONCURRENT_TAGS,
             *_LONG_TERM_DEBT_TOTAL_TAGS,
             *_CASH_AND_ST_COMBINED_TAGS,
@@ -596,6 +605,9 @@ _UNREADABLE_INVESTMENTS_MIN_CASH_RATIO = 0.05
 _BASIC_DILUTED_EPS_ABS_TOL = 0.01 + 1e-9
 _BASIC_DILUTED_EPS_REL_TOL = 0.01
 _BASIC_DILUTED_EPS_MIN_POSITIVE = 0.50
+_ZERO_DILUTION_NI_RECONCILE_TOL = 0.02
+_ZERO_DILUTION_MIN_ABS_EPS = 0.10
+_ZERO_DILUTION_MAX_SHARE_EXPANSION = 1.01
 
 
 @dataclass(frozen=True)
@@ -710,12 +722,86 @@ def _largest_net_revenue_only(
     }
 
 
+def _is_zero_dilution_basic_eps(
+    eps_val: float,
+    ni: float | None,
+    basic_sh: float | None,
+    dil_sh: float | None,
+) -> bool:
+    if ni is None or basic_sh is None or ni == 0.0 or abs(eps_val) < _ZERO_DILUTION_MIN_ABS_EPS:
+        return False
+    if dil_sh is not None and dil_sh > basic_sh * _ZERO_DILUTION_MAX_SHARE_EXPANSION:
+        return False
+    implied_ni = eps_val * basic_sh
+    return (ni > 0.0) == (implied_ni > 0.0) and abs(
+        ni / implied_ni - 1.0
+    ) <= _ZERO_DILUTION_NI_RECONCILE_TOL
+
+
+def _span_positive_share_map(
+    entries: list[SecFactEntry],
+) -> dict[tuple[str, str, str], float]:
+    out: dict[tuple[str, str, str], float] = {}
+    for entry in entries:
+        if "start" in entry and float(entry["val"]) > 0.0:
+            out.setdefault((_filing_key(entry), entry["start"], entry["end"]), float(entry["val"]))
+    return out
+
+
+def _with_verified_zero_dilution_basic_eps(
+    facts: dict[str, list[SecFactEntry]],
+) -> dict[str, list[SecFactEntry]]:
+    """Promote ``EarningsPerShareBasic`` to ``EarningsPerShareBasicAndDiluted`` for spans with
+    no diluted EPS tag where ``NetIncomeLoss / (EPS_basic * basic_shares)`` reconciles within 2%
+    and reported diluted shares (if any) do not exceed basic shares by more than 1%."""
+    basic_eps_entries = facts.get(_BASIC_EPS_TAG, [])
+    if not basic_eps_entries:
+        return facts
+    diluted_keys = {
+        (_filing_key(e), e["start"], e["end"])
+        for tag in _DILUTED_EPS_TAGS
+        for e in facts.get(tag, [])
+        if "start" in e
+    }
+    ni_by_key = _net_income_lookup(facts)
+    basic_sh_by_key = _span_positive_share_map(
+        facts.get("WeightedAverageNumberOfSharesOutstandingBasic", [])
+    )
+    dil_sh_by_key = _span_positive_share_map(
+        facts.get("WeightedAverageNumberOfDilutedSharesOutstanding", [])
+    )
+
+    promoted: list[SecFactEntry] = []
+    for entry in basic_eps_entries:
+        if "start" not in entry:
+            continue
+        key = (_filing_key(entry), entry["start"], entry["end"])
+        if key in diluted_keys:
+            continue
+        if _is_zero_dilution_basic_eps(
+            float(entry["val"]),
+            ni_by_key.get(key),
+            basic_sh_by_key.get(key),
+            dil_sh_by_key.get(key),
+        ):
+            promoted.append(entry)
+            diluted_keys.add(key)
+    if not promoted:
+        return facts
+    return {
+        **facts,
+        _BASIC_AND_DILUTED_EPS_TAG: [*facts.get(_BASIC_AND_DILUTED_EPS_TAG, []), *promoted],
+    }
+
+
 def finalize_fundamental_facts(
     raw_facts: dict[str, list[SecFactEntry]],
 ) -> dict[str, list[SecFactEntry]]:
     """Filter statement facts to each filing's fiscal calendar and consolidated net revenue."""
     cover = raw_facts.get(_COVER_SHARES_TAG, [])
-    us_gaap_only = {tag: raw_facts.get(tag, []) for tag in _FUNDAMENTAL_TAG_UNIT_KEY}
+    us_gaap_only = _with_verified_zero_dilution_basic_eps(
+        {tag: raw_facts.get(tag, []) for tag in _FUNDAMENTAL_TAG_UNIT_KEY}
+    )
     # Drop SalesRevenueGoodsNet in filings that also report SalesRevenueServicesNet so a mixed
     # goods+services filer never substitutes a partial goods-only subtotal for total revenue.
     services_filings = {_filing_key(e) for e in us_gaap_only.get(_SERVICES_ONLY_REVENUE_TAG, [])}
@@ -1268,20 +1354,23 @@ def _basic_equals_diluted_eps_for_entry(
         for e in facts.get(_DILUTED_EPS_ONLY_TAG, [])
         if "start" in e and (_filing_key(e), e["start"], e["end"]) == target
     }
-    if basic_vals or diluted_vals:
-        if len(basic_vals) != 1 or len(diluted_vals) != 1:
-            return False
-        basic_eps = next(iter(basic_vals))
-        diluted_eps = next(iter(diluted_vals))
-        if 0.0 <= basic_eps < _BASIC_DILUTED_EPS_MIN_POSITIVE:
-            return False
-        return abs(basic_eps - diluted_eps) <= _BASIC_DILUTED_EPS_ABS_TOL and math.isclose(
-            basic_eps, diluted_eps, rel_tol=_BASIC_DILUTED_EPS_REL_TOL, abs_tol=1e-9
-        )
-    return any(
+    if not diluted_vals and any(
         "start" in combined
         and (_filing_key(combined), combined["start"], combined["end"]) == target
+        and (not basic_vals or float(combined["val"]) in basic_vals)
         for combined in facts.get(_BASIC_AND_DILUTED_EPS_TAG, [])
+    ):
+        return True
+    if not basic_vals or not diluted_vals:
+        return False
+    if len(basic_vals) != 1 or len(diluted_vals) != 1:
+        return False
+    basic_eps = next(iter(basic_vals))
+    diluted_eps = next(iter(diluted_vals))
+    if 0.0 <= basic_eps < _BASIC_DILUTED_EPS_MIN_POSITIVE:
+        return False
+    return abs(basic_eps - diluted_eps) <= _BASIC_DILUTED_EPS_ABS_TOL and math.isclose(
+        basic_eps, diluted_eps, rel_tol=_BASIC_DILUTED_EPS_REL_TOL, abs_tol=1e-9
     )
 
 
@@ -1456,11 +1545,21 @@ def _derive_short_term_debt(tag_map: Mapping[str, float]) -> float | None:
         if curr_liab is not None and 0.0 <= notes <= curr_liab:
             st_borrowings = notes
     curr_lt = _first_in_map(tag_map, _CURRENT_LT_DEBT_TAGS)
+    debt_curr = tag_map.get(_DEBT_CURRENT_TOTAL_TAG)
+    if (
+        curr_lt is None
+        and debt_curr is None
+        and _first_in_map(tag_map, _LONG_TERM_DEBT_NONCURRENT_TAGS) is not None
+        and _LT_DEBT_MATURITIES_12M_TAG in tag_map
+    ):
+        mat_12m = tag_map[_LT_DEBT_MATURITIES_12M_TAG]
+        curr_liab = _first_in_map(tag_map, _CURRENT_LIABILITIES_TAGS)
+        if mat_12m >= 0.0 and (curr_liab is None or mat_12m <= curr_liab):
+            curr_lt = mat_12m
     sum_parts: float | None = None
     if st_borrowings is not None or curr_lt is not None:
         sum_parts = (st_borrowings or 0.0) + (curr_lt or 0.0)
 
-    debt_curr = tag_map.get(_DEBT_CURRENT_TOTAL_TAG)
     if debt_curr is not None and (
         sum_parts is None or debt_curr >= sum_parts * _DEBT_CURRENT_COVERAGE_TOLERANCE
     ):
@@ -2012,6 +2111,71 @@ def fundamental_periods_between(
     return ordered, unique_splits
 
 
+def extract_cover_shares(
+    facts: Mapping[str, list[SecFactEntry]],
+    acceptance_by_accn: Mapping[str, datetime] = _EMPTY_ACCEPTANCE,
+) -> tuple[SecCoverShareObservation, ...]:
+    """Extract point-in-time cover-page share observations from ``facts[_COVER_SHARES_TAG]``."""
+    by_filing_and_date: dict[tuple[date, date], SecCoverShareObservation] = {}
+    for entry in facts.get(_COVER_SHARES_TAG, []):
+        raw_val = entry.get("val")
+        if not isinstance(raw_val, (int, float)):
+            continue
+        shares = float(raw_val)
+        if not math.isfinite(shares) or shares <= 0.0:
+            continue
+        if entry["end"] > entry["filed"]:
+            continue
+        as_of_day = date.fromisoformat(entry["end"])
+        filed_day = date.fromisoformat(entry["filed"])
+        accepted_at = _entry_accepted_at(entry, acceptance_by_accn)
+        obs = SecCoverShareObservation(
+            as_of_date=as_of_day,
+            filing_date=filed_day,
+            accepted_at=accepted_at,
+            shares=shares,
+        )
+        key = (filed_day, as_of_day)
+        prev = by_filing_and_date.get(key)
+        if prev is None or accepted_at >= prev.accepted_at:
+            by_filing_and_date[key] = obs
+    return tuple(
+        sorted(
+            by_filing_and_date.values(),
+            key=lambda item: (item.as_of_date, item.filing_date, item.accepted_at),
+        )
+    )
+
+
+def cover_shares_between(
+    holders: list[FundamentalHolderFacts],
+) -> tuple[SecCoverShareObservation, ...]:
+    """Extract cover-page share observations across symbol-ledger holders inside their windows."""
+    kept: list[SecCoverShareObservation] = []
+    next_holder_earliest: datetime | None = None
+    for holder in reversed(holders):
+        if holder.facts is None:
+            continue
+        holder_covers = extract_cover_shares(holder.facts, holder.acceptance_by_accn)
+        covered = [c for c in holder_covers if holder.window.covers(c.filing_date)]
+        surviving = [
+            c
+            for c in covered
+            if next_holder_earliest is None or c.accepted_at < next_holder_earliest
+        ]
+        if surviving:
+            kept.extend(surviving)
+            earliest_here = min(c.accepted_at for c in surviving)
+            next_holder_earliest = (
+                earliest_here
+                if next_holder_earliest is None
+                else min(next_holder_earliest, earliest_here)
+            )
+    return tuple(
+        sorted(set(kept), key=lambda item: (item.as_of_date, item.filing_date, item.accepted_at))
+    )
+
+
 def latest_company_metadata(holders: list[FundamentalHolderFacts]) -> SecCompanyMetadata | None:
     """Return issuer SIC metadata from the latest symbol-ledger holder that reported it."""
     for holder in reversed(holders):
@@ -2024,11 +2188,22 @@ def fundamental_facts_from_companyfacts(
     companyfacts: SecCompanyFacts,
     *,
     omitted_facts: dict[str, list[SecFactEntry]] | None = None,
+    enrichment_client: SecFilingDocumentsClient | None = None,
+    enrichment_request: FilingEnrichmentRequest | None = None,
+    submissions_sweep: CikSubmissionsSweep | None = None,
 ) -> dict[str, list[SecFactEntry]]:
-    """Filter one CIK's raw companyfacts (plus any omitted-filing facts) for fundamentals."""
+    """Filter one CIK's raw companyfacts (plus omitted-filing and selective iXBRL enrichment)."""
     raw_facts = extract_raw_fundamental_facts(companyfacts)
     if omitted_facts is not None:
         raw_facts = _merge_raw_facts(raw_facts, omitted_facts)
+    if enrichment_client is not None and enrichment_request is not None:
+        raw_facts = enrich_fundamental_raw_facts(
+            enrichment_client,
+            raw_facts,
+            companyfacts,
+            enrichment_request,
+            submissions_sweep=submissions_sweep,
+        )
     return finalize_fundamental_facts(raw_facts)
 
 
@@ -2037,6 +2212,8 @@ def fetch_fundamental_holders(
     windows: tuple[FilerWindow, ...],
     start: date,
     end: date,
+    *,
+    instrument_id: str = "",
 ) -> tuple[list[FundamentalHolderFacts], list[int]]:
     """Fetch filtered fundamental facts + acceptance maps for every holder in ``windows``."""
     holders: list[FundamentalHolderFacts] = []
@@ -2058,6 +2235,7 @@ def fetch_fundamental_holders(
             )
             if sweep is not None:
                 sweeps[cik] = sweep
+            cik_meta = company_metadata_from_submissions(submissions_client, (cik,), sweeps=sweeps)
             omitted = (
                 fetch_omitted_filing_facts(
                     docs_client,
@@ -2075,7 +2253,28 @@ def fetch_fundamental_holders(
                 if docs_client is not None
                 else None
             )
-            found.append(fundamental_facts_from_companyfacts(companyfacts, omitted_facts=omitted))
+            enrichment_req = (
+                FilingEnrichmentRequest(
+                    cik=cik,
+                    window=window,
+                    start=start,
+                    end=end,
+                    accepted_forms=_ACCEPTED_FORMS,
+                    instrument_id=instrument_id,
+                    sic=None if cik_meta is None else cik_meta.sic,
+                )
+                if docs_client is not None
+                else None
+            )
+            found.append(
+                fundamental_facts_from_companyfacts(
+                    companyfacts,
+                    omitted_facts=omitted,
+                    enrichment_client=docs_client,
+                    enrichment_request=enrichment_req,
+                    submissions_sweep=sweep,
+                )
+            )
         if not found:
             holders.append(
                 FundamentalHolderFacts(
@@ -2112,7 +2311,9 @@ def extract_company_fundamentals_with_metadata(
     """Resolve ``instrument_id`` and extract periods, splits, and SEC issuer metadata (SIC)."""
     resolved_end = end if end is not None else datetime.now(timezone.utc).date()
     windows = resolve_filers(client, instrument_id)
-    holders, _ = fetch_fundamental_holders(client, windows, start, resolved_end)
+    holders, _ = fetch_fundamental_holders(
+        client, windows, start, resolved_end, instrument_id=instrument_id
+    )
     periods, splits = fundamental_periods_between(holders, instrument_id, start, resolved_end)
     return periods, splits, latest_company_metadata(holders)
 
@@ -2145,15 +2346,23 @@ def build_company_fundamentals(
     for raw_id in instruments:
         instrument_id = canonical_sec_instrument_id(raw_id)
         try:
-            periods, splits, company_metadata = extract_company_fundamentals_with_metadata(
-                client, raw_id, start=start, end=resolved_end
+            windows = resolve_filers(client, raw_id)
+            holders, _ = fetch_fundamental_holders(
+                client, windows, start, resolved_end, instrument_id=raw_id
             )
+            periods, splits = fundamental_periods_between(holders, raw_id, start, resolved_end)
             if not periods:
                 results.append(
                     FundamentalBuildResult(instrument_id, FundamentalBuildStatus.BLOCKED)
                 )
                 continue
-            fundamentals_store.write(instrument_id, periods, splits, metadata=company_metadata)
+            fundamentals_store.write(
+                instrument_id,
+                periods,
+                splits,
+                metadata=latest_company_metadata(holders),
+                cover_shares=cover_shares_between(holders),
+            )
             results.append(FundamentalBuildResult(instrument_id, FundamentalBuildStatus.BUILT))
         except SourceCannotServeInstrumentError:
             results.append(FundamentalBuildResult(instrument_id, FundamentalBuildStatus.BLOCKED))

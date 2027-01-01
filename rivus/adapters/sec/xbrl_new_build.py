@@ -30,6 +30,7 @@ from rivus.adapters.sec.submission_filings import CikSubmissionsSweep, Submissio
 from rivus.adapters.sec.symbol_ledger import FilerWindow
 from rivus.adapters.sec.types import SecFactEntry, SecFilingArrays
 from rivus.adapters.sec.xbrl_client import SecXbrlClient
+from rivus.adapters.sec.xbrl_filing_cal import FilingEnrichmentRequest
 from rivus.adapters.sec.xbrl_filing_facts import (
     FilingTagSpec,
     OmittedFilingRequest,
@@ -40,6 +41,7 @@ from rivus.adapters.sec.xbrl_fundamentals import (
     FUNDAMENTAL_FILING_TAG_SPEC,
     FundamentalHolderFacts,
     company_metadata_from_submissions,
+    cover_shares_between,
     fundamental_facts_from_companyfacts,
     fundamental_periods_between,
     latest_company_metadata,
@@ -267,6 +269,8 @@ def _filer_facts_combined(
     window: FilerWindow,
     bounds: tuple[date, date],
     all_sweeps: dict[int, CikSubmissionsSweep],
+    *,
+    instrument_id: str = "",
 ) -> tuple[_HolderFacts, FundamentalHolderFacts, list[int]]:
     """Fetch one holder's companyfacts once and build both ``_m2`` and 17-field inputs."""
     start, end = bounds
@@ -315,8 +319,30 @@ def _filer_facts_combined(
                 _CikShareFallback(docs_client, cik, window, bounds, sweep),
             )
         )
+        cik_meta = company_metadata_from_submissions(
+            submissions_client, (cik,), sweeps=window_sweeps
+        )
+        enrichment_req = (
+            FilingEnrichmentRequest(
+                cik=cik,
+                window=window,
+                start=start,
+                end=end,
+                accepted_forms=_ACCEPTED_FORMS,
+                instrument_id=instrument_id,
+                sic=None if cik_meta is None else cik_meta.sic,
+            )
+            if docs_client is not None
+            else None
+        )
         fund_found.append(
-            fundamental_facts_from_companyfacts(companyfacts, omitted_facts=omitted_facts)
+            fundamental_facts_from_companyfacts(
+                companyfacts,
+                omitted_facts=omitted_facts,
+                enrichment_client=docs_client,
+                enrichment_request=enrichment_req,
+                submissions_sweep=sweep,
+            )
         )
 
     if not m2_found:
@@ -357,14 +383,16 @@ def _filer_facts_combined(
 def _holder_facts(
     client: SecXbrlClient,
     windows: tuple[FilerWindow, ...],
-    start: date,
-    end: date,
+    bounds: tuple[date, date],
     sweeps: dict[int, CikSubmissionsSweep] | None = None,
+    *,
+    instrument_id: str = "",
 ) -> _FetchedCompanyFacts:
     """Single-fetch companyfacts and submissions across every holder in ``windows``."""
     shared_sweeps = sweeps if sweeps is not None else {}
     fetched = [
-        _filer_facts_combined(client, window, (start, end), shared_sweeps) for window in windows
+        _filer_facts_combined(client, window, bounds, shared_sweeps, instrument_id=instrument_id)
+        for window in windows
     ]
     return _FetchedCompanyFacts(
         holders=[m2_holder for m2_holder, _, _ in fetched],
@@ -495,7 +523,9 @@ def _build_company(
     windows = resolve_filers(client, instrument_id)
     sweeps: dict[int, CikSubmissionsSweep] = {}
     newest = _newest_periodic_filing(client, windows, sweeps)
-    fetched = _holder_facts(client, windows, XBRL_HISTORY_START, today, sweeps)
+    fetched = _holder_facts(
+        client, windows, (XBRL_HISTORY_START, today), sweeps, instrument_id=instrument_id
+    )
     records = _records_between(fetched.holders, instrument_id, XBRL_HISTORY_START, today)
     if records is None:
         reasons = {name: "SEC has no companyfacts for this filer" for name in XBRL_NEW_SERIES}
@@ -510,6 +540,7 @@ def _build_company(
             periods,
             splits,
             metadata=latest_company_metadata(fetched.fundamental_holders),
+            cover_shares=cover_shares_between(fetched.fundamental_holders),
         )
     else:
         logger.info(

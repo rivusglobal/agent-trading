@@ -636,7 +636,7 @@ def test_qmco_post_10k_restatement_without_prior_10q_stays_refused() -> None:
 def test_xbrl_new_version_bump_marks_v1_company_state_due() -> None:
     for field_name in (XBRL_ROE, XBRL_CFO_PS, XBRL_SALES_PS):
         assert XBRL_NEW_FETCH_FIELD_ID[field_name].endswith(":v2")
-    assert XBRL_FUNDAMENTALS_METHOD_ID == "sec_fundamentals:v2"
+    assert XBRL_FUNDAMENTALS_METHOD_ID == "sec_fundamentals:v3"
 
     v1_fetch_ids = "".join(val.removesuffix(":v2") for val in XBRL_NEW_FETCH_FIELD_ID.values())
     v1_method = f"{v1_fetch_ids}|sec_fundamentals:v1"

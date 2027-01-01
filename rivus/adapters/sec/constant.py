@@ -83,8 +83,8 @@ XBRL_NEW_FETCH_FIELD_ID: dict[str, str] = {
     ),
 }
 # Version marker folded into ``xbrl_new_build.CompanyState.method`` so companies built before
-# single-fetch 17-field fundamentals persistence become due once to write ``sec_fundamentals/``.
-XBRL_FUNDAMENTALS_METHOD_ID = "sec_fundamentals:v2"
+# fundamentals schema or extraction updates become due once to rewrite ``sec_fundamentals/``.
+XBRL_FUNDAMENTALS_METHOD_ID = "sec_fundamentals:v3"
 
 SEC_EARNINGS_8K_FILING_ORDINAL = "sec_earnings_8k_filing_ordinal"
 
