@@ -596,11 +596,17 @@ def _validate_max_runtime_seconds(max_runtime_seconds: float | None) -> None:
 class XbrlBuildOptions:
     """Optional instrument scope and soft runtime budget for :func:`build_new_series`."""
 
-    instruments: Collection[str] = ()
+    instruments: Iterable[str] = ()
     max_runtime_seconds: float | None = None
     clock: Callable[[], float] = time.monotonic
 
     def __post_init__(self) -> None:
+        if isinstance(self.instruments, (str, bytes, bytearray)):
+            raise TypeError(
+                "instruments must be an iterable of instrument IDs, not "
+                f"{type(self.instruments).__name__}"
+            )
+        object.__setattr__(self, "instruments", frozenset(self.instruments))
         _validate_max_runtime_seconds(self.max_runtime_seconds)
 
 
@@ -713,13 +719,15 @@ def _record_company_failure(
     instrument_id: str,
     state: CompanyState | None,
     exc: Exception,
+    filed: date | None = None,
 ) -> XbrlBuild:
     error = stored_class_name(exc)
     logger.exception(
         "sec_xbrl_new_series_build_failed",
         extra={"instrument_id": instrument_id, "error_type": error},
     )
-    newest = None if state is None else state.newest_filing
+    old_newest = None if state is None else state.newest_filing
+    newest = max((d for d in (old_newest, filed) if d is not None), default=None)
     reasons = {name: error for name in XBRL_NEW_SERIES}
     failed_state = CompanyState(instrument_id, XbrlBuildStatus.FAILED, newest, reasons)
     _write_state(store, failed_state)
@@ -778,7 +786,9 @@ def _execute_due_company(ctx: _BuildContext, item: _DueWork) -> XbrlBuild | None
         _record_cannot_serve(ctx.store, item.instrument_id, exc)
         return None
     except _COMPANY_ERRORS as exc:
-        return _record_company_failure(ctx.store, item.instrument_id, item.state, exc)
+        return _record_company_failure(
+            ctx.store, item.instrument_id, item.state, exc, filed=item.filed
+        )
     _write_state(ctx.store, state)
     build = XbrlBuild(item.instrument_id, state.status)
     logger.info(
@@ -793,11 +803,11 @@ def build_new_series(
     store: FieldStore,
     catalog: FieldCatalogStore,
     feed: FilingFeed,
-    instruments: Collection[str] | XbrlBuildOptions = (),
+    instruments: Iterable[str] | XbrlBuildOptions = (),
 ) -> XbrlRun:
     """Build due companies prioritized by freshness, with an optional soft runtime budget.
 
-    ``instruments`` may be a collection of instrument IDs (empty means every stored one)
+    ``instruments`` may be an iterable of instrument IDs (empty means every stored one)
     or an :class:`XbrlBuildOptions` configuring instrument scope and ``max_runtime_seconds``.
     """
     options = (
@@ -805,6 +815,7 @@ def build_new_series(
         if isinstance(instruments, XbrlBuildOptions)
         else XbrlBuildOptions(instruments=instruments)
     )
+    scoped_instruments = frozenset(options.instruments)
     start = options.clock() if options.max_runtime_seconds is not None else 0.0
     # A broken ticker file would otherwise read as "no filer" for every company.
     if not client.ticker_cik_map():
@@ -826,7 +837,7 @@ def build_new_series(
         catalog=catalog,
         today=today,
     )
-    plan = _plan_due_work(ctx, filed_by_cik, stored_names(catalog, options.instruments))
+    plan = _plan_due_work(ctx, filed_by_cik, stored_names(catalog, scoped_instruments))
     builds = list(plan.builds)
     not_due = plan.not_due
     remaining: list[_DueWork] = []
@@ -852,6 +863,6 @@ def build_new_series(
             builds.append(build)
     deferred = tuple(item.instrument_id for item in remaining)
     deferred_new_filing = any(item.priority is _DuePriority.NEW_FILING for item in remaining)
-    if not options.instruments and not deferred_new_filing:
+    if not scoped_instruments and not deferred_new_filing:
         _write_json(index_path, today.isoformat())
     return XbrlRun(builds, not_due, deferred=deferred)

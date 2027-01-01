@@ -11,6 +11,7 @@ from typing import cast
 
 import pytest
 
+from rivus.adapters.local.storage.local_file_backend_adapter import LocalFileBackend
 from rivus.adapters.sec import xbrl_new_build
 from rivus.adapters.sec.constant import (
     XBRL_FETCH_FIELD_ID,
@@ -46,7 +47,6 @@ from rivus.core.market_data.fields.ingestion.catalog_writer import (
 from rivus.core.market_data.fields.ingestion.constant import CLIENT_SEC_XBRL, XBRL_ROE
 from rivus.core.market_data.fields.ingestion.sec.types import SecFormType
 from rivus.core.market_data.paths import instrument_file_name
-from tests.v3.fields.ingestion.conftest import InMemoryCatalogBackend
 
 
 class _MemoryLedger:
@@ -63,7 +63,7 @@ class _MemoryLedger:
         now: datetime,
     ) -> None:
         del now
-        self._pins.setdefault(series_key, SeriesPin(interval.vendor or "sec", convention, 0))
+        self._pins.setdefault(series_key, SeriesPin(interval.vendor or "sec", 0, convention))
         self._coverage.setdefault(series_key, []).append(interval)
 
     def coverage_of(self, series_keys: list[str]) -> dict[str, tuple[CoverageInterval, ...]]:
@@ -93,7 +93,7 @@ class _MemoryLedger:
         return self._pins.get(series_key)
 
     def bump_epoch(self, series_key: str, vendor: str, convention: SeriesConvention) -> SeriesPin:
-        pin = SeriesPin(vendor, convention, 1)
+        pin = SeriesPin(vendor, 1, convention)
         self._pins[series_key] = pin
         self._coverage.pop(series_key, None)
         return pin
@@ -235,7 +235,7 @@ class _RecordingClient:
 def _make_store_and_catalog(
     tmp_path: Path, symbols: list[str]
 ) -> tuple[FieldStore, FieldCatalogStore]:
-    catalog = FieldCatalogStore(InMemoryCatalogBackend())
+    catalog = FieldCatalogStore(LocalFileBackend(tmp_path / "catalog"))
     store = FieldStore(
         {d.name: d for d in xbrl_field_definitions()},
         location=FieldStoreLocation(root=tmp_path / "fields"),
@@ -553,3 +553,188 @@ def test_call_shapes_and_xbrl_run_contract(tmp_path: Path) -> None:
     assert two_arg_run.deferred == ()
     assert two_arg_run.stopped_early is False
     assert two_arg_run.failed == []
+
+
+def test_failing_new_filing_does_not_livelock_other_new_filings_or_rebuilds(
+    tmp_path: Path,
+) -> None:
+    symbols = ["BAD_NEW", "GOOD_NEW", "HEALTHY_REBUILD"]
+    ciks = {"BAD_NEW": 1, "GOOD_NEW": 2, "HEALTHY_REBUILD": 3}
+    today = datetime.now(timezone.utc).date()
+    older_filing = date(2025, 2, 10)
+    filed_t_minus_2 = today - timedelta(days=2)
+    filed_t_minus_1 = today - timedelta(days=1)
+    filed_t = today
+
+    store, catalog = _make_store_and_catalog(tmp_path, symbols)
+    _write_company_state(store, CompanyState("BAD_NEW", XbrlBuildStatus.BUILT, older_filing, {}))
+    _write_company_state(store, CompanyState("GOOD_NEW", XbrlBuildStatus.BUILT, older_filing, {}))
+    _write_company_state(
+        store,
+        CompanyState(
+            "HEALTHY_REBUILD",
+            XbrlBuildStatus.BUILT,
+            older_filing,
+            {},
+            method="legacy_method:v1",
+        ),
+    )
+    prior_index = (today - timedelta(days=3)).isoformat()
+    index_path = _index_state_path(store)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(json.dumps(prior_index), encoding="utf-8")
+
+    filed_by_symbol = {
+        "BAD_NEW": filed_t_minus_1.isoformat(),
+        "GOOD_NEW": filed_t_minus_2.isoformat(),
+        "HEALTHY_REBUILD": older_filing.isoformat(),
+    }
+    feed = _Feed(
+        (
+            _Event(1, SecFormType.ANNUAL_REPORT, filed_t_minus_1),
+            _Event(2, SecFormType.ANNUAL_REPORT, filed_t_minus_2),
+        )
+    )
+
+    clock1 = _FakeClock(0.0)
+    client1 = _RecordingClient(
+        ciks,
+        filed_by_symbol,
+        clock=clock1,
+        seconds_per_build=10.0,
+        failing_symbols={"BAD_NEW"},
+    )
+    run1 = build_new_series(
+        cast(SecXbrlClient, client1),
+        store,
+        catalog,
+        feed,
+        XbrlBuildOptions(max_runtime_seconds=5.0, clock=clock1),
+    )
+    assert [(b.instrument_id, b.status) for b in run1.builds] == [
+        ("BAD_NEW", XbrlBuildStatus.FAILED)
+    ]
+    assert run1.deferred == ("GOOD_NEW", "HEALTHY_REBUILD")
+    bad_state = read_company_state(store, "BAD_NEW")
+    assert bad_state is not None
+    assert bad_state.status is XbrlBuildStatus.FAILED
+    assert bad_state.newest_filing == filed_t_minus_1
+    assert json.loads(index_path.read_text(encoding="utf-8")) == prior_index
+
+    clock2 = _FakeClock(0.0)
+    client2 = _RecordingClient(
+        ciks,
+        filed_by_symbol,
+        clock=clock2,
+        seconds_per_build=10.0,
+        failing_symbols={"BAD_NEW"},
+    )
+    run2 = build_new_series(
+        cast(SecXbrlClient, client2),
+        store,
+        catalog,
+        feed,
+        XbrlBuildOptions(max_runtime_seconds=5.0, clock=clock2),
+    )
+    assert [(b.instrument_id, b.status) for b in run2.builds] == [
+        ("GOOD_NEW", XbrlBuildStatus.BUILT)
+    ]
+    assert run2.deferred == ("HEALTHY_REBUILD", "BAD_NEW")
+    assert json.loads(index_path.read_text(encoding="utf-8")) == today.isoformat()
+
+    clock3 = _FakeClock(0.0)
+    client3 = _RecordingClient(
+        ciks,
+        filed_by_symbol,
+        clock=clock3,
+        seconds_per_build=10.0,
+        failing_symbols={"BAD_NEW"},
+    )
+    run3 = build_new_series(
+        cast(SecXbrlClient, client3),
+        store,
+        catalog,
+        feed,
+        XbrlBuildOptions(max_runtime_seconds=5.0, clock=clock3),
+    )
+    assert [(b.instrument_id, b.status) for b in run3.builds] == [
+        ("HEALTHY_REBUILD", XbrlBuildStatus.BUILT)
+    ]
+    assert run3.deferred == ("BAD_NEW",)
+
+    # An even newer filing re-promotes BAD_NEW back to NEW_FILING ahead of method rebuilds.
+    _write_company_state(
+        store,
+        CompanyState(
+            "HEALTHY_REBUILD",
+            XbrlBuildStatus.BUILT,
+            older_filing,
+            {},
+            method="legacy_method:v1",
+        ),
+    )
+    filed_by_symbol_next = {**filed_by_symbol, "BAD_NEW": filed_t.isoformat()}
+    newer_feed = _Feed((_Event(1, SecFormType.QUARTERLY_REPORT, filed_t),))
+    clock4 = _FakeClock(0.0)
+    client4 = _RecordingClient(ciks, filed_by_symbol_next, clock=clock4, seconds_per_build=10.0)
+    run4 = build_new_series(
+        cast(SecXbrlClient, client4),
+        store,
+        catalog,
+        newer_feed,
+        XbrlBuildOptions(max_runtime_seconds=5.0, clock=clock4),
+    )
+    assert [(b.instrument_id, b.status) for b in run4.builds] == [
+        ("BAD_NEW", XbrlBuildStatus.BUILT)
+    ]
+    assert run4.deferred == ("HEALTHY_REBUILD",)
+
+
+def test_instruments_rejects_bare_str_and_bytes(tmp_path: Path) -> None:
+    symbols = ["A", "L", "AAPL"]
+    ciks = {"A": 1, "L": 2, "AAPL": 3}
+    filed_by_symbol = {sym: "2025-02-10" for sym in symbols}
+    store, catalog = _make_store_and_catalog(tmp_path, symbols)
+    client = _RecordingClient(ciks, filed_by_symbol)
+
+    with pytest.raises(TypeError, match="instruments"):
+        XbrlBuildOptions(instruments="us_equity:AAPL")
+    with pytest.raises(TypeError, match="instruments"):
+        build_new_series(cast(SecXbrlClient, client), store, catalog, _Feed(), "us_equity:AAPL")
+    with pytest.raises(TypeError, match="instruments"):
+        XbrlBuildOptions(instruments=cast(list[str], b"AAPL"))
+    with pytest.raises(TypeError, match="instruments"):
+        build_new_series(
+            cast(SecXbrlClient, client), store, catalog, _Feed(), cast(list[str], b"AAPL")
+        )
+    assert client.built_order == []
+
+
+def test_instruments_normalizes_empty_and_non_empty_generators(tmp_path: Path) -> None:
+    symbols = ["AAA", "BBB"]
+    ciks = {"AAA": 1, "BBB": 2}
+    filed_by_symbol = {"AAA": "2025-02-10", "BBB": "2025-02-10"}
+    store, catalog = _make_store_and_catalog(tmp_path, symbols)
+    client = _RecordingClient(ciks, filed_by_symbol)
+
+    non_empty = build_new_series(
+        cast(SecXbrlClient, client),
+        store,
+        catalog,
+        _Feed(),
+        (sym for sym in ("AAA",)),
+    )
+    assert [b.instrument_id for b in non_empty.builds] == ["AAA"]
+    assert not _index_state_path(store).is_file()
+
+    empty: tuple[str, ...] = ()
+    empty_gen = build_new_series(
+        cast(SecXbrlClient, client),
+        store,
+        catalog,
+        _Feed(),
+        (sym for sym in empty),
+    )
+    assert [b.instrument_id for b in empty_gen.builds] == ["BBB"]
+    assert empty_gen.not_due == 1
+    assert _index_state_path(store).is_file()
