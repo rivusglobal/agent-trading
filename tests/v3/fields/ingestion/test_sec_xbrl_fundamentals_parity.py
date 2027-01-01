@@ -508,6 +508,324 @@ def test_class_of_stock_equal_economic_rights_sums_cover_and_rejects_voting_shel
     assert out_bad["EntityCommonStockSharesOutstanding"] == []
 
 
+def _class_xml(
+    cik: int,
+    period: tuple[str, str, str],
+    ni: float,
+    classes: list[tuple[str, int, int, float, int | None]],
+) -> bytes:
+    """Build a StatementClassOfStockAxis XBRL instance for ``(member, cover, basic, eps, dil)``."""
+    start, end, cover_date = period
+    cik_str = f"{cik:010d}"
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<xbrli:xbrl {_NS_DECL} xmlns:v="http://www.visa.com/20260930">',
+        '<xbrli:unit id="s"><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unit>',
+        '<xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>',
+        '<xbrli:unit id="e"><xbrli:divide>'
+        "<xbrli:unitNumerator><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unitNumerator>"
+        "<xbrli:unitDenominator><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unitDenominator>"
+        "</xbrli:divide></xbrli:unit>",
+        f'<xbrli:context id="undim"><xbrli:entity>'
+        f'<xbrli:identifier scheme="http://www.sec.gov/CIK">{cik_str}</xbrli:identifier>'
+        f"</xbrli:entity><xbrli:period><xbrli:startDate>{start}</xbrli:startDate>"
+        f"<xbrli:endDate>{end}</xbrli:endDate></xbrli:period></xbrli:context>",
+        f'<us-gaap:NetIncomeLoss contextRef="undim" unitRef="u">{ni:.0f}</us-gaap:NetIncomeLoss>',
+    ]
+    for idx, (member, cover, basic, eps, dil) in enumerate(classes):
+        parts.append(
+            f'<xbrli:context id="ci{idx}"><xbrli:entity>'
+            f'<xbrli:identifier scheme="http://www.sec.gov/CIK">{cik_str}</xbrli:identifier>'
+            '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">'
+            f"{member}</xbrldi:explicitMember></xbrli:segment></xbrli:entity>"
+            f"<xbrli:period><xbrli:instant>{cover_date}</xbrli:instant></xbrli:period>"
+            "</xbrli:context>"
+        )
+        parts.append(
+            f'<xbrli:context id="cd{idx}"><xbrli:entity>'
+            f'<xbrli:identifier scheme="http://www.sec.gov/CIK">{cik_str}</xbrli:identifier>'
+            '<xbrli:segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">'
+            f"{member}</xbrldi:explicitMember></xbrli:segment></xbrli:entity>"
+            f"<xbrli:period><xbrli:startDate>{start}</xbrli:startDate>"
+            f"<xbrli:endDate>{end}</xbrli:endDate></xbrli:period></xbrli:context>"
+        )
+        parts.append(
+            f'<dei:EntityCommonStockSharesOutstanding contextRef="ci{idx}" unitRef="s">'
+            f"{cover}</dei:EntityCommonStockSharesOutstanding>"
+        )
+        if basic > 0:
+            parts.append(
+                f'<us-gaap:WeightedAverageNumberOfSharesOutstandingBasic contextRef="cd{idx}" '
+                f'unitRef="s">{basic}</us-gaap:WeightedAverageNumberOfSharesOutstandingBasic>'
+            )
+        if eps != 0.0:
+            parts.append(
+                f'<us-gaap:EarningsPerShareDiluted contextRef="cd{idx}" unitRef="e">'
+                f"{eps}</us-gaap:EarningsPerShareDiluted>"
+            )
+        if dil is not None:
+            parts.append(
+                f'<us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding contextRef="cd{idx}" '
+                f'unitRef="s">{dil}</us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding>'
+            )
+    parts.append("</xbrli:xbrl>")
+    return "".join(parts).encode("utf-8")
+
+
+def test_class_of_stock_dividend_tier_one_to_one_uses_plain_sum_hsy_and_tsn() -> None:
+    """1:1 convertible classes with ~0.90-0.95 dividend-tier EPS ratios sum 1:1 (HSY & TSN)."""
+    # HSY Q3 2026: Common gets +10% dividend over 1:1 Class B (EPS ratio ~0.934).
+    hsy_filing = FilingDescriptor(
+        cik=47111, form="10-Q", filing_date="2026-10-29", accession_number="acc-hsy"
+    )
+    hsy_xml = _class_xml(
+        47111,
+        ("2026-06-29", "2026-09-27", "2026-10-26"),
+        568_450_000.0,
+        [
+            ("us-gaap:CommonStockMember", 146_366_875, 146_366_875, 2.88, 201_100_000),
+            ("us-gaap:CommonClassBMember", 54_613_514, 54_613_514, 2.69, None),
+        ],
+    )
+    hsy = extract_class_of_stock_filing_facts(
+        hsy_xml, filing=hsy_filing, instrument_id="us_equity:HSY"
+    )
+    assert hsy["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(200_980_389.0)
+    assert hsy["WeightedAverageNumberOfDilutedSharesOutstanding"][0]["val"] == pytest.approx(
+        201_100_000.0
+    )
+    assert hsy["EarningsPerShareDiluted"][0]["val"] == pytest.approx(2.88)
+
+    # TSN FY26: Class B dividend capped at 90% of Class A (EPS ratio ~0.901), with extra RSUs.
+    tsn_filing = FilingDescriptor(
+        cik=100493, form="10-K", filing_date="2026-11-16", accession_number="acc-tsn"
+    )
+    tsn_xml = _class_xml(
+        100493,
+        ("2025-09-28", "2026-10-03", "2026-10-31"),
+        432_100_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 274_521_161, 274_521_161, 1.28, 354_000_000),
+            ("us-gaap:CommonClassBMember", 70_009_005, 70_009_005, 1.153, None),
+        ],
+    )
+    tsn = extract_class_of_stock_filing_facts(
+        tsn_xml, filing=tsn_filing, instrument_id="us_equity:TSN"
+    )
+    assert tsn["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(344_530_166.0)
+    assert tsn["WeightedAverageNumberOfDilutedSharesOutstanding"][0]["val"] == pytest.approx(
+        354_000_000.0
+    )
+    assert tsn["EarningsPerShareDiluted"][0]["val"] == pytest.approx(1.28)
+
+
+def test_class_of_stock_if_converted_infers_erie_2400_to_1_and_blocks_rsu_trap() -> None:
+    """ERIE Class B converts 2,400:1 via if-converted diluted shares; small RSUs never invent."""
+    erie_filing = FilingDescriptor(
+        cik=922621, form="10-Q", filing_date="2026-10-29", accession_number="acc-erie"
+    )
+    erie_xml = _class_xml(
+        922621,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        181_989_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 46_189_068, 46_189_049, 3.48, 52_300_931),
+            ("us-gaap:CommonClassBMember", 2_542, 2_542, 586.0, 2_542),
+        ],
+    )
+    erie = extract_class_of_stock_filing_facts(
+        erie_xml, filing=erie_filing, instrument_id="us_equity:ERIE"
+    )
+    assert erie["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(52_289_868.0)
+    assert erie["WeightedAverageNumberOfDilutedSharesOutstanding"][0]["val"] == pytest.approx(
+        52_300_931.0
+    )
+    assert erie["EarningsPerShareDiluted"][0]["val"] == pytest.approx(3.48)
+
+    # Adversarial RSU trap: tiny Class B count with dividend-tier EPS and 0.5% Class A RSUs
+    # must stay 1:1 (never infer a phantom 500:1 conversion rate from RSUs).
+    trap_xml = _class_xml(
+        999001,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        200_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 100_000_000, 100_000_000, 2.00, 100_500_000),
+            ("us-gaap:CommonClassBMember", 1_000, 1_000, 1.84, None),
+        ],
+    )
+    trap = extract_class_of_stock_filing_facts(
+        trap_xml,
+        filing=FilingDescriptor(
+            cik=999001, form="10-Q", filing_date="2026-10-29", accession_number="acc-trap"
+        ),
+        instrument_id="us_equity:TRAP",
+    )
+    assert trap["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(100_001_000.0)
+
+
+def test_class_of_stock_visa_preserves_dynamic_non_integer_rates_and_diluted_shares() -> None:
+    """Visa B-1 (~1.5475), B-2 (~1.5075), and C (4.0) stay exact and diluted shares emit."""
+    visa_filing = FilingDescriptor(
+        cik=1403161, form="10-K", filing_date="2026-11-05", accession_number="acc-visa"
+    )
+    expected_cover = 1_724_473_215.0 + 2_180_148.0 * 1.5475 + 486_669.0 * 1.5075 + 9_080_220.0 * 4.0
+    expected_equiv = (
+        1_689_000_000.0 + 4_000_000.0 * 1.5475 + 73_000_000.0 * 1.5075 + 9_080_220.0 * 4.0
+    )
+    ni = expected_equiv * 12.32
+    visa_xml = _class_xml(
+        1403161,
+        ("2025-10-01", "2026-09-30", "2026-10-29"),
+        ni,
+        [
+            ("us-gaap:CommonClassAMember", 1_724_473_215, 1_689_000_000, 12.32, 1_845_000_000),
+            ("v:CommonClassB1Member", 2_180_148, 4_000_000, 12.32 * 1.5475, None),
+            ("v:CommonClassB2Member", 486_669, 73_000_000, 12.32 * 1.5075, None),
+            ("us-gaap:CommonClassCMember", 9_080_220, 9_080_220, 12.32 * 4.0, None),
+        ],
+    )
+    visa = extract_class_of_stock_filing_facts(
+        visa_xml, filing=visa_filing, instrument_id="us_equity:V"
+    )
+    assert visa["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(
+        expected_cover, rel=1e-6
+    )
+    assert visa["WeightedAverageNumberOfDilutedSharesOutstanding"][0]["val"] == pytest.approx(
+        1_845_000_000.0
+    )
+    assert visa["EarningsPerShareDiluted"][0]["val"] == pytest.approx(12.32)
+
+
+def test_class_of_stock_ares_and_stz_cover_shares_remain_exact() -> None:
+    """ARES (4 classes, plain sum) and STZ (single-class cover sum) stay exact."""
+    ares_xml = _class_xml(
+        1176948,
+        ("2026-07-01", "2026-09-30", "2026-11-02"),
+        120_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 224_138_030, 0, 0.0, None),
+            ("us-gaap:NonvotingCommonStockMember", 3_489_911, 0, 0.0, None),
+            ("us-gaap:CommonClassBMember", 1_000, 0, 0.0, None),
+            ("us-gaap:CommonClassCMember", 102_689_992, 0, 0.0, None),
+        ],
+    )
+    ares = extract_class_of_stock_filing_facts(
+        ares_xml,
+        filing=FilingDescriptor(
+            cik=1176948, form="10-Q", filing_date="2026-11-06", accession_number="acc-ares"
+        ),
+        instrument_id="us_equity:ARES",
+    )
+    assert ares["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(330_318_933.0)
+
+    stz_xml = _class_xml(
+        16918,
+        ("2026-06-01", "2026-08-31", "2026-09-30"),
+        500_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 169_224_220, 170_601_000, 2.93, 170_601_000),
+        ],
+    )
+    stz = extract_class_of_stock_filing_facts(
+        stz_xml,
+        filing=FilingDescriptor(
+            cik=16918, form="10-Q", filing_date="2026-10-07", accession_number="acc-stz"
+        ),
+        instrument_id="us_equity:STZ",
+    )
+    assert stz["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(169_224_220.0)
+    assert stz["WeightedAverageNumberOfDilutedSharesOutstanding"][0]["val"] == pytest.approx(
+        170_601_000.0
+    )
+
+
+def test_class_of_stock_refuses_loss_year_inference_sub_unit_negative_and_overflow() -> None:
+    """Guardrails: no <1.0 or loss-year inference, no negative weights, no EPS overflow."""
+    filing = FilingDescriptor(
+        cik=999002, form="10-Q", filing_date="2026-10-29", accession_number="acc-guard"
+    )
+    # 1) Sub-unit implied conversion (0.5) with eps_ratio=2.0 must NOT emit 0.5 weight.
+    sub_unit_xml = _class_xml(
+        999002,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        105_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 100_000_000, 100_000_000, 1.00, 105_000_000),
+            ("us-gaap:CommonClassBMember", 10_000_000, 10_000_000, 2.00, None),
+        ],
+    )
+    sub_unit = extract_class_of_stock_filing_facts(
+        sub_unit_xml, filing=filing, instrument_id="us_equity:SUB"
+    )
+    assert sub_unit["EarningsPerShareDiluted"] == []
+    assert sub_unit["WeightedAverageNumberOfDilutedSharesOutstanding"] == []
+
+    # 2) Loss year (both EPS negative) must NOT infer a >1.0 conversion ratio from dil_target.
+    loss_xml = _class_xml(
+        999002,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        -300_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 100_000_000, 100_000_000, -2.00, 150_000_000),
+            ("us-gaap:CommonClassBMember", 10_000_000, 10_000_000, -4.00, None),
+        ],
+    )
+    loss_out = extract_class_of_stock_filing_facts(
+        loss_xml, filing=filing, instrument_id="us_equity:LOSS"
+    )
+    assert loss_out["WeightedAverageNumberOfDilutedSharesOutstanding"] == []
+
+    # 3) Opposite-sign EPS must fail closed (never subtract Class B shares from Class A).
+    opp_xml = _class_xml(
+        999002,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        -180_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 100_000_000, 100_000_000, -2.00, None),
+            ("us-gaap:CommonClassBMember", 10_000_000, 10_000_000, 2.00, None),
+        ],
+    )
+    opp_out = extract_class_of_stock_filing_facts(
+        opp_xml, filing=filing, instrument_id="us_equity:OPP"
+    )
+    assert opp_out["EarningsPerShareDiluted"] == []
+    assert opp_out["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(110_000_000.0)
+
+    # 4) Extreme finite EPS (overflows ratio to inf) must fail closed without OverflowError.
+    ovf_xml = _class_xml(
+        999002,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        11_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 100_000_000, 100_000_000, 0.10, None),
+            ("us-gaap:CommonClassBMember", 10_000_000, 10_000_000, 1e308, None),
+        ],
+    )
+    ovf_out = extract_class_of_stock_filing_facts(
+        ovf_xml, filing=filing, instrument_id="us_equity:OVF"
+    )
+    assert ovf_out["EarningsPerShareDiluted"] == []
+
+    # 5) Mixed 3-class: A=1.0, dividend-tier B=0.93 (->1.0), and unequal C=4.0 (->4.0).
+    mixed_xml = _class_xml(
+        999002,
+        ("2026-07-01", "2026-09-30", "2026-10-23"),
+        280_000_000.0,
+        [
+            ("us-gaap:CommonClassAMember", 90_000_000, 90_000_000, 2.00, 141_000_000),
+            ("us-gaap:CommonClassBMember", 10_000_000, 10_000_000, 1.86, None),
+            ("us-gaap:CommonClassCMember", 10_000_000, 10_000_000, 8.00, None),
+        ],
+    )
+    mixed_out = extract_class_of_stock_filing_facts(
+        mixed_xml, filing=filing, instrument_id="us_equity:MIX"
+    )
+    assert mixed_out["EntityCommonStockSharesOutstanding"][0]["val"] == pytest.approx(140_000_000.0)
+    assert mixed_out["WeightedAverageNumberOfDilutedSharesOutstanding"][0]["val"] == pytest.approx(
+        141_000_000.0
+    )
+
+
 def test_zero_dilution_basic_eps_fallback_refuses_diluted_company() -> None:
     accn = "acc-dil"
     raw = {

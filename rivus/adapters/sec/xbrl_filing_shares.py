@@ -107,6 +107,14 @@ _CLASS_SUM_SANITY_TOL = 0.05
 _CLASS_COVER_BAND_LOW = 0.75
 _CLASS_COVER_BAND_HIGH = 1.25
 _CLASS_MIN_EPS_FOR_RECON = 0.10
+# Symmetric band around 1.0 treating dividend-tier EPS differences on 1:1 convertible classes
+# (e.g. 90% dividend cap or 10% higher common dividend) as 1:1 rather than unequal conversion.
+_CLASS_DIVIDEND_TIER_LOW = 0.85
+_CLASS_DIVIDEND_TIER_HIGH = 1.0 / _CLASS_DIVIDEND_TIER_LOW
+_CLASS_SNAP_REL_TOL = 0.002
+_CLASS_CONVERSION_SNAP_TOL = 0.01
+_CLASS_IF_CONVERTED_MIN_JUMP = 0.05
+_CLASS_IF_CONVERTED_MIN_EPS_RATIO = 2.0
 
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
@@ -1088,16 +1096,110 @@ def _parse_class_instance_xml(
 
 
 def _snap_class_ratio(raw_ratio: float) -> float:
+    if not math.isfinite(raw_ratio) or raw_ratio <= 0.0:
+        return raw_ratio
     if raw_ratio >= 1.0:
-        snapped = round(raw_ratio * 2.0) / 2.0
-        if snapped >= 1.0 and abs(raw_ratio - snapped) / snapped <= 0.01:
-            return snapped
-    elif raw_ratio > 0.0:
+        scaled = raw_ratio * 2.0
+        if math.isfinite(scaled):
+            snapped = round(scaled) / 2.0
+            if snapped >= 1.0 and abs(raw_ratio - snapped) / snapped <= _CLASS_SNAP_REL_TOL:
+                return snapped
+    else:
         inv = 1.0 / raw_ratio
-        snapped_inv = round(inv * 2.0) / 2.0
-        if snapped_inv >= 1.0 and abs(inv - snapped_inv) / snapped_inv <= 0.01:
-            return 1.0 / snapped_inv
+        scaled_inv = inv * 2.0
+        if math.isfinite(scaled_inv):
+            snapped_inv = round(scaled_inv) / 2.0
+            if snapped_inv >= 1.0 and abs(inv - snapped_inv) / snapped_inv <= _CLASS_SNAP_REL_TOL:
+                return 1.0 / snapped_inv
     return raw_ratio
+
+
+def _snap_conversion_ratio(raw_ratio: float) -> float | None:
+    """Snap an if-converted share ratio (>= 1.0) within 1% of a clean multiple."""
+    if not math.isfinite(raw_ratio) or raw_ratio < 1.0:
+        return None
+    if raw_ratio < 50.0:
+        step = 1.0
+    elif raw_ratio < 500.0:
+        step = 10.0
+    elif raw_ratio < 5000.0:
+        step = 100.0
+    else:
+        step = 1000.0
+    scaled = raw_ratio / step
+    if not math.isfinite(scaled):
+        return None
+    snapped = round(scaled) * step
+    if snapped >= 1.0 and abs(raw_ratio - snapped) / snapped <= _CLASS_CONVERSION_SNAP_TOL:
+        return snapped
+    return None
+
+
+def _diluted_shares_for_member(
+    span_shares: Mapping[str, Mapping[str, list[_ShareSample]]],
+    member: str,
+) -> tuple[str, float] | None:
+    for dil_tag in (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
+    ):
+        samples = span_shares.get(dil_tag, {}).get(member)
+        if samples and (dval := _consistent_value(samples)) is not None and dval > 0.0:
+            return dil_tag, dval
+    return None
+
+
+def _resolve_if_converted_span(
+    context: tuple[
+        Mapping[str, Mapping[str, list[_ShareSample]]],
+        Mapping[str, float],
+        Mapping[str, float],
+    ],
+    target_and_eps: tuple[str, str, float],
+    ni: float | None,
+) -> tuple[dict[str, float], dict[str, float]] | None:
+    """Infer a 2-class conversion rate when ``diluted_shares`` proves ASC 260 if-converted."""
+    span_shares, basic_by_mem, eps_by_mem = context
+    target_mem, eps_tag_used, target_eps = target_and_eps
+    if eps_tag_used not in ("EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted"):
+        return None
+    common_mems = set(basic_by_mem) & set(eps_by_mem)
+    if len(common_mems) != 2 or target_mem not in common_mems:
+        return None
+    dil_info = _diluted_shares_for_member(span_shares, target_mem)
+    if dil_info is None:
+        return None
+    dil_tag, dil_target = dil_info
+    if not _reconciles_ni(ni, target_eps, dil_target, _CLASS_RECONCILE_TOL):
+        return None
+    other_mem = next(m for m in common_mems if m != target_mem)
+    basic_target = basic_by_mem[target_mem]
+    basic_other = basic_by_mem[other_mem]
+    if basic_target <= 0.0 or basic_other <= 0.0:
+        return None
+    if (dil_target - basic_target) < _CLASS_IF_CONVERTED_MIN_JUMP * basic_target:
+        return None
+    conv_ratio = _snap_conversion_ratio((dil_target - basic_target) / basic_other)
+    if conv_ratio is None:
+        return None
+    other_eps = eps_by_mem[other_mem]
+    if target_eps <= 0.0 or other_eps <= 0.0:
+        return None
+    eps_ratio = other_eps / target_eps
+    if not math.isfinite(eps_ratio):
+        return None
+    if conv_ratio == 1.0:
+        if not (_CLASS_DIVIDEND_TIER_LOW <= eps_ratio <= _CLASS_DIVIDEND_TIER_HIGH):
+            return None
+    elif eps_ratio < _CLASS_IF_CONVERTED_MIN_EPS_RATIO:
+        return None
+    equiv_shares = basic_target + basic_other * conv_ratio
+    out: dict[str, float] = {
+        "WeightedAverageNumberOfSharesOutstandingBasic": equiv_shares,
+        dil_tag: dil_target,
+        eps_tag_used: target_eps,
+    }
+    return out, {target_mem: 1.0, other_mem: conv_ratio}
 
 
 def _pick_target_member(members: Iterable[str], target_class: str | None) -> str | None:
@@ -1259,6 +1361,48 @@ def _resolve_equal_rights_span(
     return out
 
 
+def _resolve_unequal_per_class_span(
+    context: tuple[
+        Mapping[str, Mapping[str, list[_ShareSample]]],
+        Mapping[str, float],
+        Mapping[str, float],
+    ],
+    target_and_eps: tuple[str, str, float],
+    ni: float | None,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Resolve unequal-rights per-class shares/EPS, keeping dividend-tier ratios at 1:1."""
+    span_shares, basic_by_mem, eps_by_mem = context
+    target_mem, eps_tag_used, target_eps = target_and_eps
+    common_mems = set(basic_by_mem) & set(eps_by_mem)
+    member_ratios: dict[str, float] = {}
+    all_unit_ratio = True
+    for mem in common_mems:
+        if mem == target_mem:
+            member_ratios[mem] = 1.0
+            continue
+        raw_ratio = eps_by_mem[mem] / target_eps
+        if not math.isfinite(raw_ratio) or raw_ratio < 0.0:
+            return {}, {}
+        if _CLASS_DIVIDEND_TIER_LOW <= raw_ratio <= _CLASS_DIVIDEND_TIER_HIGH:
+            member_ratios[mem] = 1.0
+        else:
+            member_ratios[mem] = _snap_class_ratio(raw_ratio)
+            all_unit_ratio = False
+    equiv_shares = sum(basic_by_mem[m] * member_ratios[m] for m in common_mems)
+    tol = _CLASS_SUM_SANITY_TOL if all_unit_ratio else _CLASS_RECONCILE_TOL
+    if not _reconciles_ni(ni, target_eps, equiv_shares, tol):
+        return {}, {}
+    out: dict[str, float] = {
+        "WeightedAverageNumberOfSharesOutstandingBasic": equiv_shares,
+        eps_tag_used: target_eps,
+    }
+    if eps_tag_used in ("EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted"):
+        dil_info = _diluted_shares_for_member(span_shares, target_mem)
+        if dil_info is not None and _reconciles_ni(ni, target_eps, dil_info[1], tol):
+            out[dil_info[0]] = dil_info[1]
+    return out, member_ratios
+
+
 def _resolve_span_per_class(
     span_shares: Mapping[str, Mapping[str, list[_ShareSample]]],
     span_eps: Mapping[str, Mapping[str, list[_ShareSample]]],
@@ -1308,15 +1452,12 @@ def _resolve_span_per_class(
     common_mems = set(basic_by_mem) & set(eps_by_mem)
     if abs(target_eps) < _CLASS_MIN_EPS_FOR_RECON or not common_mems:
         return {}, {}
-    equiv_shares = sum(basic_by_mem[m] * (eps_by_mem[m] / target_eps) for m in common_mems)
-    if not _reconciles_ni(ni, target_eps, equiv_shares, _CLASS_RECONCILE_TOL):
-        return {}, {}
-    out = {
-        "WeightedAverageNumberOfSharesOutstandingBasic": equiv_shares,
-        eps_tag_used: target_eps,
-    }
-    member_ratios = {mem: _snap_class_ratio(eps_by_mem[mem] / target_eps) for mem in common_mems}
-    return out, member_ratios
+
+    context = (span_shares, basic_by_mem, eps_by_mem)
+    target_and_eps = (target_mem, eps_tag_used, target_eps)
+    if (if_conv := _resolve_if_converted_span(context, target_and_eps, ni)) is not None:
+        return if_conv
+    return _resolve_unequal_per_class_span(context, target_and_eps, ni)
 
 
 def _resolve_cover_instant(
