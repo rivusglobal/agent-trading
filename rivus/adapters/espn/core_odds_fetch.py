@@ -24,7 +24,11 @@ from rivus.adapters.espn.constant import (
 from rivus.adapters.espn.errors import EspnCoreOddsFetchError
 from rivus.adapters.espn.market_data.event_id import is_valid_espn_event_id
 from rivus.adapters.espn.types import EspnCoreOddsPayload
-from rivus.adapters.local.http import create_stateless_http_session
+from rivus.adapters.local.http import (
+    PooledGetRequest,
+    create_stateless_http_session,
+    pooled_http_get_stream,
+)
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.errors.code import stored_class_name
 from rivus.core.market_data.http_pool import BoundedClientLeasePool
@@ -64,17 +68,16 @@ def _pooled_get(url: str) -> Iterator[requests.Response]:
         ) as response:
             yield response
         return
-    with _HTTP_SESSION_POOL.borrow() as session:
-        with closing(
-            session.get(
-                url,
-                headers=headers,
-                timeout=ESPN_CORE_ODDS_HTTP_TIMEOUT_SECONDS,
-                allow_redirects=False,
-                stream=True,
-            )
-        ) as response:
-            yield response
+    with pooled_http_get_stream(
+        _HTTP_SESSION_POOL,
+        PooledGetRequest(
+            url=url,
+            headers=headers,
+            timeout=ESPN_CORE_ODDS_HTTP_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        ),
+    ) as response:
+        yield response
 
 
 def fetch_espn_core_odds(

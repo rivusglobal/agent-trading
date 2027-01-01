@@ -21,7 +21,11 @@ from urllib.parse import urlencode, urlsplit
 import requests
 import urllib3.exceptions
 
-from rivus.adapters.local.http import create_stateless_http_session
+from rivus.adapters.local.http import (
+    PooledGetRequest,
+    create_stateless_http_session,
+    pooled_http_get_stream,
+)
 from rivus.adapters.polymarket.game_markets.constant import FETCH_ALLOWED_HOSTS
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.infra.storage.json_value import JsonValue
@@ -78,18 +82,17 @@ def _pooled_get(
         ) as response:
             yield response
         return
-    with _HTTP_SESSION_POOL.borrow() as session:
-        with closing(
-            session.get(
-                url,
-                params=param_list,
-                headers=headers,
-                timeout=FETCH_HTTP_TIMEOUT_SECONDS,
-                allow_redirects=False,
-                stream=True,
-            )
-        ) as response:
-            yield response
+    with pooled_http_get_stream(
+        _HTTP_SESSION_POOL,
+        PooledGetRequest(
+            url=url,
+            params=param_list,
+            headers=headers,
+            timeout=FETCH_HTTP_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        ),
+    ) as response:
+        yield response
 
 
 def bounded_json_get(

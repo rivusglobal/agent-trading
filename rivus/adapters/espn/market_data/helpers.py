@@ -17,7 +17,11 @@ from rivus.adapters.espn.market_data.constant import (
     ESPN_NBA_SUMMARY_URL,
     RealTimeSource,
 )
-from rivus.adapters.local.http import create_stateless_http_session
+from rivus.adapters.local.http import (
+    PooledGetRequest,
+    create_stateless_http_session,
+    pooled_http_get,
+)
 from rivus.core.infra.failures.caught_exception_log import log_caught_exception
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.http_pool import BoundedClientLeasePool
@@ -68,10 +72,9 @@ def _espn_get(
         if params is None:
             return _SESSION.get(url, timeout=timeout)
         return _SESSION.get(url, params=params, timeout=timeout)
-    with _HTTP_SESSION_POOL.borrow() as session:
-        if params is None:
-            return session.get(url, timeout=timeout)
-        return session.get(url, params=params, timeout=timeout)
+    return pooled_http_get(
+        _HTTP_SESSION_POOL, PooledGetRequest(url=url, params=params, timeout=timeout)
+    )
 
 
 # Registry mapping NBA game_id → ESPN event ID.

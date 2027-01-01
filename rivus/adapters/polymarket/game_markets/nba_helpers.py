@@ -12,7 +12,11 @@ from typing import Mapping
 import requests
 
 from rivus.adapters.espn.nba_game_event_resolver import resolve_game_event
-from rivus.adapters.local.http import create_stateless_http_session
+from rivus.adapters.local.http import (
+    PooledGetRequest,
+    create_stateless_http_session,
+    pooled_http_get,
+)
 from rivus.adapters.polymarket.game_markets.nba_errors import NbaMarketUnmappableError
 from rivus.adapters.polymarket.game_markets.nba_teams import match_tricode
 from rivus.core.infra.process.state import register_process_cache
@@ -51,8 +55,9 @@ register_process_cache(
 def _session_get(url: str, params: dict | None = None, timeout: int = 30) -> requests.Response:
     if _SESSION is not _DEFAULT_SESSION or _SESSION.get != _DEFAULT_SESSION_GET:
         return _SESSION.get(url, params=params, timeout=timeout)
-    with _HTTP_SESSION_POOL.borrow() as session:
-        return session.get(url, params=params, timeout=timeout)
+    return pooled_http_get(
+        _HTTP_SESSION_POOL, PooledGetRequest(url=url, params=params, timeout=timeout)
+    )
 
 
 CONDITION_ID_PATTERN = r"0x[0-9a-fA-F]{64}"
