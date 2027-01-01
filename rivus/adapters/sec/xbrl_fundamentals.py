@@ -13,7 +13,8 @@ and ``submissions`` documents:
 Every emitted :class:`SecFundamentalPeriod` carries both ``fiscal_period_end`` (so fiscal
 years ending in any month are labelled accurately) and ``filing_date`` / UTC ``accepted_at``
 (strict point-in-time availability). Values that are absent or cannot be verified stay
-``None`` (never ``0.0``).
+``None``; ``dividends_per_share`` is ``0.0`` only when a full-year or TTM cash-flow statement
+is present and no non-zero dividend fact appears in the window.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
@@ -447,6 +448,32 @@ _DIVIDENDS_PS_TAGS: tuple[str, ...] = (
     "CommonStockDividendsPerShareDeclared",
     "CommonStockDividendsPerShareCashPaid",
 )
+# Strictly common-stock cash dividend USD totals (safe to divide by common diluted shares).
+_COMMON_DIVIDENDS_USD_TAGS: tuple[str, ...] = (
+    "PaymentsOfDividendsCommonStock",
+    "DividendsCommonStockCash",
+    "DividendsCommonStock",
+)
+# Total cash dividends USD (usable only when no preferred or minority dividend tag is positive).
+_TOTAL_DIVIDENDS_USD_TAGS: tuple[str, ...] = (
+    "PaymentsOfDividends",
+    "DividendsCash",
+    "Dividends",
+)
+_NON_COMMON_DIVIDENDS_USD_TAGS: tuple[str, ...] = (
+    "DividendsPreferredStock",
+    "DividendsPreferredStockCash",
+    "PaymentsOfDividendsPreferredStockAndPreferenceStock",
+    "PreferredStockDividendsAndOtherAdjustments",
+    "PreferredStockDividendsIncomeStatementImpact",
+    "PaymentsOfDividendsMinorityInterest",
+)
+_ALL_DIVIDENDS_USD_TAGS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (*_COMMON_DIVIDENDS_USD_TAGS, *_TOTAL_DIVIDENDS_USD_TAGS, *_NON_COMMON_DIVIDENDS_USD_TAGS)
+    )
+)
+_DIVIDEND_INSTANT_MARKER_KEY = "__dividend_instant_nonzero__"
 
 # Instant (balance-sheet) tags.
 _CURRENT_ASSETS_TAGS: tuple[str, ...] = ("AssetsCurrent",)
@@ -523,6 +550,7 @@ _FLOW_USD_TAGS: tuple[str, ...] = tuple(
             *_INTEREST_COST_TAGS,
             *_CFO_TAGS,
             *_CAPEX_TAGS,
+            *_ALL_DIVIDENDS_USD_TAGS,
             _EXCISE_TAG,
         )
     )
@@ -625,6 +653,9 @@ _DIVIDEND_RATE_CORRUPTION_RATIO = 0.85
 _DIVIDEND_RATE_SINGLE_QUARTER_MAX_RATIO = 1.35
 _DIVIDEND_RATE_QUARTER_SPREAD_MAX = 1.5
 _DIVIDEND_MIN_QUARTERS_FOR_RATE_CHECK = 2
+_DIVIDEND_ANNUAL_WINDOW_DAYS = 380
+_DIVIDEND_QUARTER_WINDOW_DAYS = 105
+_LOSS_YEAR_SHARES_DIVERGENCE_TOL = 0.10
 _QUARTERS_IN_YEAR = 4
 # Short-term debt sum tolerance when deciding whether DebtCurrent covers the components.
 _DEBT_CURRENT_COVERAGE_TOLERANCE = 0.98
@@ -663,6 +694,7 @@ class _ExtractionContext:
     instrument_id: str
     acceptance_by_accn: Mapping[str, datetime]
     splits: tuple[SecSplitEvent, ...] = ()
+    dividend_presence_facts: Mapping[str, list[SecFactEntry]] | None = None
 
 
 @dataclass(frozen=True)
@@ -690,6 +722,31 @@ class FundamentalHolderFacts:
     facts: dict[str, list[SecFactEntry]] | None
     acceptance_by_accn: Mapping[str, datetime]
     company_metadata: SecCompanyMetadata | None = None
+
+
+def _extract_nonzero_instant_dividends(
+    us_gaap: Mapping[str, object],
+) -> list[SecFactEntry]:
+    instant_divs: list[SecFactEntry] = []
+    for tag, unit_key in (
+        *((t, "USD/shares") for t in _DIVIDENDS_PS_TAGS),
+        *((t, "USD") for t in _ALL_DIVIDENDS_USD_TAGS),
+    ):
+        node = us_gaap.get(tag)
+        if not isinstance(node, Mapping):
+            continue
+        units = node.get("units")
+        if not isinstance(units, Mapping):
+            continue
+        for entry in units.get(unit_key, ()):
+            if entry.get("form") not in _ACCEPTED_FORMS or "start" in entry:
+                continue
+            val = entry.get("val")
+            if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                continue
+            if float(val) != 0.0 and entry["end"] <= entry["filed"]:
+                instant_divs.append(entry)
+    return instant_divs
 
 
 def extract_raw_fundamental_facts(companyfacts: SecCompanyFacts) -> dict[str, list[SecFactEntry]]:
@@ -724,6 +781,10 @@ def extract_raw_fundamental_facts(companyfacts: SecCompanyFacts) -> dict[str, li
         and isinstance(e.get("val"), (int, float))
         and math.isfinite(float(e["val"]))
     ]
+    # Track non-zero instant-dated dividend facts (e.g. DIS payment-date DPS) so confirm_zero
+    # never mistakes an instant-only payer for a non-payer after flow filtering drops them.
+    if instant_divs := _extract_nonzero_instant_dividends(us_gaap):
+        facts[_DIVIDEND_INSTANT_MARKER_KEY] = instant_divs
     return facts
 
 
@@ -907,6 +968,8 @@ def finalize_fundamental_facts(
         f"{tag}{_RESTATED_SUFFIX}": es for tag, es in _largest_net_revenue_only(quarters).items()
     }
     finalized[_COVER_SHARES_TAG] = cover
+    if instant_divs := raw_facts.get(_DIVIDEND_INSTANT_MARKER_KEY):
+        finalized[_DIVIDEND_INSTANT_MARKER_KEY] = instant_divs
     return finalized
 
 
@@ -1925,6 +1988,166 @@ def _to_stamped(total: SecTrailingTotal | None) -> _StampedValue | None:
     return _StampedValue(total.value, total.filed, total.accepted_at)
 
 
+@dataclass(frozen=True)
+class _DividendWindow:
+    period_end: str
+    window_days: int
+    confirm_zero: bool
+
+
+def _has_nonzero_dividend_in_window(
+    ctx: _ExtractionContext,
+    tags: tuple[str, ...],
+    period_end: str,
+    window_days: int,
+    *,
+    known_by: datetime | None = None,
+) -> bool:
+    presence = ctx.dividend_presence_facts if ctx.dividend_presence_facts is not None else ctx.facts
+    end_date = date.fromisoformat(period_end)
+    min_end = (end_date - timedelta(days=window_days)).isoformat()
+    max_end = (end_date + timedelta(days=_CALENDAR_DRIFT_DAYS)).isoformat()
+    for tag in tags:
+        for entry in presence.get(tag, ()):
+            if not (min_end < entry["end"] <= max_end):
+                continue
+            if float(entry["val"]) == 0.0:
+                continue
+            if (
+                known_by is not None
+                and _entry_accepted_at(entry, ctx.acceptance_by_accn) > known_by
+            ):
+                continue
+            return True
+    return False
+
+
+def _loss_year_shares_mismatch(
+    shares: _StampedValue,
+    net: _StampedValue | None,
+    eps: _StampedValue | None,
+    splits: tuple[SecSplitEvent, ...],
+) -> bool:
+    """Detect loss-year antidilutive/single-class diluted_shares diverging from net_profit / eps."""
+    if (
+        net is None
+        or eps is None
+        or net.value >= 0.0
+        or eps.value >= 0.0
+        or abs(eps.value) < _IMPLIED_SHARES_MIN_EPS
+    ):
+        return False
+    target_acc = max(shares.accepted_at, eps.accepted_at)
+    sh_adj = shares.value * _split_factor_between(shares.accepted_at, target_acc, splits)
+    imp_adj = (net.value / eps.value) * _split_factor_between(eps.accepted_at, target_acc, splits)
+    return sh_adj <= 0.0 or abs(imp_adj / sh_adj - 1.0) > _LOSS_YEAR_SHARES_DIVERGENCE_TOL
+
+
+def _effective_shares_stamped(
+    fields_map: Mapping[str, _StampedValue | None],
+    target_accepted_at: datetime,
+    splits: tuple[SecSplitEvent, ...],
+) -> _StampedValue | None:
+    shares = fields_map.get("diluted_shares")
+    net = fields_map.get("net_profit")
+    eps = fields_map.get("diluted_eps")
+    if shares is not None and shares.value > 0.0:
+        if _loss_year_shares_mismatch(shares, net, eps, splits):
+            return None
+        factor = _split_factor_between(shares.accepted_at, target_accepted_at, splits)
+        return _StampedValue(
+            shares.value * factor,
+            shares.filed,
+            max(shares.accepted_at, target_accepted_at),
+        )
+    if (
+        net is not None
+        and eps is not None
+        and abs(eps.value) >= _IMPLIED_SHARES_MIN_EPS
+        and (net.value > 0.0) == (eps.value > 0.0)
+    ):
+        factor = _split_factor_between(eps.accepted_at, target_accepted_at, splits)
+        return _StampedValue(
+            (net.value / eps.value) * factor,
+            max(net.filed, eps.filed),
+            max(net.accepted_at, eps.accepted_at, target_accepted_at),
+        )
+    return None
+
+
+def _dividends_ps_from_cash_usd(
+    ctx: _ExtractionContext,
+    fields_map: Mapping[str, _StampedValue | None],
+    div_usd: _StampedValue | None,
+    window: _DividendWindow,
+) -> _StampedValue | None:
+    if div_usd is not None and div_usd.value < 0.0:
+        return None
+    if div_usd is not None and div_usd.value > 0.0:
+        shares = _effective_shares_stamped(fields_map, div_usd.accepted_at, ctx.splits)
+        if shares is None or shares.value <= 0.0:
+            return None
+        return _StampedValue(
+            div_usd.value / shares.value,
+            max(div_usd.filed, shares.filed),
+            max(div_usd.accepted_at, shares.accepted_at),
+        )
+    if not window.confirm_zero:
+        return None
+    anchor = div_usd if div_usd is not None else fields_map.get("operating_cash_flow")
+    if anchor is None:
+        return None
+    all_presence_tags = (
+        *_DIVIDENDS_PS_TAGS,
+        *_ALL_DIVIDENDS_USD_TAGS,
+        _DIVIDEND_INSTANT_MARKER_KEY,
+    )
+    if _has_nonzero_dividend_in_window(
+        ctx,
+        all_presence_tags,
+        window.period_end,
+        window.window_days,
+        known_by=anchor.accepted_at,
+    ):
+        return None
+    return _StampedValue(0.0, anchor.filed, anchor.accepted_at)
+
+
+def _select_common_dividend_usd(
+    ctx: _ExtractionContext,
+    period_end: str,
+    window_days: int,
+    picker: Callable[[tuple[str, ...]], _StampedValue | None],
+) -> _StampedValue | None:
+    zero_candidate: _StampedValue | None = None
+    for tag in _COMMON_DIVIDENDS_USD_TAGS:
+        candidate = picker((tag,))
+        if candidate is None:
+            continue
+        if candidate.value != 0.0:
+            return candidate
+        if zero_candidate is None or candidate.accepted_at < zero_candidate.accepted_at:
+            zero_candidate = candidate
+    for tag in _TOTAL_DIVIDENDS_USD_TAGS:
+        total = picker((tag,))
+        if total is None:
+            continue
+        if total.value == 0.0:
+            if zero_candidate is None or total.accepted_at < zero_candidate.accepted_at:
+                zero_candidate = total
+            continue
+        if _has_nonzero_dividend_in_window(
+            ctx,
+            _NON_COMMON_DIVIDENDS_USD_TAGS,
+            period_end,
+            window_days,
+            known_by=total.accepted_at,
+        ):
+            return None
+        return total
+    return zero_candidate
+
+
 def _build_annual_periods(
     ctx: _ExtractionContext,
     period_end: str,
@@ -1943,6 +2166,19 @@ def _build_annual_periods(
         "capital_spending": _earliest_flow_for_span(ctx, _CAPEX_TAGS, period_end, yr),
         "dividends_per_share": _earliest_flow_for_span(ctx, _DIVIDENDS_PS_TAGS, period_end, yr),
     }
+    if fields_map["dividends_per_share"] is None:
+        div_usd = _select_common_dividend_usd(
+            ctx,
+            period_end,
+            _DIVIDEND_ANNUAL_WINDOW_DAYS,
+            lambda tags: _earliest_flow_for_span(ctx, tags, period_end, yr),
+        )
+        fields_map["dividends_per_share"] = _dividends_ps_from_cash_usd(
+            ctx,
+            fields_map,
+            div_usd,
+            _DividendWindow(period_end, _DIVIDEND_ANNUAL_WINDOW_DAYS, confirm_zero=True),
+        )
     # Require at least one 10-K annual flow so a comparative-only balance-sheet date isn't emitted.
     if not any(
         fields_map[k] is not None
@@ -1986,6 +2222,19 @@ def _build_quarterly_periods(
             ctx, _DIVIDENDS_PS_TAGS, period_end, form, per_share=True
         ),
     }
+    if fields_map["dividends_per_share"] is None:
+        div_usd = _select_common_dividend_usd(
+            ctx,
+            period_end,
+            _DIVIDEND_QUARTER_WINDOW_DAYS,
+            lambda tags: _quarterly_flow_for_period(ctx, tags, period_end, form),
+        )
+        fields_map["dividends_per_share"] = _dividends_ps_from_cash_usd(
+            ctx,
+            fields_map,
+            div_usd,
+            _DividendWindow(period_end, _DIVIDEND_QUARTER_WINDOW_DAYS, confirm_zero=False),
+        )
     cutoff = _period_original_acceptance(
         ctx.facts, period_end, ctx.acceptance_by_accn, required_form=form
     )
@@ -2029,6 +2278,19 @@ def _build_ttm_periods(
         "capital_spending": _to_stamped(capex_total),
         "dividends_per_share": _to_stamped(div_total),
     }
+    if fields_map["dividends_per_share"] is None:
+        div_usd = _select_common_dividend_usd(
+            ctx,
+            period_end,
+            _DIVIDEND_ANNUAL_WINDOW_DAYS,
+            lambda tags: _to_stamped(_ttm_outcome_for_period(facts, tags, period_end, acc)[0]),
+        )
+        fields_map["dividends_per_share"] = _dividends_ps_from_cash_usd(
+            ctx,
+            fields_map,
+            div_usd,
+            _DividendWindow(period_end, _DIVIDEND_ANNUAL_WINDOW_DAYS, confirm_zero=True),
+        )
     cutoff = _period_original_acceptance(facts, period_end, acc, required_form=form)
     meta = _PeriodMeta(ctx.instrument_id, FundamentalPeriodType.TTM, form, period_end)
     return _assemble_periods_with_backfill(
@@ -2142,7 +2404,13 @@ def extract_fundamental_periods(
             if start <= date.fromisoformat(e["end"]) <= end
         }
     )
-    ctx = _ExtractionContext(clean_facts, canonical_id, acceptance_by_accn, splits)
+    ctx = _ExtractionContext(
+        clean_facts,
+        canonical_id,
+        acceptance_by_accn,
+        splits,
+        dividend_presence_facts=facts,
+    )
     periods: list[SecFundamentalPeriod] = []
     for period_end in period_ends:
         form = _period_form_for_end(clean_facts, period_end, acceptance_by_accn)

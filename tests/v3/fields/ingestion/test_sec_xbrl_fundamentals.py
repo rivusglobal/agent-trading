@@ -937,6 +937,471 @@ def test_multiclass_eps_split_detection_and_dividend_rate_traps(tmp_path: Path) 
     assert amt_ttm_q3.dividends_per_share == pytest.approx(1.70 + 1.70 + 1.79 + 1.79)
 
 
+def test_cash_dividend_fallback_and_confirmed_zero_non_payers() -> None:
+    """Common-stock cash dividend fallback covers DIS, V, dual-class payers, and true non-payers."""
+    # DIS-style: instant-dated DPS (ignored/no double-count) + PaymentsOfDividendsCommonStock.
+    dis_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _flow("2024-09-29", "2025-09-27", 94_000e6, "2025-11-13", accn="k25"),
+                    _qflow("2025-09-28", "2026-03-28", 48_000e6, "2026-05-06", accn="q2"),
+                    _flow("2025-09-28", "2026-10-03", 98_000e6, "2026-11-17", accn="k26"),
+                ],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [
+                    _flow("2024-09-29", "2025-09-27", 1_811e6, "2025-11-13", accn="k25"),
+                    _flow("2025-09-28", "2026-10-03", 1_759e6, "2026-11-17", accn="k26"),
+                ],
+            ),
+            "CommonStockDividendsPerShareCashPaid": (
+                "USD/shares",
+                [
+                    _inst("2024-01-10", 0.30, "2024-02-07", accn="q1_24"),
+                    _inst("2024-01-31", 0.30, "2024-02-07", accn="q1_24"),
+                    _inst("2026-01-15", 0.75, "2026-11-17", accn="k26"),
+                    _inst("2026-07-22", 0.75, "2026-11-17", accn="k26"),
+                ],
+            ),
+            "PaymentsOfDividendsCommonStock": (
+                "USD",
+                [
+                    _flow("2024-09-29", "2025-09-27", 1_803e6, "2025-11-13", accn="k25"),
+                    _flow("2025-09-28", "2026-10-03", 2_634e6, "2026-11-17", accn="k26"),
+                ],
+            ),
+        }
+    )
+    dis_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(dis_cf), "DIS", date(2024, 1, 1), date(2027, 1, 1)
+    )
+    dis_fy26 = next(
+        p
+        for p in dis_periods
+        if p.period_type is FundamentalPeriodType.ANNUAL
+        and p.fiscal_period_end == date(2026, 10, 3)
+    )
+    assert dis_fy26.dividends_per_share == pytest.approx(2_634e6 / 1_759e6, rel=1e-4)
+
+    # Rate-tagged FY DPS ($0.67) dropped; DividendsCommonStock / filing-supplied EPS implied shares.
+    v_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _qflow("2025-10-01", "2025-12-31", 10_000e6, "2026-01-30", accn="q1"),
+                    _qflow("2026-01-01", "2026-03-31", 10_500e6, "2026-04-29", accn="q2"),
+                    _qflow("2026-04-01", "2026-06-30", 11_000e6, "2026-07-29", accn="q3"),
+                    _flow("2025-10-01", "2026-09-30", 45_000e6, "2026-11-05", accn="fy"),
+                ],
+            ),
+            "NetIncomeLoss": (
+                "USD",
+                [_flow("2025-10-01", "2026-09-30", 23_504e6, "2026-11-05", accn="fy")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2025-10-01", "2026-09-30", 12.32, "2026-11-05", accn="fy")],
+            ),
+            "CommonStockDividendsPerShareDeclared": (
+                "USD/shares",
+                [
+                    _qflow("2025-10-01", "2025-12-31", 0.67, "2026-01-30", accn="q1"),
+                    _qflow("2026-01-01", "2026-03-31", 0.67, "2026-04-29", accn="q2"),
+                    _qflow("2026-04-01", "2026-06-30", 0.67, "2026-07-29", accn="q3"),
+                    _flow("2025-10-01", "2026-09-30", 0.67, "2026-11-05", accn="fy"),
+                ],
+            ),
+            "DividendsCommonStock": (
+                "USD",
+                [_flow("2025-10-01", "2026-09-30", 5_100e6, "2026-11-05", accn="fy")],
+            ),
+        }
+    )
+    v_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(v_cf), "V", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    v_fy26 = next(p for p in v_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    assert v_fy26.dividends_per_share == pytest.approx(5_100e6 / (23_504e6 / 12.32), rel=1e-4)
+
+    # FOX-style: DividendsCommonStock ($243M) preferred over PaymentsOfDividends ($287M).
+    fox_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-07-01", "2026-06-30", 15_000e6, "2026-08-06", accn="k26")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-07-01", "2026-06-30", 439e6, "2026-08-06", accn="k26")],
+            ),
+            "DividendsCommonStock": (
+                "USD",
+                [_flow("2025-07-01", "2026-06-30", 243e6, "2026-08-06", accn="k26")],
+            ),
+            "PaymentsOfDividends": (
+                "USD",
+                [_flow("2025-07-01", "2026-06-30", 287e6, "2026-08-06", accn="k26")],
+            ),
+        }
+    )
+    fox_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(fox_cf), "FOX", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    fox_fy26 = next(p for p in fox_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    assert fox_fy26.dividends_per_share == pytest.approx(243e6 / 439e6, rel=1e-4)
+
+    # STZ-style: PaymentsOfDividendsCommonStock excludes PaymentsOfDividendsMinorityInterest.
+    stz_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-03-01", "2026-02-28", 10_000e6, "2026-04-22", accn="k26")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-03-01", "2026-02-28", 175.568e6, "2026-04-22", accn="k26")],
+            ),
+            "PaymentsOfDividendsCommonStock": (
+                "USD",
+                [_flow("2025-03-01", "2026-02-28", 715.7e6, "2026-04-22", accn="k26")],
+            ),
+            "PaymentsOfDividendsMinorityInterest": (
+                "USD",
+                [_flow("2025-03-01", "2026-02-28", 62.5e6, "2026-04-22", accn="k26")],
+            ),
+        }
+    )
+    stz_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(stz_cf), "STZ", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    stz_fy26 = next(p for p in stz_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    assert stz_fy26.dividends_per_share == pytest.approx(715.7e6 / 175.568e6, rel=1e-4)
+
+    # Bank/REIT preferred-dividend guard: refuse total PaymentsOfDividends when preferred > 0.
+    bank_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-15", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 12_000e6, "2026-02-15", accn="k25")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 2_000e6, "2026-02-15", accn="k25")],
+            ),
+            "PaymentsOfDividends": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 500e6, "2026-02-15", accn="k25")],
+            ),
+            "DividendsPreferredStock": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 200e6, "2026-02-15", accn="k25")],
+            ),
+        }
+    )
+    bank_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(bank_cf), "BNK", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    bank_fy25 = next(p for p in bank_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    assert bank_fy25.dividends_per_share is None
+
+    # Positive cash dividend without shares stays None (never 0.0).
+    no_shares_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-17", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 2_277e6, "2026-02-17", accn="k25")],
+            ),
+            "PaymentsOfDividendsCommonStock": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 1_085e6, "2026-02-17", accn="k25")],
+            ),
+        }
+    )
+    ns_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(no_shares_cf), "HSY", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    ns_fy25 = next(p for p in ns_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    assert ns_fy25.dividends_per_share is None
+
+    # Negative sign convention fails closed to None (never negative or 0.0).
+    neg_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-17", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 2_000e6, "2026-02-17", accn="k25")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 200e6, "2026-02-17", accn="k25")],
+            ),
+            "DividendsCommonStockCash": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", -213e6, "2026-02-17", accn="k25")],
+            ),
+        }
+    )
+    neg_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(neg_cf), "NEG", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    neg_fy25 = next(p for p in neg_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    assert neg_fy25.dividends_per_share is None
+
+    # Confirmed true non-payer (OCF present, no positive dividend tag) emits 0.0 on ANNUAL and TTM.
+    non_payer_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 600_000e6, "2026-02-06", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 139_000e6, "2026-02-06", accn="k25")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 10_827e6, "2026-02-06", accn="k25")],
+            ),
+        }
+    )
+    np_periods, _ = extract_fundamental_periods(
+        filter_fundamental_facts(non_payer_cf), "AMZN", date(2025, 1, 1), date(2027, 1, 1)
+    )
+    np_fy25 = next(p for p in np_periods if p.period_type is FundamentalPeriodType.ANNUAL)
+    np_ttm = next(p for p in np_periods if p.period_type is FundamentalPeriodType.TTM)
+    assert np_fy25.dividends_per_share == 0.0
+    assert np_ttm.dividends_per_share == 0.0
+
+
+def test_dividend_edge_cases_block_false_zeros_and_loss_year_share_spike() -> None:
+    """Block false 0.0s (instant-only, zero-tag shadow, negative, dropped rate) and bad shares."""
+    # Instant-only DPS + OCF (no USD flow) must stay None (never 0.0).
+    inst_only_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-15", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 2_000e6, "2026-02-15", accn="k25")],
+            ),
+            "CommonStockDividendsPerShareCashPaid": (
+                "USD/shares",
+                [_inst("2025-07-15", 0.75, "2026-02-15", accn="k25")],
+            ),
+        }
+    )
+    inst_ann = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(inst_only_cf), "INST", date(2025, 1, 1), date(2027, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+    )
+    assert inst_ann.dividends_per_share is None
+
+    # 0.0 common tag must not shadow a positive sibling common tag or positive total tag.
+    shadow_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-15", accn="k25")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 1_000e6, "2026-02-15", accn="k25")],
+            ),
+            "PaymentsOfDividendsCommonStock": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 0.0, "2026-02-15", accn="k25")],
+            ),
+            "DividendsCommonStockCash": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 500e6, "2026-02-15", accn="k25")],
+            ),
+        }
+    )
+    shadow_ann = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(shadow_cf), "SHD", date(2025, 1, 1), date(2027, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+    )
+    assert shadow_ann.dividends_per_share == pytest.approx(0.5)
+
+    # 0.0 common tag must not mask positive quarterly DPS tags.
+    zero_vs_q_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-15", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 2_000e6, "2026-02-15", accn="k25")],
+            ),
+            "PaymentsOfDividendsCommonStock": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 0.0, "2026-02-15", accn="k25")],
+            ),
+            "CommonStockDividendsPerShareDeclared": (
+                "USD/shares",
+                [_qflow("2025-01-01", "2025-03-31", 0.50, "2025-05-01", accn="q1")],
+            ),
+        }
+    )
+    zero_vs_q_ann = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(zero_vs_q_cf), "ZVQ", date(2025, 1, 1), date(2027, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+    )
+    assert zero_vs_q_ann.dividends_per_share is None
+
+    # Negative interim cash dividend (FY omitted) + OCF must stay None (never 0.0).
+    neg_q_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 10_000e6, "2026-02-15", accn="k25")],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 2_000e6, "2026-02-15", accn="k25")],
+            ),
+            "DividendsCommonStockCash": (
+                "USD",
+                [_qflow("2025-01-01", "2025-03-31", -100e6, "2025-05-01", accn="q1")],
+            ),
+        }
+    )
+    neg_q_ann = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(neg_q_cf), "NGQ", date(2025, 1, 1), date(2027, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+    )
+    assert neg_q_ann.dividends_per_share is None
+
+    # Negative preferred dividend still blocks total PaymentsOfDividends fallback.
+    neg_pref_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 50_000e6, "2026-02-15", accn="k25")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2025-01-01", "2025-12-31", 1_000e6, "2026-02-15", accn="k25")],
+            ),
+            "PaymentsOfDividends": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 500e6, "2026-02-15", accn="k25")],
+            ),
+            "DividendsPreferredStock": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", -200e6, "2026-02-15", accn="k25")],
+            ),
+        }
+    )
+    neg_pref_ann = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(neg_pref_cf), "NPR", date(2025, 1, 1), date(2027, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+    )
+    assert neg_pref_ann.dividends_per_share is None
+
+    # Rate-tagger FY dropped with 0 quarters in FY2025 must stay None (never 0.0).
+    rate_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [
+                    _flow("2024-01-01", "2024-12-31", 10_000e6, "2025-02-15", accn="k24"),
+                    _flow("2025-01-01", "2025-12-31", 11_000e6, "2026-02-15", accn="k25"),
+                ],
+            ),
+            "NetCashProvidedByUsedInOperatingActivities": (
+                "USD",
+                [_flow("2025-01-01", "2025-12-31", 2_500e6, "2026-02-15", accn="k25")],
+            ),
+            "CommonStockDividendsPerShareDeclared": (
+                "USD/shares",
+                [
+                    _qflow("2024-01-01", "2024-03-31", 0.50, "2024-05-01", accn="q1_24"),
+                    _qflow("2024-04-01", "2024-06-30", 0.50, "2024-08-01", accn="q2_24"),
+                    _flow("2024-01-01", "2024-12-31", 0.50, "2025-02-15", accn="k24"),
+                    _flow("2025-01-01", "2025-12-31", 0.60, "2026-02-15", accn="k25"),
+                ],
+            ),
+        }
+    )
+    rate_fy25 = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(rate_cf), "RTE", date(2024, 1, 1), date(2027, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+        and p.fiscal_period_end == date(2025, 12, 31)
+    )
+    assert rate_fy25.dividends_per_share is None
+
+    # Loss-year dual-class share mismatch (TSN FY2023 shape) fails closed to None.
+    tsn_loss_cf = _cf(
+        {
+            "Revenues": (
+                "USD",
+                [_flow("2022-10-02", "2023-09-30", 52_881e6, "2023-11-13", accn="k23")],
+            ),
+            "NetIncomeLoss": (
+                "USD",
+                [_flow("2022-10-02", "2023-09-30", -648e6, "2023-11-13", accn="k23")],
+            ),
+            "EarningsPerShareDiluted": (
+                "USD/shares",
+                [_flow("2022-10-02", "2023-09-30", -1.87, "2023-11-13", accn="k23")],
+            ),
+            "WeightedAverageNumberOfDilutedSharesOutstanding": (
+                "shares",
+                [_flow("2022-10-02", "2023-09-30", 284e6, "2023-11-13", accn="k23")],
+            ),
+            "PaymentsOfDividendsCommonStock": (
+                "USD",
+                [_flow("2022-10-02", "2023-09-30", 670e6, "2023-11-13", accn="k23")],
+            ),
+        }
+    )
+    tsn_loss_ann = next(
+        p
+        for p in extract_fundamental_periods(
+            filter_fundamental_facts(tsn_loss_cf), "TSN", date(2022, 1, 1), date(2025, 1, 1)
+        )[0]
+        if p.period_type is FundamentalPeriodType.ANNUAL
+    )
+    assert tsn_loss_ann.dividends_per_share is None
+
+
 def _ttm_at(companyfacts: SecCompanyFacts, end: date) -> list[SecFundamentalPeriod]:
     periods, _ = extract_fundamental_periods(
         filter_fundamental_facts(companyfacts), "XYZ", date(2018, 1, 1), date(2027, 1, 1)
