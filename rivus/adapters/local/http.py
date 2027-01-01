@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
+import ssl
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -14,6 +17,7 @@ from typing import Final, TypeVar
 from zoneinfo import ZoneInfo
 
 import requests
+import urllib3.exceptions
 
 from rivus.adapters.local.instrument_id_parsing import PREFIX_SEPARATOR as PREFIX_SEPARATOR
 from rivus.adapters.local.instrument_id_parsing import (
@@ -35,7 +39,10 @@ from rivus.core.market_data.fetch.retry import (
 )
 from rivus.core.market_data.fetch.retry import RETRY_AFTER_HEADER as _RETRY_AFTER_HEADER
 from rivus.core.market_data.fetch.retry import parse_retry_after_seconds, raise_for_venue_status
-from rivus.core.market_data.http_pool import configure_stateless_http_session
+from rivus.core.market_data.http_pool import (
+    BoundedClientLeasePool,
+    configure_stateless_http_session,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,9 +136,177 @@ for _urllib3_logger in ("urllib3.connection", "urllib3.connectionpool", "urllib3
 _SentT = TypeVar("_SentT")
 
 
+_STALE_SOCKET_ERRORS: Final = (
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+)
+_NON_RETRYABLE_CHAIN_ERRORS: Final = (
+    TimeoutError,
+    requests.exceptions.Timeout,
+    urllib3.exceptions.TimeoutError,
+    ssl.SSLError,
+    urllib3.exceptions.SSLError,
+    http.client.IncompleteRead,
+)
+_NON_RETRYABLE_REQUEST_ERRORS: Final = (
+    requests.exceptions.Timeout,
+    requests.exceptions.HTTPError,
+    requests.exceptions.SSLError,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.TooManyRedirects,
+    requests.exceptions.URLRequired,
+    requests.exceptions.InvalidURL,
+)
+_STALE_CONNECTION_CATCH: Final = (
+    requests.RequestException,
+    urllib3.exceptions.HTTPError,
+    OSError,
+)
+
+
 def create_stateless_http_session(*, user_agent: str | None = None) -> requests.Session:
     """Create a ``requests.Session`` that never stores or replays ``Set-Cookie`` headers."""
     return configure_stateless_http_session(requests.Session(), user_agent=user_agent)
+
+
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        ident = id(current)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        yield current
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        if isinstance(current, urllib3.exceptions.MaxRetryError) and isinstance(
+            current.reason, BaseException
+        ):
+            stack.append(current.reason)
+        if isinstance(current, urllib3.exceptions.ProxyError) and isinstance(
+            current.original_error, BaseException
+        ):
+            stack.append(current.original_error)
+        for arg in current.args:
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+
+
+def is_stale_pooled_connection_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates a concrete pre-response dropped pooled socket.
+
+    Excludes HTTP status errors, chunked/incomplete body reads, TLS/SSL errors, URL/redirect
+    errors, and timeouts so only a concrete dropped socket (``RemoteDisconnected``,
+    ``ConnectionResetError``, ``BrokenPipeError``, ``ConnectionAbortedError``) is eligible for
+    a single idempotent GET retry.
+    """
+    if isinstance(exc, _NON_RETRYABLE_REQUEST_ERRORS):
+        return False
+    chain = tuple(_iter_exception_chain(exc))
+    if any(isinstance(node, _NON_RETRYABLE_CHAIN_ERRORS) for node in chain):
+        return False
+    return any(isinstance(node, _STALE_SOCKET_ERRORS) for node in chain)
+
+
+@dataclass(frozen=True)
+class PooledGetRequest:
+    """Typed parameters for one idempotent pooled HTTP GET."""
+
+    url: str
+    timeout: float
+    params: Mapping[str, str | int | float] | Sequence[tuple[str, str]] | None = None
+    headers: Mapping[str, str] | None = None
+    allow_redirects: bool = True
+
+
+def _invoke_session_get(
+    session: requests.Session,
+    request: PooledGetRequest,
+    *,
+    stream: bool,
+) -> requests.Response:
+    if (
+        request.params is None
+        and request.headers is None
+        and request.allow_redirects
+        and not stream
+    ):
+        return session.get(request.url, timeout=request.timeout)
+    if request.headers is None and request.allow_redirects and not stream:
+        return session.get(request.url, params=request.params, timeout=request.timeout)
+    return session.get(
+        request.url,
+        params=request.params,
+        headers=request.headers,
+        timeout=request.timeout,
+        allow_redirects=request.allow_redirects,
+        stream=stream,
+    )
+
+
+def pooled_http_get(
+    pool: BoundedClientLeasePool[requests.Session],
+    request: PooledGetRequest,
+) -> requests.Response:
+    """GET ``request.url`` on a pooled session, retrying once on a dropped idle connection.
+
+    When the first attempt fails with a stale-connection error, drains the pool while
+    still holding the lease so the dead session is closed instead of returned to idle,
+    then opens a fresh pooled session for the single retry.
+    """
+    with pool.borrow() as session:
+        try:
+            return _invoke_session_get(session, request, stream=False)
+        except _STALE_CONNECTION_CATCH as exc:
+            if not is_stale_pooled_connection_error(exc):
+                raise
+            pool.drain()
+    with pool.borrow() as session:
+        try:
+            return _invoke_session_get(session, request, stream=False)
+        except _STALE_CONNECTION_CATCH as exc:
+            if is_stale_pooled_connection_error(exc):
+                pool.drain()
+            raise
+
+
+@contextmanager
+def pooled_http_get_stream(
+    pool: BoundedClientLeasePool[requests.Session],
+    request: PooledGetRequest,
+) -> Iterator[requests.Response]:
+    """Streaming GET ``request.url`` on a pooled session, retrying once on a dropped idle socket.
+
+    Only transport failures while establishing the response trigger the single retry;
+    once headers arrive and the response is yielded, status or body-read errors propagate
+    directly without retrying.
+    """
+    with pool.borrow() as session:
+        try:
+            response = _invoke_session_get(session, request, stream=True)
+        except _STALE_CONNECTION_CATCH as exc:
+            if not is_stale_pooled_connection_error(exc):
+                raise
+            pool.drain()
+        else:
+            with closing(response):
+                yield response
+            return
+    with pool.borrow() as session:
+        try:
+            response = _invoke_session_get(session, request, stream=True)
+        except _STALE_CONNECTION_CATCH as exc:
+            if is_stale_pooled_connection_error(exc):
+                pool.drain()
+            raise
+        with closing(response):
+            yield response
 
 
 def send_without_url_secrets(send: Callable[[], _SentT]) -> _SentT:

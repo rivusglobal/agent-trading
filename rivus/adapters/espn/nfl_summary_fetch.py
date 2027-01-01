@@ -23,7 +23,11 @@ from rivus.adapters.espn.constant import (
 )
 from rivus.adapters.espn.errors import EspnNflFetchError
 from rivus.adapters.espn.types import EspnSummary
-from rivus.adapters.local.http import create_stateless_http_session
+from rivus.adapters.local.http import (
+    PooledGetRequest,
+    create_stateless_http_session,
+    pooled_http_get_stream,
+)
 from rivus.core.infra.process.state import register_process_cache
 from rivus.core.market_data.errors.code import stored_repr
 from rivus.core.market_data.http_pool import BoundedClientLeasePool
@@ -65,18 +69,17 @@ def _pooled_get(url: str, event_id: str) -> Iterator[requests.Response]:
         ) as response:
             yield response
         return
-    with _HTTP_SESSION_POOL.borrow() as session:
-        with closing(
-            session.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=ESPN_NFL_HTTP_TIMEOUT_SECONDS,
-                allow_redirects=False,
-                stream=True,
-            )
-        ) as response:
-            yield response
+    with pooled_http_get_stream(
+        _HTTP_SESSION_POOL,
+        PooledGetRequest(
+            url=url,
+            params=params,
+            headers=headers,
+            timeout=ESPN_NFL_HTTP_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        ),
+    ) as response:
+        yield response
 
 
 def fetch_espn_nfl_summary(
