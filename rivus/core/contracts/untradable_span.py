@@ -11,6 +11,8 @@ from typing import Sequence
 class UntradableReason(StrEnum):
     NOT_YET_LISTED = "not_yet_listed"
     NO_VENDOR_BARS = "no_vendor_bars"
+    NO_TRADING_OR_DATA = "no_trading_or_data"
+    SUSPENDED = "suspended"
     DELISTED = "delisted"
 
 

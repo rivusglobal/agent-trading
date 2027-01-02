@@ -75,6 +75,7 @@ UNIVERSE_SUMMARY_KEYS = (
     "partial_universe",
     "partial_universe_label",
     BARS_SKIPPED_NO_DATA_SUMMARY_KEY,
+    "untradable_spans_label",
 )
 
 
@@ -252,7 +253,8 @@ def record_untradable_spans(
         traded_universe_size=traded,
         coverage_frequency=config.primary_frequency,
     )
-    # A gap is missing data, so the result is not edge evidence; a listing or delisting is not.
+    # Proven missing data (NO_VENDOR_BARS) marks the result partial; listings, delistings,
+    # confirmed suspensions, and covered bar-free spans (no trading or no data) do not.
     if _gapped_names(stamped) and stamped.skipped_units is None:
         stamped = dataclasses.replace(
             stamped,
@@ -278,6 +280,27 @@ def _partial_label(effective: int, requested: int, metadata: "BacktestResultMeta
     return f"partial universe: {full} of {requested} instruments; not edge evidence"
 
 
+def _untradable_spans_label(spans: Sequence[UntradableSpan], universe: int) -> str | None:
+    """Informative count of instruments with suspended or covered bar-free sessions.
+
+    Reported separately from ``partial_universe_label`` so ordinary trading halts stay visible
+    without marking the run as missing edge evidence.
+    """
+    suspended = {s.instrument_id for s in spans if s.reason is UntradableReason.SUSPENDED}
+    no_trading_or_data = {
+        s.instrument_id for s in spans if s.reason is UntradableReason.NO_TRADING_OR_DATA
+    }
+    parts: list[str] = []
+    if suspended:
+        parts.append(f"{len(suspended)} of {universe} instruments suspended")
+    if no_trading_or_data:
+        parts.append(
+            f"{len(no_trading_or_data)} of {universe} instruments had bar-free sessions "
+            "(no trading or no data)"
+        )
+    return "; ".join(parts) if parts else None
+
+
 class UniverseSummaryFields(TypedDict, total=False):
     """Universe fields of a persisted result summary row."""
 
@@ -288,6 +311,7 @@ class UniverseSummaryFields(TypedDict, total=False):
     bars_skipped_no_data: list[str]
     untradable_spans: list[dict[str, str | None]]
     tradable_coverage: list[dict[str, str | int]]
+    untradable_spans_label: str
 
 
 def universe_summary_fields(
@@ -315,6 +339,9 @@ def universe_summary_fields(
                 start if start.tzinfo else start.replace(tzinfo=timezone.utc),
             ),
         }
+        spans_label = _untradable_spans_label(spans, universe)
+        if spans_label is not None:
+            coverage["untradable_spans_label"] = spans_label
     if metadata.skipped_units is None and not metadata.partial_universe:
         return coverage
     if metadata.requested_universe_size is None or metadata.effective_universe_size is None:
