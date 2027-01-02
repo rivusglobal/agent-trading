@@ -49,7 +49,14 @@ def fetch_token_trades(
         tokens.yes_token_id,
         tokens.no_token_id,
     )
-    if condition_id is None or yes_token_id is None or no_token_id is None:
+    if (
+        not condition_id
+        or not condition_id.strip()
+        or not yes_token_id
+        or not yes_token_id.strip()
+        or not no_token_id
+        or not no_token_id.strip()
+    ):
         raise ValueError(f"{tokens.label} has no resolved tokens to read trades for")
 
     if client is not None:

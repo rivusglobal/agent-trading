@@ -259,10 +259,25 @@ def test_fetch_token_trades_and_trade_event_contracts() -> None:
             self.lifecycle.append("fetch")
             return [expected_trade]
 
-    with pytest.raises(ValueError, match="game g1 has no resolved tokens"):
-        tape_mod.fetch_token_trades(
-            tape_mod.MarketTokenIds(None, "yes", "no", label="game g1"), 10, 20
-        )
+    for invalid_tokens in (
+        tape_mod.MarketTokenIds(None, "yes", "no", label="game g1"),
+        tape_mod.MarketTokenIds("", "yes", "no", label="game g1"),
+        tape_mod.MarketTokenIds("   ", "yes", "no", label="game g1"),
+        tape_mod.MarketTokenIds("cond", None, "no", label="game g1"),
+        tape_mod.MarketTokenIds("cond", "", "no", label="game g1"),
+        tape_mod.MarketTokenIds("cond", "   ", "no", label="game g1"),
+        tape_mod.MarketTokenIds("cond", "yes", None, label="game g1"),
+        tape_mod.MarketTokenIds("cond", "yes", "", label="game g1"),
+        tape_mod.MarketTokenIds("cond", "yes", "   ", label="game g1"),
+    ):
+        with pytest.raises(ValueError, match="game g1 has no resolved tokens"):
+            tape_mod.fetch_token_trades(
+                invalid_tokens,
+                10,
+                20,
+                client_factory=_FactoryClient,
+            )
+    assert created == []
 
     trades = tape_mod.fetch_token_trades(
         tape_mod.MarketTokenIds("cond", "yes", "no", label="game g1"),
