@@ -8,6 +8,7 @@ from typing import List, NotRequired, TypedDict
 import requests
 
 from rivus.adapters.alpaca.constant import VENUE_STOCK_BARS_URL
+from rivus.adapters.alpaca.trading.gateway_port import require_unmanaged_alpaca_direct_signing
 from rivus.adapters.local.http import (
     US_EQUITY_SESSION_TIMEZONE,
     BarRowTally,
@@ -98,6 +99,7 @@ class AlpacaEquityBarFetchSource(BarFetchSource):
         **kwargs,
     ) -> List[Bar]:
         del kwargs
+        require_unmanaged_alpaca_direct_signing("AlpacaEquityBarFetchSource.fetch_window")
         timeframe = ALPACA_FREQUENCY_TO_TIMEFRAME.get(frequency)
         if timeframe is None:
             raise ValueError(f"Unsupported Alpaca bar frequency {frequency!r}")
