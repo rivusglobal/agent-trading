@@ -72,7 +72,7 @@ def _game_market_filter_spans(
             malformed.append(slug)
         elif not is_line and GameMarketType.MONEYLINE not in game_filter.market_types:
             continue
-        elif game_filter.first_day <= day <= game_filter.last_day:
+        elif game_filter.matches_game(day=day):
             found.append(span)
     if malformed:
         logger.warning(
@@ -83,10 +83,15 @@ def _game_market_filter_spans(
                 "examples": malformed[:3],
             },
         )
-    label = (
-        f"game_market {league.code} games at {frequency} dated "
-        f"{game_filter.first_day}..{game_filter.last_day}"
-    )
+    start_label = game_filter.first_day.isoformat() if game_filter.first_day is not None else "*"
+    end_label = game_filter.last_day.isoformat() if game_filter.last_day is not None else "*"
+    label = f"game_market {league.code} games at {frequency} dated {start_label}..{end_label}"
+    if game_filter.calendar_years is not None:
+        label += f" years {list(game_filter.calendar_years)}"
+    if game_filter.game_types is not None:
+        label += f" game_types {list(game_filter.game_types)}"
+    if game_filter.min_games_played is not None:
+        label += f" min_games_played {game_filter.min_games_played}"
     return found, label
 
 

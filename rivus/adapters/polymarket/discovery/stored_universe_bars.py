@@ -81,7 +81,7 @@ def _game_market_stored_bars(
                 day is None
                 or slug_market_type(slug) not in game_filter.market_types
                 or not slug.startswith(f"{game_filter.league.code}-")
-                or not game_filter.first_day <= day <= game_filter.last_day
+                or not game_filter.matches_game(day=day)
                 or not start <= day.isoformat() < exclusive_end
             ):
                 continue
