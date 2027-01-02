@@ -78,6 +78,7 @@ from rivus.core.market_data.rate_limit_cooldown import (
 )
 from rivus.core.market_data.series.identity import SeriesId
 from rivus.core.market_data.series.types import SeriesFamily
+from rivus.core.market_data.trading_calendar import is_calendar_bound_instrument
 from rivus.core.research.features.bar.types import BarPrewarmRequest
 from rivus.core.research.features.cold_types import ColdStoreEnsure
 from rivus.core.research.features.types import LiveBackfillRequest, StoredBarSeries
@@ -327,11 +328,16 @@ def fetch_hole_bars(ctx: _EnsureContext, hole: Hole, deps: WindowEnsureDeps) -> 
     instrument_id, frequency = series.instrument_id, series.frequency
     start, end = hole.start, hole.end
     stored_newest = None
-    before_stored = hole.kind in (HoleKind.HEAD_TOPUP, HoleKind.GAP_TOPUP)
-    if before_stored:
+    delta = FREQUENCY_DELTAS[Frequency(frequency)]
+    extend_for_close_window = hole.kind in (HoleKind.HEAD_TOPUP, HoleKind.GAP_TOPUP) or (
+        hole.kind in (HoleKind.COLD_MISS, HoleKind.TAIL_TOPUP)
+        and not is_calendar_bound_instrument(instrument_id)
+        and end <= recordable_coverage_end(instrument_id, deps.now_utc(), frequency)
+    )
+    if extend_for_close_window:
         # Coverage counts bar starts, the vendor window bar closes: without one more bar width
-        # the bar just before the stored one is never fetched, yet recorded as covered.
-        end += FREQUENCY_DELTAS[Frequency(frequency)]
+        # the bar ending at ``hole.end`` is never fetched by close-filtering vendors.
+        end += delta
     if hole.kind is HoleKind.TAIL_TOPUP and start is not None:
         stored_newest = deps.cold_store_newest_ts(instrument_id, frequency)
         start = min(start, stored_newest)
@@ -346,8 +352,8 @@ def fetch_hole_bars(ctx: _EnsureContext, hole: Hole, deps: WindowEnsureDeps) -> 
         bars = deps.fetch_live_backfill_bars_with_retry(
             request, series.bar_root, governor=ctx.governor
         )
-    if before_stored and bars:
-        # A vendor whose window filters bar starts also returns the stored bar itself.
+    if extend_for_close_window and bars:
+        # A vendor whose window filters bar starts also returns the bar starting at ``hole.end``.
         bars = [bar for bar in bars if _as_utc(bar.timestamp) < hole.end]
         if not bars:
             raise NoBarsAvailableError(f"{instrument_id} {frequency}: no bars before {hole.end}")
