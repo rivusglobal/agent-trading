@@ -16,7 +16,18 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
-from typing import AbstractSet, Callable, Dict, Final, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    AbstractSet,
+    Callable,
+    Dict,
+    Final,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from rivus.core.backtesting.checkpoint_codec import decode_checkpoint_value, encode_checkpoint_value
 from rivus.core.contracts.pending_order import PendingOrder
@@ -756,7 +767,7 @@ class PendingOrderQueue:
                 if run.turn is not None:
                     offered.add(pending.order_id)
                 if resting is pending:
-                    self._note_market_bar(pending, bar, timestamp)
+                    self._note_market_bar(pending, bar, timestamp, bar_trades=run.bar_trades)
                     self._fill_on_bar(pending, run)
                 else:
                     self._fill_superseded(pending, resting, run)
@@ -1561,7 +1572,9 @@ class PendingOrderQueue:
             gate_reason = self.market_fill_gate(fillable, run.bar)
             if gate_reason is not None:
                 run.remaining.append(pending)
-                self._log_gated_market_order(pending, run.bar, gate_reason)
+                self._log_gated_market_order(
+                    pending, run.bar, gate_reason, bar_trades=run.bar_trades
+                )
                 return
         tradable = self._tradable(pending.instrument_id, fillable.quantity, run)
         if tradable == 0:
@@ -1694,7 +1707,7 @@ class PendingOrderQueue:
         run.remaining.append(_less_done_before(pending, result))
         if live_close:
             self._send_cleared_stops_again(run)
-        if self._will_expire_on_tick(pending, run.bar):
+        if self._will_expire_on_tick(pending, run.bar, bar_trades=run.bar_trades):
             logger.info(
                 "market_order_unfilled_at_ttl_limit",
                 extra={
@@ -2269,15 +2282,29 @@ class PendingOrderQueue:
         placed = self._placed.get(order.order_id)
         return placed is not None and price_end <= placed[0]
 
-    def _note_market_bar(self, pending: PendingOrder, bar: Bar, timestamp: datetime) -> None:
+    def _note_market_bar(
+        self,
+        pending: PendingOrder,
+        bar: Bar,
+        timestamp: datetime,
+        *,
+        bar_trades: Optional[Tuple[BarTrade, ...]] = None,
+    ) -> None:
         if pending.order_type is SignalOrderType.MARKET:
             self._market_bar_partial[pending.order_id] = (
                 timestamp,
-                self._is_bar_partial_for(pending, bar),
+                self._is_bar_partial_for(pending, bar, bar_trades=bar_trades),
             )
 
-    def _log_gated_market_order(self, pending: PendingOrder, bar: Bar, gate_reason: str) -> None:
-        if self._will_expire_on_tick(pending, bar):
+    def _log_gated_market_order(
+        self,
+        pending: PendingOrder,
+        bar: Bar,
+        gate_reason: str,
+        *,
+        bar_trades: Optional[Tuple[BarTrade, ...]] = None,
+    ) -> None:
+        if self._will_expire_on_tick(pending, bar, bar_trades=bar_trades):
             logger.info(
                 "market_order_gated_at_ttl_limit",
                 extra={
@@ -2301,8 +2328,16 @@ class PendingOrderQueue:
             },
         )
 
-    def _is_bar_partial_for(self, order: PendingOrder, bar: Bar) -> bool:
+    def _is_bar_partial_for(
+        self,
+        order: PendingOrder,
+        bar: Bar,
+        *,
+        bar_trades: Optional[Tuple[BarTrade, ...]] = None,
+    ) -> bool:
         if order.order_type is not SignalOrderType.MARKET:
+            return False
+        if self.bar_trades_source is not None and bar_trades is None:
             return False
         placed = self._placed.get(order.order_id)
         return placed is not None and bar.timestamp < placed[0] < bar.end_ts
@@ -2331,14 +2366,20 @@ class PendingOrderQueue:
         placed_utc = placed_at.astimezone(timezone.utc)
         return at_utc - self.primary_bar_delta < placed_utc < at_utc
 
-    def _will_expire_on_tick(self, order: PendingOrder, bar: Bar) -> bool:
+    def _will_expire_on_tick(
+        self,
+        order: PendingOrder,
+        bar: Bar,
+        *,
+        bar_trades: Optional[Tuple[BarTrade, ...]] = None,
+    ) -> bool:
         if (
             order.ttl_bars is None
             or order.ttl_bars == 0
             or self.open_exits.sends(order)
             or order.order_id in self._never_offered
             or order.order_id in self._unanswered_stops
-            or self._is_bar_partial_for(order, bar)
+            or self._is_bar_partial_for(order, bar, bar_trades=bar_trades)
         ):
             return False
         return order.bars_elapsed + 1 >= order.ttl_bars
@@ -2350,7 +2391,7 @@ class PendingOrderQueue:
         reason: str,
         expires_at: Optional[datetime] = None,
     ) -> None:
-        extra: Dict[str, object] = {
+        extra: Dict[str, Union[str, int, None]] = {
             "order_id": order.order_id,
             "instrument_id": order.instrument_id,
             "order_type": order.order_type.value,
