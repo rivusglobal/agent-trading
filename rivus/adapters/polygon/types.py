@@ -22,4 +22,4 @@ class PolygonFundamentalRecord:
     book_value_ps: float | None
     cfo_ps: float | None
     sales_ps: float | None
-    div_ttm_ps: float
+    div_ttm_ps: float | None

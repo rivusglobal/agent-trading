@@ -1890,10 +1890,10 @@ class _SplitAlignContext:
 
 def _split_slot_factor(ctx: _SplitAlignContext, filing_ts: datetime, point: datetime) -> float:
     ref_day = split_reference_day(ctx.field_name, filing_ts)
-    if ctx.multiply:
-        return ctx.factors.share_count_factor_for_interval(ref_day, ctx.asof_end)
     point_day = point.date()
     slot_end = point_day if point_day < ctx.asof_end else ctx.asof_end
+    if ctx.multiply:
+        return ctx.factors.share_count_factor_for_interval(ref_day, slot_end)
     return ctx.factors.factor_for_interval(ref_day, slot_end)
 
 

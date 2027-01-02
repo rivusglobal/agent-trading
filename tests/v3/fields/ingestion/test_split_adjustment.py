@@ -1083,6 +1083,7 @@ def test_ten_for_one_split_uses_asof_dates_for_short_interest_13f_and_mid_year_d
         [
             FieldObservation(end_of_filing_day_timestamp(r.filing_date), r.div_ttm_ps)
             for r in div_records
+            if r.div_ttm_ps is not None
         ],
     )
 
@@ -1213,14 +1214,18 @@ def test_spinoff_excluded_from_all_three_share_count_fields_and_distinguished_by
         spin_id, "sec_13f_institutional_shares_held", 1, _DAILY, asof=pre_asof
     ) == pytest.approx([300.0e6 * 1.25])
 
-    # After the spin-off (2024-05-20 and 2024-08-20): SPIN share counts are completely invariant
-    # across the spin-off and across a 60-day lookback window spanning it (zero fake buyback).
+    # After the spin-off, aligned look-back slots match each slot's own stored price basis
+    # (pre-spinoff retains the future 1.25x spin-off factor so close * shares equals historical
+    # market cap; post-spinoff excludes it). read_raw stays on the single asof_end basis.
     post_asof = datetime(2024, 8, 20, 0, tzinfo=timezone.utc)
     spin_sh_window = store.read_aligned(
         spin_id, "xbrl_shares_outstanding", 120, _DAILY, asof=post_asof
     )
-    assert spin_sh_window[0] == pytest.approx(555.0e6)
+    assert spin_sh_window[0] == pytest.approx(555.0e6 * 1.25)
     assert spin_sh_window[-1] == pytest.approx(555.0e6)
+    assert [
+        o.value for o in store.read_raw(spin_id, "xbrl_shares_outstanding", None, post_asof)
+    ] == pytest.approx([555.0e6, 555.0e6])
     assert [
         o.value for o in store.read_raw(spin_id, "short_interest_shares", None, post_asof)
     ] == pytest.approx([10.0e6, 10.0e6])
@@ -1400,6 +1405,110 @@ def test_field_descriptions_document_split_adjusted_basis() -> None:
     assert "spin-off" in f13_desc.lower()
     assert "exit records" in div_desc.lower()
     assert "split" in div_desc.lower()
+
+
+@pytest.mark.parametrize("spinoff_factor", [1.25, 1.196, 1.32])
+def test_spinoff_lookback_slots_preserve_historical_market_cap_and_book_value(
+    tmp_path: Path, spinoff_factor: float
+) -> None:
+    sym_id = "us_equity:SPIN"
+    spinoff_day = date(2024, 4, 1)
+    filing_ts = datetime(2024, 2, 10, 20, tzinfo=timezone.utc)
+    post_asof = datetime(2024, 4, 30, 0, tzinfo=timezone.utc)
+    raw_close = 100.0
+    raw_shares = 500.0e6
+    raw_bvps = 25.0
+    true_mcap = raw_close * raw_shares
+    true_book = raw_bvps * raw_shares
+
+    history = _DatedFactorHistory(
+        {
+            sym_id: _daily_range(
+                date(2024, 1, 1),
+                date(2024, 6, 1),
+                lambda d: spinoff_factor if d < spinoff_day else 1.0,
+            )
+        }
+    )
+    write_finra_split_metadata(tmp_path, sym_id, [date(2024, 3, 28), date(2024, 4, 15)], [])
+    store = FieldStore(
+        _all_split_defs(),
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    write_field_series(
+        store, "SPIN", "xbrl_shares_outstanding", [FieldObservation(filing_ts, raw_shares)]
+    )
+    write_field_series(store, "SPIN", "xbrl_book_value_ps", [FieldObservation(filing_ts, raw_bvps)])
+
+    lookback = 45
+    effective_grid, effective_end = _DAILY.instrument_window(sym_id, post_asof)
+    grid = effective_grid.points_ending_at(effective_end, lookback)
+    shares_window = store.read_aligned(
+        sym_id, "xbrl_shares_outstanding", lookback, _DAILY, asof=post_asof
+    )
+    bvps_window = store.read_aligned(sym_id, "xbrl_book_value_ps", lookback, _DAILY, asof=post_asof)
+    for slot_ts, shares_val, bvps_val in zip(grid, shares_window, bvps_window, strict=True):
+        if slot_ts.date() < spinoff_day:
+            assert (raw_close / spinoff_factor) * shares_val == pytest.approx(true_mcap)
+            assert bvps_val * shares_val == pytest.approx(true_book)
+        else:
+            assert raw_close * shares_val == pytest.approx(true_mcap)
+            assert bvps_val * shares_val == pytest.approx(true_book / spinoff_factor)
+
+    assert shares_window[0] == pytest.approx(raw_shares * spinoff_factor)
+    assert shares_window[-1] == pytest.approx(raw_shares)
+    assert [
+        o.value for o in store.read_raw(sym_id, "xbrl_shares_outstanding", None, post_asof)
+    ] == pytest.approx([raw_shares])
+
+
+def test_pending_unverified_step_does_not_poison_earlier_lookback_slots(tmp_path: Path) -> None:
+    sym_id = "us_equity:PEND"
+    step_day = date(2024, 4, 1)
+    filing_ts = datetime(2024, 2, 10, 20, tzinfo=timezone.utc)
+    post_asof = datetime(2024, 4, 10, 0, tzinfo=timezone.utc)
+    raw_shares = 400.0e6
+    step_factor = 1.25
+
+    history = _DatedFactorHistory(
+        {
+            sym_id: _daily_range(
+                date(2024, 1, 1),
+                date(2024, 5, 1),
+                lambda d: step_factor if d < step_day else 1.0,
+            )
+        }
+    )
+    store = FieldStore(
+        _all_split_defs(),
+        location=FieldStoreLocation(root=tmp_path),
+        policy=FieldSeriesPolicy(bar_provider=history, carry_route=CarryRoute.ENGINE),
+    )
+    write_field_series(
+        store, "PEND", "xbrl_shares_outstanding", [FieldObservation(filing_ts, raw_shares)]
+    )
+
+    lookback = 30
+    effective_grid, effective_end = _DAILY.instrument_window(sym_id, post_asof)
+    grid = effective_grid.points_ending_at(effective_end, lookback)
+    ctx = DataContext(
+        timestamp=effective_end,
+        universe=cast(ResolvedUniverse, None),
+        _store=store,
+        bar_grid=effective_grid,
+    )
+    window = ctx.get_field(sym_id, "xbrl_shares_outstanding", lookback)
+    pre_slots = [v for t, v in zip(grid, window, strict=True) if t.date() < step_day]
+    post_slots = [v for t, v in zip(grid, window, strict=True) if t.date() >= step_day]
+    assert pre_slots
+    assert post_slots
+    assert pre_slots == pytest.approx([raw_shares * step_factor] * len(pre_slots))
+    assert all(math.isnan(v) for v in post_slots)
+    assert {(e["instrument_id"], e["reason"]) for e in ctx.field_coverage_events()} == {
+        (sym_id, "SPLIT_FACTOR_UNKNOWN")
+    }
+    assert ctx.get_raw_field(sym_id, "xbrl_shares_outstanding") == []
 
 
 def test_finra_settlement_cutoff_handles_t1_t2_lag_and_fails_closed_when_next_cycle_missing() -> (

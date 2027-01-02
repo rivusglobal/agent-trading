@@ -14,8 +14,11 @@ over ``as_of - 365d < ex_dividend_date <= as_of``; no lookahead).
 Plan-tier entitlement: when ``/stocks/financials/v1/*`` returns HTTP 403 (not entitled on the
 current plan tier), the client logs one warning, caches statement non-entitlement for the
 client's lifetime, and returns ``div_ttm_ps``-only records with ``None`` for the four
-unentitled statement fields (never fabricated zeros). Every other HTTP error (401/404/5xx)
-raises loudly.
+unentitled statement fields (never fabricated zeros). When ``/v3/reference/splits`` returns
+HTTP 403, the client logs one warning, caches split non-entitlement, and suppresses
+``div_ttm_ps`` (``None`` — never summing unadjusted pre/post-split payments) while still
+emitting entitled statement fields; if statements are also unentitled, it returns ``[]``.
+Every other HTTP error (401/404/5xx) raises loudly.
 
 Requests are paced through a :class:`RollingWindowRateLimiter` (5 req / 61 s by default) and
 HTTP 429 is retried honoring ``Retry-After`` plus exponential backoff up to ``max_attempts``.
@@ -142,6 +145,15 @@ class _DividendSchedule:
 
     dividends: tuple[tuple[date, Decimal], ...]
     splits: tuple[tuple[date, Decimal], ...] = ()
+    splits_entitled: bool = True
+
+
+@dataclass(frozen=True)
+class _SplitBundle:
+    """Stock-split events fetched for one ticker, or unentitled."""
+
+    entitled: bool
+    splits: tuple[tuple[date, Decimal], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,11 +210,17 @@ class HttpPolygonFinancialsClient:
         )
         self._lock = threading.Lock()
         self._statements_entitled: bool | None = None
+        self._splits_entitled: bool | None = None
 
     @property
     def statements_entitled(self) -> bool | None:
         """``True`` if v1 statements returned 200, ``False`` on 403, ``None`` before probe."""
         return self._statements_entitled
+
+    @property
+    def splits_entitled(self) -> bool | None:
+        """``True`` if v3 splits returned 200, ``False`` on 403, ``None`` before probe."""
+        return self._splits_entitled
 
     def fetch_fundamentals(
         self, instrument_id: str, start: date, end: date
@@ -210,14 +228,22 @@ class HttpPolygonFinancialsClient:
         ticker = polygon_ticker_of(instrument_id)
         with self._lock:
             dividends = self._fetch_dividends(ticker, start)
-            splits = self._fetch_splits(ticker, start) if dividends else []
+            splits = self._fetch_splits(ticker, start) if dividends else _SplitBundle(entitled=True)
             statements = self._fetch_v1_statements(ticker, start)
         if not statements.entitled:
-            return _derive_dividend_only_records(instrument_id, dividends, start, end, splits)
+            if not splits.entitled:
+                return []
+            return _derive_dividend_only_records(
+                instrument_id, dividends, start, end, splits.splits
+            )
 
         balance_by_key = _index_statement_rows(statements.balance)
         cash_flow_by_key = _index_statement_rows(statements.cash_flow)
-        schedule = _DividendSchedule(tuple(dividends), tuple(splits))
+        schedule = _DividendSchedule(
+            tuple(dividends),
+            splits.splits,
+            splits_entitled=splits.entitled,
+        )
         records: list[PolygonFundamentalRecord] = []
         for income_row in statements.income:
             record = _derive_v1_record(
@@ -293,8 +319,10 @@ class HttpPolygonFinancialsClient:
             pairs.append((date.fromisoformat(dividend.ex_dividend_date[:10]), amount))
         return sorted(pairs, key=lambda pair: pair[0])
 
-    def _fetch_splits(self, ticker: str, start: date) -> list[tuple[date, Decimal]]:
-        """Return ``(execution_date, split_to / split_from)`` pairs, ascending by date."""
+    def _fetch_splits(self, ticker: str, start: date) -> _SplitBundle:
+        """Return ``(execution_date, split_to / split_from)`` pairs, or unentitled on HTTP 403."""
+        if self._splits_entitled is False:
+            return _SplitBundle(entitled=False)
         window_start = start - timedelta(days=_DIVIDEND_FETCH_MARGIN_DAYS)
         params = {
             "ticker": ticker,
@@ -304,7 +332,23 @@ class HttpPolygonFinancialsClient:
             _SPLIT_EXECUTION_DATE_GTE_PARAM: window_start.isoformat(),
             "apiKey": self._api_key,
         }
-        results = self._fetch_all_pages(POLYGON_SPLITS_URL, params)
+        # try/except confined to the HTTP entitlement boundary (HTTP 403 only).
+        try:
+            results = self._fetch_all_pages(POLYGON_SPLITS_URL, params)
+        except HttpStatusError as exc:
+            if exc.http_status != HTTP_STATUS_FORBIDDEN:
+                raise
+            self._splits_entitled = False
+            logger.warning(
+                "polygon_financials_splits_not_entitled",
+                extra={
+                    "ticker": ticker,
+                    "http_status": exc.http_status,
+                    "suppressed_fields": [DIV_TTM_PS],
+                },
+            )
+            return _SplitBundle(entitled=False)
+        self._splits_entitled = True
         pairs: list[tuple[date, Decimal]] = []
         for entry in results:
             split = _Split.model_validate(entry)
@@ -331,7 +375,7 @@ class HttpPolygonFinancialsClient:
                     f"split_to={split.split_to!r}"
                 )
             pairs.append((date.fromisoformat(split.execution_date[:10]), ratio))
-        return sorted(pairs, key=lambda pair: pair[0])
+        return _SplitBundle(entitled=True, splits=tuple(sorted(pairs, key=lambda pair: pair[0])))
 
     def _fetch_all_pages(self, url: str, params: dict[str, str]) -> list[dict[str, Any]]:
         """Follow ``next_url`` pagination, stitching ``results``.
@@ -576,7 +620,11 @@ def _derive_v1_record(
     book_value_ps = equity / shares
     cfo_ps = cfo / shares
     sales_ps = revenues / shares
-    div_ttm_ps = _ttm_dividend_ps(schedule.dividends, filing_date, schedule.splits)
+    div_ttm_ps = (
+        float(_ttm_dividend_ps(schedule.dividends, filing_date, schedule.splits))
+        if schedule.splits_entitled
+        else None
+    )
 
     logger.info(
         "polygon_financials_record_derived",
@@ -594,7 +642,7 @@ def _derive_v1_record(
         book_value_ps=float(book_value_ps),
         cfo_ps=float(cfo_ps),
         sales_ps=float(sales_ps),
-        div_ttm_ps=float(div_ttm_ps),
+        div_ttm_ps=div_ttm_ps,
     )
 
 
