@@ -5,12 +5,25 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import socket
+import ssl
 import threading
 import time
 from datetime import datetime, timezone
 from queue import Empty, Full, Queue
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
+import requests
 import websocket
 
 from rivus.adapters.polymarket.market_data.constant import POLYMARKET_MARKET_WS_URL
@@ -18,11 +31,13 @@ from rivus.adapters.polymarket.market_data.streaming_normalizer import (
     PolymarketStreamingNormalizer,
 )
 from rivus.core.contracts.market_event import EventType, MarketEvent
-from rivus.core.infra.failures.capture import failure_of, log_failure, no_detail
+from rivus.core.infra.failures.capture import failure_of, log_failure
 from rivus.core.infra.failures.lens import no_emit
 from rivus.core.market_data.client import Bar, MarketDataClient
+from rivus.core.market_data.fetch.errors import TransientVenueError, VenueHTTPError
 from rivus.core.market_data.types import GapRecoveryPolicy
 from rivus.core.prediction_markets.contracts.prediction_contract_spec import PredictionContractSpec
+from rivus.core.prediction_markets.data.errors import DataApiRetriesExhaustedError
 
 _CONNECT_TIMEOUT_SEC = 30.0
 _THREAD_JOIN_TIMEOUT_SEC = 5.0
@@ -32,8 +47,145 @@ _RECONNECT_DELAY_CAP_SEC = 30.0
 _MAX_RECONNECTS = 60
 _QUEUE_SIZE = 10_000
 _MAX_CONSECUTIVE_HEARTBEAT_MISSES = 3
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429})
+_TRANSIENT_TRANSPORT_MODULES = ("httpx", "httpcore", "urllib3")
+_TRANSIENT_TRANSPORT_ERROR_NAMES = frozenset(
+    {
+        "TimeoutException",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "NetworkError",
+        "ConnectError",
+        "ReadError",
+        "WriteError",
+        "CloseError",
+        "RemoteProtocolError",
+        "ProxyError",
+        "TransportError",
+        "Timeout",
+        "ConnectionError",
+        "ConnectTimeoutError",
+        "ReadTimeoutError",
+    }
+)
+_NON_TRANSIENT_RECONNECT_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    VenueHTTPError,
+    ssl.SSLCertVerificationError,
+    requests.exceptions.SSLError,
+)
+_TRANSIENT_RECONNECT_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    TransientVenueError,
+    DataApiRetriesExhaustedError,
+    ConnectionError,
+    TimeoutError,
+    socket.gaierror,
+    ssl.SSLError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+    websocket.WebSocketConnectionClosedException,
+    websocket.WebSocketTimeoutException,
+)
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _HasStatusCodeAttr(Protocol):
+    status_code: object
+
+
+@runtime_checkable
+class _HasHttpStatusAttr(Protocol):
+    http_status: object
+
+
+@runtime_checkable
+class _HasStatusAttr(Protocol):
+    status: object
+
+
+@runtime_checkable
+class _HasResponseAttr(Protocol):
+    response: object
+
+
+def _parse_structured_status(value: object) -> tuple[bool, int | None]:
+    if value is None:
+        return (False, None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return (True, None)
+    return (True, value)
+
+
+def _extract_structured_http_statuses(exc: BaseException) -> list[int | None]:
+    statuses: list[int | None] = []
+    if isinstance(exc, _HasStatusCodeAttr):
+        found, code = _parse_structured_status(exc.status_code)
+        if found:
+            statuses.append(code)
+    if isinstance(exc, _HasHttpStatusAttr):
+        found, code = _parse_structured_status(exc.http_status)
+        if found:
+            statuses.append(code)
+    if isinstance(exc, _HasStatusAttr):
+        found, code = _parse_structured_status(exc.status)
+        if found:
+            statuses.append(code)
+    if isinstance(exc, _HasResponseAttr) and exc.response is not None:
+        response = exc.response
+        if isinstance(response, _HasStatusCodeAttr):
+            found, code = _parse_structured_status(response.status_code)
+            if found:
+                statuses.append(code)
+        if isinstance(response, _HasStatusAttr):
+            found, code = _parse_structured_status(response.status)
+            if found:
+                statuses.append(code)
+    return statuses
+
+
+def _is_single_exception_transient(exc: BaseException) -> bool:
+    if not isinstance(exc, Exception):
+        return False
+    if isinstance(exc, _NON_TRANSIENT_RECONNECT_ERROR_TYPES):
+        return False
+    # Check every structured HTTP status before ConnectionError/OSError subclasses
+    # so permanent or conflicting statuses (e.g. 503 paired with 401) stay fatal.
+    statuses = _extract_structured_http_statuses(exc)
+    if statuses:
+        return all(
+            code is not None and (code in _TRANSIENT_HTTP_STATUSES or 500 <= code <= 599)
+            for code in statuses
+        )
+    if isinstance(exc, _TRANSIENT_RECONNECT_ERROR_TYPES):
+        return True
+    root_module = type(exc).__module__.split(".", 1)[0]
+    return (
+        root_module in _TRANSIENT_TRANSPORT_MODULES
+        and type(exc).__name__ in _TRANSIENT_TRANSPORT_ERROR_NAMES
+    )
+
+
+def _is_transient_reconnect_error(exc: BaseException) -> bool:
+    """Return True only when the exception and its entire chain are transient."""
+    visited: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        current_id = id(current)
+        if current_id in visited:
+            continue
+        visited.add(current_id)
+        if not _is_single_exception_transient(current):
+            return False
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None and not current.__suppress_context__:
+            stack.append(current.__context__)
+    return True
 
 
 class PolymarketContinuityGapError(ConnectionError):
@@ -851,7 +1003,14 @@ class PolymarketStreamingClient(MarketDataClient):
         )
         return False
 
-    def _run_reconnect_callback(self) -> bool:
+    def _run_reconnect_callback(
+        self,
+        *,
+        attempt: int = 1,
+        max_attempts: int = 1,
+        retry_delay_s: float = 0.0,
+        connection_epoch: int | None = None,
+    ) -> bool:
         on_reconnect = self._on_reconnect
         if on_reconnect is None:
             return True
@@ -859,15 +1018,85 @@ class PolymarketStreamingClient(MarketDataClient):
         def _invoke() -> None:
             on_reconnect(datetime.now(timezone.utc))
 
-        failure = failure_of("polymarket_streaming.reconnect_callback", _invoke, project=no_detail)
+        failure = failure_of(
+            "polymarket_streaming.reconnect_callback",
+            _invoke,
+            project=_is_transient_reconnect_error,
+        )
         if failure is None:
             return True
+        if failure.detail:
+            logger.warning(
+                "polymarket_reconnect_callback_transient_failure",
+                extra={
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                    "retry_delay_s": retry_delay_s,
+                    "error_type": failure.error_type,
+                    "error": failure.summary,
+                },
+            )
+            return False
+        with self._inbound_condition:
+            if connection_epoch is not None and self._recovery_superseded_locked(connection_epoch):
+                return False
+            transitioned = self._transition_to_fatal_locked(
+                PolymarketContinuityGapError(
+                    f"Polymarket continuity recovery failed: {failure.summary}"
+                )
+            )
+        if transitioned and self._ws is not None:
+            self._ws.close()
+        return False
+
+    def _recovery_superseded_locked(self, connection_epoch: int) -> bool:
+        return (
+            self._disconnect_requested
+            or self._fatal_error is not None
+            or not self._connected
+            or self._connection_sequence != connection_epoch
+        )
+
+    def _recover_after_reconnect(self, connection_epoch: int) -> None:
+        if self._on_reconnect is None:
+            return
+        for attempt in range(1, self._max_reconnects + 1):
+            with self._inbound_condition:
+                if self._recovery_superseded_locked(connection_epoch):
+                    return
+            is_last_attempt = attempt == self._max_reconnects
+            retry_delay = (
+                0.0
+                if is_last_attempt
+                else min(
+                    self._reconnect_delay * (2 ** (attempt - 1)),
+                    self._reconnect_delay_cap,
+                )
+            )
+            if self._run_reconnect_callback(
+                attempt=attempt,
+                max_attempts=self._max_reconnects,
+                retry_delay_s=retry_delay,
+                connection_epoch=connection_epoch,
+            ):
+                return
+            with self._inbound_condition:
+                if self._recovery_superseded_locked(connection_epoch):
+                    return
+                if is_last_attempt:
+                    break
+                superseded = self._inbound_condition.wait_for(
+                    functools.partial(self._recovery_superseded_locked, connection_epoch),
+                    timeout=retry_delay,
+                )
+                if superseded:
+                    return
         self._set_fatal(
             PolymarketContinuityGapError(
-                f"Polymarket continuity recovery failed: {failure.summary}"
+                "Polymarket continuity recovery retries exhausted "
+                f"after {self._max_reconnects} attempts"
             )
         )
-        return False
 
     def _reconnect_loop(self) -> None:
         worker_thread = threading.current_thread()
@@ -914,7 +1143,7 @@ class PolymarketStreamingClient(MarketDataClient):
                         )
                         transport_restored = True
                 if transport_restored:
-                    self._run_reconnect_callback()  # a failure has already set fatal
+                    self._recover_after_reconnect(connection_epoch)
                     return
                 ws.close()
             error = self._last_transport_error
