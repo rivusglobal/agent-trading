@@ -66,6 +66,7 @@ from rivus.core.trading.engine.orders.stop_types import (
     whole_exit,
 )
 from rivus.core.trading.engine.orders.types import (
+    BarTrade,
     BarTurn,
     MarketFillRequest,
     PartialRemainderPolicy,
@@ -240,6 +241,8 @@ class _FillPass:
     ended_stops: set[str] = field(default_factory=set)
     # Whether a LIMIT order filled in this pass (live triggered stops may need raising).
     limit_filled: bool = False
+    # Optional sub-bar trades observed within ``bar`` for post-order market fills.
+    bar_trades: Optional[Tuple[BarTrade, ...]] = None
 
     def __post_init__(self) -> None:
         self.ended = _held(self.portfolio, self.bar.instrument_id) == 0
@@ -341,6 +344,9 @@ class PendingOrderQueue:
         # reason when the order may not fill there (A-share limit-lock). A refused
         # attempt keeps the order queued for the next bar, like any unfilled market order.
         self.market_fill_gate: Optional[Callable[[PendingOrder, Bar], Optional[str]]] = None
+        # Optional source of observed sub-bar trade prints for post-order market fills: returns
+        # ``None`` when the caller only has OHLCV data, or a sequence of trades inside ``bar``.
+        self.bar_trades_source: Optional[Callable[[Bar], Optional[Sequence[BarTrade]]]] = None
         # Enforced during ``try_fill_all`` and ``fill_turn`` while the engine is in loss-guard
         # close-only mode: every non-engine-owned order is capped to reducing the live portfolio.
         self.close_only: bool = False
@@ -473,7 +479,13 @@ class PendingOrderQueue:
     ) -> None:
         """Add a pending order to the queue. ``placed_at`` is the paper wall-clock instant: no
         price from before it may fill these terms; a bar that closed earlier is matched against the
-        order it supersedes, which was still resting then."""
+        order it supersedes, which was still resting then. When sub-bar ``bar_trades`` are
+        supplied via ``bar_trades_source``, ``TurnOffer.bar_trades``, or
+        ``MarketFillRequest.bar_trades`` (not carried on ``Bar``), market fills only consider
+        trades in ``[max(placed_at, bar.timestamp), bar.end_ts)`` (first eligible trade price and
+        volume from that window only); OHLCV-only callers retain bar-level semantics because
+        ``Bar`` carries no sub-bar trade timestamps. ``BarVolumeBudget`` caps conservatively
+        bar-wide across competing fills in the same pass."""
         if placed_at is not None:
             self._placed[order.order_id] = (placed_at, order)
             older = self._placed.pop(supersedes_order_id or "", None)
@@ -577,6 +589,24 @@ class PendingOrderQueue:
                 run.remaining.append(pending)
         return self._finish(run, release_flat_stops=bool(run.trades))
 
+    def _resolve_bar_trades(
+        self, bar: Bar, supplied: Optional[Tuple[BarTrade, ...]] = None
+    ) -> Optional[Tuple[BarTrade, ...]]:
+        if supplied is not None:
+            return supplied
+        if self.bar_trades_source is None:
+            return None
+        trades = self.bar_trades_source(bar)
+        return None if trades is None else tuple(trades)
+
+    def _placed_at_for(
+        self, pending: PendingOrder, override: Optional[datetime]
+    ) -> Optional[datetime]:
+        if override is not None:
+            return override
+        placed_entry = self._placed.get(pending.order_id)
+        return None if placed_entry is None else placed_entry[0]
+
     def try_fill_all(
         self,
         bar: Bar,
@@ -622,6 +652,7 @@ class PendingOrderQueue:
                 portfolio=portfolio,
                 reference_bar=reference_bar,
                 close_only=self.close_only,
+                bar_trades=self._resolve_bar_trades(bar),
             )
         )
 
@@ -640,6 +671,7 @@ class PendingOrderQueue:
             close_only=self.close_only,
             turn=offer.turn,
             engine_stop=offer.engine_stop,
+            bar_trades=self._resolve_bar_trades(offer.bar, offer.bar_trades),
         )
         disposition = self._fill_all(run)
         if offer.turn is BarTurn.STOP:
@@ -997,13 +1029,19 @@ class PendingOrderQueue:
             return False, Decimal("0")
         return True, judged.limit_price if judged.quantity < 0 else -judged.limit_price
 
-    def _fill_on_bar(self, pending: PendingOrder, run: _FillPass) -> None:
+    def _fill_on_bar(
+        self,
+        pending: PendingOrder,
+        run: _FillPass,
+        *,
+        placed_at: Optional[datetime] = None,
+    ) -> None:
         if pending.order_type == SignalOrderType.STOP:
             self._fill_stop_on_bar(pending, run)
         elif pending.order_type == SignalOrderType.LIMIT:
             self._fill_limit_on_bar(pending, run)
         elif pending.order_type == SignalOrderType.MARKET:
-            self._fill_market_on_bar(pending, run)
+            self._fill_market_on_bar(pending, run, placed_at=placed_at)
 
     def _resting_during(self, order: PendingOrder, price_end: datetime) -> Optional[PendingOrder]:
         """The terms of ``order`` that existed before a bar ending at ``price_end`` closed:
@@ -1026,7 +1064,9 @@ class PendingOrderQueue:
         """Match a late bar against the superseded terms. A fill consumes the replacement too
         (the venue would have refused to cancel a filled order); no fill leaves it queued."""
         trades, kept, released = len(run.trades), len(run.remaining), len(run.released)
-        self._fill_on_bar(resting, run)
+        superseded_versions = self._superseded.get(pending.order_id)
+        superseded_placed_at = superseded_versions[0][0] if superseded_versions else None
+        self._fill_on_bar(resting, run, placed_at=superseded_placed_at)
         if len(run.trades) == trades:
             if len(run.remaining) > kept:
                 versions = self._superseded[pending.order_id]
@@ -1494,7 +1534,13 @@ class PendingOrderQueue:
             self._book_fill(kept, fillable, booked, closing=closing, rests=rests),
         )
 
-    def _fill_market_on_bar(self, pending: PendingOrder, run: _FillPass) -> None:
+    def _fill_market_on_bar(
+        self,
+        pending: PendingOrder,
+        run: _FillPass,
+        *,
+        placed_at: Optional[datetime] = None,
+    ) -> None:
         if self._kept_stale(pending, run, "market_order_skipped_stale_after_flatten"):
             return
         fillable = self._fillable(pending, run.portfolio, close_only=run.close_only)
@@ -1538,6 +1584,8 @@ class PendingOrderQueue:
                 quantity=order_qty,
                 reduce_only=closing,
                 reference_bar=run.reference_bar,
+                placed_at=self._placed_at_for(pending, placed_at),
+                bar_trades=run.bar_trades,
             ),
             run.bar,
             run.timestamp,

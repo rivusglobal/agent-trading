@@ -6,12 +6,31 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import IntEnum, StrEnum
-from typing import Optional
+from typing import Optional, Tuple
 
 from rivus.core.contracts.pending_order import PendingOrder
 from rivus.core.contracts.portfolio import Trade
 from rivus.core.contracts.signal import Signal, SignalOrderType
 from rivus.core.market_data.bars.bar_builder import Bar
+
+
+@dataclass(frozen=True)
+class BarTrade:
+    """One observed trade print within a bar, used for post-order market fills."""
+
+    timestamp: datetime
+    price: Decimal
+    size: Decimal
+
+    def __post_init__(self) -> None:
+        if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
+            raise ValueError(
+                f"BarTrade.timestamp must be timezone-aware, got naive {self.timestamp!r}"
+            )
+        if not self.price.is_finite() or self.price <= 0:
+            raise ValueError(f"BarTrade.price must be finite and positive, got {self.price!r}")
+        if not self.size.is_finite() or self.size <= 0:
+            raise ValueError(f"BarTrade.size must be finite and positive, got {self.size!r}")
 
 
 @dataclass(frozen=True)
@@ -25,6 +44,11 @@ class MarketFillRequest:
     ``reference_bar``: the causal sealed bar strictly prior to the execution bar,
     used by simulated execution-policy executors so limit pricing never reads
     the execution bar's own OHLC.
+    ``placed_at``: optional order placement instant. When both ``placed_at`` and
+    ``bar_trades`` are supplied, simulated market fills only consider trades with
+    ``max(placed_at, bar.timestamp) <= trade.timestamp < bar.end_ts`` (first eligible trade
+    price and volume from that window only). ``bar_trades=None`` keeps OHLCV-only bar semantics;
+    ``bar_trades=()`` means no observed trades occurred in the bar.
     """
 
     instrument_id: str
@@ -32,6 +56,16 @@ class MarketFillRequest:
     quantity: Decimal
     reduce_only: bool
     reference_bar: Optional[Bar] = None
+    placed_at: Optional[datetime] = None
+    bar_trades: Optional[Tuple[BarTrade, ...]] = None
+
+    def __post_init__(self) -> None:
+        if self.placed_at is not None and (
+            self.placed_at.tzinfo is None or self.placed_at.utcoffset() is None
+        ):
+            raise ValueError(
+                f"MarketFillRequest.placed_at must be timezone-aware, got naive {self.placed_at!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -62,13 +96,15 @@ class BarTurn(IntEnum):
 @dataclass(frozen=True)
 class TurnOffer:
     """One bar, ending at ``end``, offered to the orders of one ``turn``. ``engine_stop`` is the
-    price of the protective stop that the bar reaches, which is no order of the queue."""
+    price of the protective stop that the bar reaches, which is no order of the queue.
+    ``bar_trades`` carries observed sub-bar trade prints when the caller has them."""
 
     turn: BarTurn
     bar: Bar
     end: datetime
     reference_bar: Optional[Bar] = None
     engine_stop: Optional[Decimal] = None
+    bar_trades: Optional[Tuple[BarTrade, ...]] = None
 
 
 class OrderSizingMark(StrEnum):

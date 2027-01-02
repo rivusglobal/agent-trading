@@ -1,0 +1,632 @@
+"""Unit and queue-level tests for post-order market fills using sub-bar trades."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
+
+import pytest
+
+from rivus.core.contracts.pending_order import PendingOrder
+from rivus.core.contracts.portfolio import Portfolio, Position
+from rivus.core.contracts.signal import Signal, SignalOrderType, SignalType
+from rivus.core.contracts.types import OrderDeclineReason
+from rivus.core.market_data.bars.bar_builder import Bar, Frequency
+from rivus.core.trading.engine.execution.adapter import SimulatedAdapter, SimulatedFillSettings
+from rivus.core.trading.engine.fill.types import FillVolumeBasis
+from rivus.core.trading.engine.market.exchange_event import ExchangeEventKind
+from rivus.core.trading.engine.orders.pending_order_queue import PendingOrderQueue
+from rivus.core.trading.engine.orders.types import (
+    BarTrade,
+    BarTurn,
+    MarketFillRequest,
+    PartialRemainderPolicy,
+    SubmitOrder,
+    TurnOffer,
+)
+from rivus.core.trading.engine.simulation_exchange import SimulationExchange
+
+_INST = "venue_a:SYNTH-YES"
+_T0 = datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc)
+_ZERO_SETTINGS = SimulatedFillSettings(fees_maker_bps=0.0, fees_taker_bps=0.0, slippage_bps=0.0)
+
+
+def _signal(signal_id: str, ts: datetime, qty: Decimal) -> Signal:
+    return Signal(
+        signal_id=signal_id,
+        strategy_id="test-strat",
+        instrument_id=_INST,
+        timestamp=ts,
+        confidence=1.0,
+        signal_type=SignalType.TARGET_QUANTITY,
+        value=qty,
+        order_type=SignalOrderType.MARKET,
+    )
+
+
+def _market_order(
+    order_id: str,
+    created_at: datetime,
+    qty: Decimal,
+    *,
+    ttl_bars: int | None = 1,
+) -> PendingOrder:
+    return PendingOrder(
+        order_id=order_id,
+        signal=_signal(order_id, created_at, qty),
+        instrument_id=_INST,
+        quantity=qty,
+        order_type=SignalOrderType.MARKET,
+        trigger_price=None,
+        limit_price=None,
+        created_bar_timestamp=created_at,
+        ttl_bars=ttl_bars,
+    )
+
+
+def _queue_with_trades(
+    trades: tuple[BarTrade, ...],
+    policy: PartialRemainderPolicy = PartialRemainderPolicy.DROP,
+) -> PendingOrderQueue:
+    queue = PendingOrderQueue(partial_remainder=policy)
+    queue.bar_trades_source = lambda _bar: trades
+    return queue
+
+
+def _portfolio(qty: Decimal = Decimal("0"), cash: Decimal = Decimal("10000")) -> Portfolio:
+    positions: dict[str, Position] = {}
+    if qty != 0:
+        positions[_INST] = Position(
+            instrument_id=_INST,
+            quantity=qty,
+            entry_price=Decimal("0.55"),
+            current_price=Decimal("0.55"),
+        )
+    return Portfolio(timestamp=_T0, cash=cash, positions=positions)
+
+
+def _bar(start: datetime, frequency: Frequency, trades: tuple[BarTrade, ...]) -> Bar:
+    return Bar(
+        instrument_id=_INST,
+        timestamp=start,
+        frequency=frequency,
+        open=float(trades[0].price),
+        high=float(max(t.price for t in trades)),
+        low=float(min(t.price for t in trades)),
+        close=float(trades[-1].price),
+        volume=float(sum((t.size for t in trades), Decimal("0"))),
+        trade_count=len(trades),
+        is_sealed=True,
+    )
+
+
+def test_mid_bar_market_order_uses_first_post_order_trade_and_volume() -> None:
+    bar_start = _T0 + timedelta(minutes=53)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("200")),
+        BarTrade(bar_start + timedelta(seconds=35), Decimal("0.61"), Decimal("20")),
+        BarTrade(bar_start + timedelta(seconds=40), Decimal("0.64"), Decimal("30")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    queue = _queue_with_trades(trades)
+    queue.add(_market_order("m1", bar_start, Decimal("40")), placed_at=placed_at)
+
+    disposition = queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio())
+    assert len(disposition.filled) == 1
+    fill = disposition.filled[0]
+    assert fill.price == Decimal("0.61")
+    assert fill.requested_price == Decimal("0.61")
+    assert fill.quantity == Decimal("40")
+    assert disposition.retained == []
+
+
+def test_hourly_order_placed_five_seconds_past_hour_fills_in_same_bar() -> None:
+    placed_at = _T0 + timedelta(seconds=5)
+    trades = (
+        BarTrade(_T0 + timedelta(seconds=2), Decimal("0.50"), Decimal("500")),
+        BarTrade(_T0 + timedelta(seconds=8), Decimal("0.52"), Decimal("40")),
+        BarTrade(_T0 + timedelta(minutes=15), Decimal("0.55"), Decimal("60")),
+    )
+    hourly_bar = _bar(_T0, Frequency.H_1, trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    queue = _queue_with_trades(trades)
+    queue.add(_market_order("h1", _T0, Decimal("80")), placed_at=placed_at)
+
+    disposition = queue.try_fill_all(hourly_bar, hourly_bar.end_ts, adapter, _portfolio())
+    assert len(disposition.filled) == 1
+    fill = disposition.filled[0]
+    assert fill.timestamp == _T0 + timedelta(hours=1)
+    assert fill.price == Decimal("0.52")
+    assert fill.quantity == Decimal("80")
+    assert disposition.retained == []
+
+
+def test_order_after_all_trades_stays_pending_until_post_order_trade_or_ttl() -> None:
+    bar1_start = _T0 + timedelta(minutes=53)
+    placed_at = bar1_start + timedelta(seconds=30)
+    bar1_trades = (BarTrade(bar1_start + timedelta(seconds=4), Decimal("0.56"), Decimal("100")),)
+    bar1 = _bar(bar1_start, Frequency.M_1, bar1_trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    bar2_start = bar1.end_ts
+    bar2_trades = (BarTrade(bar2_start + timedelta(seconds=2), Decimal("0.62"), Decimal("25")),)
+    bar2 = _bar(bar2_start, Frequency.M_1, bar2_trades)
+    trades_by_start = {bar1_start: bar1_trades, bar2_start: bar2_trades}
+
+    queue_wait = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    queue_wait.bar_trades_source = lambda b: trades_by_start[b.timestamp]
+    queue_wait.add(_market_order("m-wait", bar1_start, Decimal("10"), ttl_bars=2), placed_at)
+    first = queue_wait.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio())
+    assert first.filled == []
+    assert [o.order_id for o in first.retained] == ["m-wait"]
+    assert queue_wait.tick(_INST, at=bar1.end_ts).released == []
+
+    second = queue_wait.try_fill_all(bar2, bar2.end_ts, adapter, _portfolio())
+    assert len(second.filled) == 1
+    assert second.filled[0].price == Decimal("0.62")
+    assert second.filled[0].quantity == Decimal("10")
+
+    queue_exp = _queue_with_trades(bar1_trades)
+    queue_exp.add(_market_order("m-exp", bar1_start, Decimal("10"), ttl_bars=1), placed_at)
+    unfilled = queue_exp.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio())
+    assert unfilled.filled == []
+    expired = queue_exp.tick(_INST, at=bar1.end_ts)
+    assert [o.order_id for o in expired.released] == ["m-exp"]
+
+
+def test_order_placed_at_exact_trade_timestamp_is_eligible() -> None:
+    bar_start = _T0 + timedelta(minutes=53)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("100")),
+        BarTrade(placed_at, Decimal("0.61"), Decimal("25")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    queue = _queue_with_trades(trades)
+    queue.add(_market_order("m-eq", bar_start, Decimal("30")), placed_at=placed_at)
+
+    disposition = queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio())
+    assert len(disposition.filled) == 1
+    assert disposition.filled[0].price == Decimal("0.61")
+    assert disposition.filled[0].quantity == Decimal("25")
+    assert disposition.dropped_remainders == {"m-eq": Decimal("5")}
+
+
+@pytest.mark.parametrize("policy", [PartialRemainderPolicy.DROP, PartialRemainderPolicy.REST])
+def test_volume_cap_counts_only_post_order_volume(policy: PartialRemainderPolicy) -> None:
+    bar_start = _T0 + timedelta(minutes=10)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("200")),
+        BarTrade(bar_start + timedelta(seconds=35), Decimal("0.61"), Decimal("20")),
+        BarTrade(bar_start + timedelta(seconds=40), Decimal("0.64"), Decimal("30")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades)
+    adapter = SimulatedAdapter(
+        SimulatedFillSettings(
+            fees_maker_bps=0.0,
+            fees_taker_bps=0.0,
+            slippage_bps=0.0,
+            max_participation_rate=Decimal("0.5"),
+        )
+    )
+    queue = _queue_with_trades(trades, policy=policy)
+    queue.add(_market_order("m-cap", bar_start, Decimal("100"), ttl_bars=2), placed_at)
+
+    disposition = queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio())
+    assert len(disposition.filled) == 1
+    fill = disposition.filled[0]
+    assert fill.price == Decimal("0.61")
+    assert fill.quantity == Decimal("25")
+    assert fill.ordered_quantity == Decimal("100")
+    if policy is PartialRemainderPolicy.DROP:
+        assert disposition.dropped_remainders == {"m-cap": Decimal("75")}
+        assert disposition.retained == []
+    else:
+        assert disposition.dropped_remainders == {}
+        assert [(o.order_id, o.quantity) for o in disposition.retained] == [
+            ("m-cap", Decimal("75"))
+        ]
+
+
+def test_buy_and_sell_slippage_and_out_of_order_and_future_trade_exclusion() -> None:
+    bar_start = _T0 + timedelta(minutes=20)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=40), Decimal("0.64"), Decimal("30")),
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("200")),
+        BarTrade(bar_start + timedelta(seconds=35), Decimal("0.60"), Decimal("20")),
+        # Belongs to the next bar [bar.end_ts, ...) and must be excluded.
+        BarTrade(bar_start + timedelta(minutes=1), Decimal("0.90"), Decimal("500")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades[:3])
+    adapter = SimulatedAdapter(
+        SimulatedFillSettings(fees_maker_bps=0.0, fees_taker_bps=0.0, slippage_bps=100.0)
+    )
+
+    buy_res = adapter.try_fill_market_order(
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="b1",
+            quantity=Decimal("100"),
+            reduce_only=False,
+            placed_at=placed_at,
+            bar_trades=trades,
+        ),
+        bar,
+        bar.end_ts,
+    )
+    assert buy_res.filled and buy_res.partial and buy_res.trade is not None
+    assert buy_res.trade.requested_price == Decimal("0.60")
+    assert buy_res.trade.price == Decimal("0.606")
+    assert buy_res.trade.quantity == Decimal("50")
+    assert buy_res.remaining_quantity == Decimal("50")
+
+    sell_res = adapter.try_fill_market_order(
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="s1",
+            quantity=Decimal("-100"),
+            reduce_only=True,
+            placed_at=placed_at,
+            bar_trades=trades,
+        ),
+        bar,
+        bar.end_ts,
+    )
+    assert sell_res.filled and sell_res.partial and sell_res.trade is not None
+    assert sell_res.trade.requested_price == Decimal("0.60")
+    assert sell_res.trade.price == Decimal("0.594")
+    assert sell_res.trade.quantity == Decimal("-50")
+    assert sell_res.remaining_quantity == Decimal("-50")
+
+
+def test_limit_stop_closed_bar_and_backtest_boundary_regressions() -> None:
+    bar_start = _T0 + timedelta(minutes=30)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("100")),
+        BarTrade(bar_start + timedelta(seconds=35), Decimal("0.61"), Decimal("20")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    # Backtest (placed_at=None) keeps exact bar-open semantics and full bar volume.
+    bt_queue = _queue_with_trades(trades)
+    bt_queue.add(_market_order("bt-m", _T0, Decimal("100")))
+    bt = bt_queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio())
+    assert len(bt.filled) == 1
+    assert bt.filled[0].price == Decimal("0.56")
+    assert bt.filled[0].quantity == Decimal("100")
+
+    # Closed bar (bar.end_ts <= placed_at) is skipped.
+    closed_queue = _queue_with_trades(trades)
+    closed_queue.add(_market_order("cl-m", _T0, Decimal("10")), placed_at=bar.end_ts)
+    closed = closed_queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio())
+    assert closed.filled == []
+    assert [o.order_id for o in closed.retained] == ["cl-m"]
+
+    # Resting limit order fills at limit price against OHLC.
+    lim_sig = Signal(
+        signal_id="lim-1",
+        strategy_id="test-strat",
+        instrument_id=_INST,
+        timestamp=bar_start,
+        confidence=1.0,
+        signal_type=SignalType.TARGET_QUANTITY,
+        value=Decimal("10"),
+        order_type=SignalOrderType.LIMIT,
+        limit_price=Decimal("0.58"),
+    )
+    lim_queue = _queue_with_trades(trades)
+    lim_queue.add(
+        PendingOrder(
+            order_id="lim-1",
+            signal=lim_sig,
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.LIMIT,
+            trigger_price=None,
+            limit_price=Decimal("0.58"),
+            created_bar_timestamp=bar_start,
+            ttl_bars=1,
+        ),
+        placed_at=placed_at,
+    )
+    lim = lim_queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio())
+    assert len(lim.filled) == 1
+    assert lim.filled[0].price == Decimal("0.58")
+
+    # Resting stop order triggers against bar low as before.
+    stp_sig = Signal(
+        signal_id="stp-1",
+        strategy_id="test-strat",
+        instrument_id=_INST,
+        timestamp=bar_start,
+        confidence=1.0,
+        signal_type=SignalType.TARGET_QUANTITY,
+        value=Decimal("-10"),
+        order_type=SignalOrderType.STOP,
+        stop_price=Decimal("0.57"),
+    )
+    stop_queue = _queue_with_trades(trades)
+    stop_queue.add(
+        PendingOrder(
+            order_id="stp-1",
+            signal=stp_sig,
+            instrument_id=_INST,
+            quantity=Decimal("-10"),
+            order_type=SignalOrderType.STOP,
+            trigger_price=Decimal("0.57"),
+            limit_price=None,
+            created_bar_timestamp=bar_start,
+            ttl_bars=1,
+            reduce_only=True,
+        ),
+        placed_at=placed_at,
+    )
+    stp = stop_queue.try_fill_all(bar, bar.end_ts, adapter, _portfolio(Decimal("10")))
+    assert len(stp.filled) == 1
+    assert stp.filled[0].quantity == Decimal("-10")
+
+
+def test_simulation_exchange_and_competing_post_order_fills_respect_budget() -> None:
+    bar_start = _T0 + timedelta(minutes=15)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("200")),
+        BarTrade(bar_start + timedelta(seconds=35), Decimal("0.61"), Decimal("20")),
+        BarTrade(bar_start + timedelta(seconds=40), Decimal("0.64"), Decimal("30")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    exchange = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+        placement_clock=lambda: placed_at,
+    )
+    exchange.bind(lambda: adapter, lambda: _portfolio())
+    calls = 0
+
+    def _source(_bar: Bar) -> tuple[BarTrade, ...]:
+        nonlocal calls
+        calls += 1
+        return trades
+
+    exchange.set_bar_trades_source(_source)
+    for oid, qty in (("c1", Decimal("35")), ("c2", Decimal("35"))):
+        exchange.submit(
+            SubmitOrder(
+                order_id=oid,
+                signal=_signal(oid, bar_start, qty),
+                instrument_id=_INST,
+                quantity=qty,
+                order_type=SignalOrderType.MARKET,
+                stop_price=None,
+                limit_price=None,
+                created_bar_end=bar_start,
+                ttl_bars=1,
+            )
+        )
+
+    events = exchange.on_bar(bar, bar.end_ts)
+    fills = [
+        e.trade
+        for e in events
+        if e.kind in (ExchangeEventKind.FILL, ExchangeEventKind.PARTIAL_FILL)
+        and e.trade is not None
+    ]
+    assert calls == 1
+    assert [(f.price, f.quantity) for f in fills] == [
+        (Decimal("0.61"), Decimal("35")),
+        (Decimal("0.61"), Decimal("15")),
+    ]
+
+
+def test_turn_offer_carries_bar_trades_for_post_order_market_fill() -> None:
+    bar_start = _T0 + timedelta(minutes=25)
+    placed_at = bar_start + timedelta(seconds=30)
+    trades = (
+        BarTrade(bar_start + timedelta(seconds=4), Decimal("0.56"), Decimal("100")),
+        BarTrade(bar_start + timedelta(seconds=35), Decimal("0.61"), Decimal("20")),
+    )
+    bar = _bar(bar_start, Frequency.M_1, trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    queue = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    queue.add(_market_order("t1", bar_start, Decimal("10")), placed_at=placed_at)
+
+    offer = TurnOffer(BarTurn.AT_THE_OPEN, bar, bar.end_ts, bar_trades=trades)
+    disposition = queue.fill_turn(offer, adapter, _portfolio())
+    assert [(f.price, f.quantity) for f in disposition.filled] == [(Decimal("0.61"), Decimal("10"))]
+
+
+def test_superseded_order_uses_its_own_placed_at_with_bar_trades() -> None:
+    wall = [_T0 + timedelta(seconds=30)]
+    old_trades = (
+        BarTrade(_T0 + timedelta(seconds=4), Decimal("0.56"), Decimal("100")),
+        BarTrade(_T0 + timedelta(seconds=35), Decimal("0.61"), Decimal("20")),
+    )
+    old_bar = _bar(_T0, Frequency.M_1, old_trades)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    exchange = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+        placement_clock=lambda: wall[0],
+    )
+    exchange.bind(lambda: adapter, lambda: _portfolio())
+    exchange.set_bar_trades_source(lambda _bar: old_trades)
+    exchange.submit(
+        SubmitOrder(
+            order_id="old-1",
+            signal=_signal("old-1", _T0 - timedelta(minutes=1), Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0 - timedelta(minutes=1),
+            ttl_bars=2,
+        )
+    )
+    wall[0] = _T0 + timedelta(minutes=5)
+    exchange.cancel_matching(_INST)
+    exchange.submit(
+        replace(
+            SubmitOrder(
+                order_id="new-1",
+                signal=_signal("new-1", _T0 + timedelta(minutes=4), Decimal("10")),
+                instrument_id=_INST,
+                quantity=Decimal("10"),
+                order_type=SignalOrderType.MARKET,
+                stop_price=None,
+                limit_price=None,
+                created_bar_end=_T0 + timedelta(minutes=4),
+                ttl_bars=2,
+            ),
+            supersedes_order_id="old-1",
+        )
+    )
+    events = exchange.on_bar(old_bar, old_bar.end_ts)
+    fills = [e.trade for e in events if e.kind is ExchangeEventKind.FILL and e.trade is not None]
+    assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.61"), Decimal("10"))]
+
+
+def test_bar_trades_validation_and_side_volume_refusal_and_empty_tape() -> None:
+    placed_at = _T0 + timedelta(seconds=30)
+    pre_trade = BarTrade(_T0 + timedelta(seconds=4), Decimal("0.56"), Decimal("10"))
+    bar = _bar(_T0, Frequency.M_1, (pre_trade,))
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    empty_res = adapter.try_fill_market_order(
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="e1",
+            quantity=Decimal("5"),
+            reduce_only=False,
+            placed_at=placed_at,
+            bar_trades=(),
+        ),
+        bar,
+        bar.end_ts,
+    )
+    assert not empty_res.filled and empty_res.declined is None
+
+    side_adapter = SimulatedAdapter(
+        SimulatedFillSettings(fill_volume_basis=FillVolumeBasis.SAME_SIDE_TAKER)
+    )
+    with pytest.raises(ValueError, match="fill_volume_basis"):
+        side_adapter.try_fill_market_order(
+            MarketFillRequest(
+                instrument_id=_INST,
+                order_id="side1",
+                quantity=Decimal("5"),
+                reduce_only=False,
+                placed_at=placed_at,
+                bar_trades=(BarTrade(placed_at, Decimal("0.61"), Decimal("10")),),
+            ),
+            bar,
+            bar.end_ts,
+        )
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        BarTrade(datetime(2026, 5, 1, 0, 0), Decimal("0.61"), Decimal("10"))
+    with pytest.raises(ValueError, match="finite and positive"):
+        BarTrade(placed_at, Decimal("0"), Decimal("10"))
+    with pytest.raises(ValueError, match="finite and positive"):
+        BarTrade(placed_at, Decimal("0.61"), Decimal("-1"))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="n1",
+            quantity=Decimal("5"),
+            reduce_only=False,
+            placed_at=datetime(2026, 5, 1, 0, 0),
+        )
+
+    class _NullOffsetTz(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return None
+
+    null_offset_ts = datetime(2026, 5, 1, 0, 0, tzinfo=_NullOffsetTz())
+    with pytest.raises(ValueError, match="timezone-aware"):
+        BarTrade(null_offset_ts, Decimal("0.61"), Decimal("10"))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="n2",
+            quantity=Decimal("5"),
+            reduce_only=False,
+            placed_at=null_offset_ts,
+        )
+    assert OrderDeclineReason.BAR_VOLUME_TAKEN is not None
+
+
+def test_pre_bar_stray_trade_excluded_when_placed_before_bar_start() -> None:
+    placed_at = _T0
+    bar_start = _T0 + timedelta(minutes=1)
+    stray_pre_bar = BarTrade(_T0 + timedelta(seconds=30), Decimal("0.40"), Decimal("500"))
+    in_bar_first = BarTrade(bar_start, Decimal("0.70"), Decimal("30"))
+    in_bar_second = BarTrade(bar_start + timedelta(seconds=20), Decimal("0.72"), Decimal("20"))
+    bar = _bar(bar_start, Frequency.M_1, (in_bar_first, in_bar_second))
+    mixed_trades = (stray_pre_bar, in_bar_first, in_bar_second)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    direct = adapter.try_fill_market_order(
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="d1",
+            quantity=Decimal("100"),
+            reduce_only=False,
+            placed_at=placed_at,
+            bar_trades=mixed_trades,
+        ),
+        bar,
+        bar.end_ts,
+    )
+    assert direct.filled and direct.partial and direct.trade is not None
+    assert direct.trade.requested_price == Decimal("0.70")
+    assert direct.trade.price == Decimal("0.70")
+    assert direct.trade.quantity == Decimal("50")
+    assert direct.remaining_quantity == Decimal("50")
+
+    exchange = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+        placement_clock=lambda: placed_at,
+    )
+    exchange.bind(lambda: adapter, lambda: _portfolio())
+    exchange.set_bar_trades_source(lambda _bar: mixed_trades)
+    exchange.submit(
+        SubmitOrder(
+            order_id="e-prebar",
+            signal=_signal("e-prebar", _T0, Decimal("100")),
+            instrument_id=_INST,
+            quantity=Decimal("100"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+        )
+    )
+    events = exchange.on_bar(bar, bar.end_ts)
+    fills = [
+        e.trade
+        for e in events
+        if e.kind in (ExchangeEventKind.FILL, ExchangeEventKind.PARTIAL_FILL)
+        and e.trade is not None
+    ]
+    assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.70"), Decimal("50"))]
