@@ -10,7 +10,7 @@ import math
 import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import (
@@ -20,6 +20,7 @@ from typing import (
     Mapping,
     Optional,
     Protocol,
+    Tuple,
     Union,
     cast,
     runtime_checkable,
@@ -61,7 +62,7 @@ from rivus.core.trading.engine.orders.stop_types import (
     StopFillRequest,
     stop_crossed,
 )
-from rivus.core.trading.engine.orders.types import MarketFillRequest, SettledOrder
+from rivus.core.trading.engine.orders.types import BarTrade, MarketFillRequest, SettledOrder
 from rivus.core.trading.engine.risk.pre_trade_admission import BinaryPriceOutOfRangeError
 from rivus.core.trading.engine.thin_bar import is_thin_flat_bar
 from rivus.core.trading.engine.venue.constraints_source import (
@@ -152,6 +153,49 @@ def _slipped_stop_start(
     if quantity > 0:
         return stop_price.max(bar_open) * (1 + slip)
     return stop_price.min(bar_open) * (1 - slip)
+
+
+def _post_order_market_slice(
+    bar: Bar,
+    placed_at: datetime,
+    bar_trades: Tuple[BarTrade, ...],
+) -> Optional[Tuple[Bar, Decimal]]:
+    """Build the post-order OHLCV slice and first eligible price from ``bar_trades``.
+
+    Only trades with ``placed_at <= trade.timestamp < bar.end_ts`` are eligible.
+    Returns ``None`` when no trade occurred at or after ``placed_at`` inside the bar.
+    Stale full-bar side/quote/base volumes are cleared to NaN so they cannot leak into
+    post-order allowance checks.
+    """
+    bar_end = bar.end_ts
+    eligible = sorted(
+        (trade for trade in bar_trades if placed_at <= trade.timestamp < bar_end),
+        key=lambda trade: trade.timestamp,
+    )
+    if not eligible:
+        return None
+    post_volume = sum((trade.size for trade in eligible), Decimal("0"))
+    first_price = eligible[0].price
+    last_price = eligible[-1].price
+    high_price = max(trade.price for trade in eligible)
+    low_price = min(trade.price for trade in eligible)
+    vwap_num = sum((trade.price * trade.size for trade in eligible), Decimal("0"))
+    nan_value = float("nan")
+    post_bar = replace(
+        bar,
+        open=first_price,
+        high=high_price,
+        low=low_price,
+        close=last_price,
+        volume=post_volume,
+        trade_count=len(eligible),
+        vwap=vwap_num / post_volume,
+        quote_volume=nan_value,
+        base_volume=nan_value,
+        buy_volume=nan_value,
+        sell_volume=nan_value,
+    )
+    return post_bar, first_price
 
 
 # A binary price that is unusable (bad bar) or not strictly inside (0, 1) after slippage.
@@ -814,14 +858,19 @@ class SimulatedAdapter:
         bar: Bar,
         timestamp: datetime,
     ) -> FillResult:
-        """Fill market order at bar's OPEN price (next-bar semantics).
+        """Fill market order at bar's OPEN price (OHLCV-only) or first post-order trade.
+
+        When both ``request.placed_at`` and ``request.bar_trades`` are supplied, only trades
+        with ``placed_at <= trade.timestamp < bar.end_ts`` are eligible: the fill uses the first
+        eligible trade's price and counts only post-order volume. If no trade in the bar meets
+        that bound, the order remains unfilled without falling back to pre-order OHLCV data.
 
         ``order_id`` (the engine-assigned ``PendingOrder.order_id``) is accepted
-        to satisfy the ExecutionAdapter interface but unused here: bar-OHLC fill
-        simulation needs no signal↔order correlation.
+        to satisfy the ExecutionAdapter interface but unused here: simulated
+        fills need no signal↔order correlation.
 
         The zero-volume gate and the volume size cap apply to market orders too: filling more than
-        the bar traded invents liquidity.
+        the eligible window traded invents liquidity.
         """
         instrument_id = request.instrument_id
         quantity = request.quantity
@@ -831,7 +880,20 @@ class SimulatedAdapter:
         unpriced = self._unpriced(instrument_id)
         if unpriced is not None:
             return unpriced
-        allowance = self._fill_allowance(instrument_id, bar, quantity)
+        effective_bar = bar
+        requested_price = Decimal(str(bar.open))
+        if request.placed_at is not None and request.bar_trades is not None:
+            if self.fill_volume_basis is not FillVolumeBasis.TOTAL:
+                raise ValueError(
+                    f"fill_volume_basis={self.fill_volume_basis.value} is unsupported with "
+                    "bar_trades because BarTrade carries no taker side; "
+                    "total post-order volume is never substituted."
+                )
+            sliced = _post_order_market_slice(bar, request.placed_at, request.bar_trades)
+            if sliced is None:
+                return FillResult(filled=False, fill_proportion=Decimal("0"))
+            effective_bar, requested_price = sliced
+        allowance = self._fill_allowance(instrument_id, effective_bar, quantity)
         if allowance.fillable_quantity == Decimal("0"):
             taken = self._bar_volume_budget is not None and self._bar_volume_budget.has_fills(bar)
             return FillResult(
@@ -840,7 +902,6 @@ class SimulatedAdapter:
                 declined=OrderDeclineReason.BAR_VOLUME_TAKEN if taken else None,
             )
 
-        requested_price = Decimal(str(bar.open))
         slippage_bps = self._slippage_bps_for(instrument_id)
         slip = Decimal(str(slippage_bps / 10000))
         if quantity > 0:
@@ -876,7 +937,7 @@ class SimulatedAdapter:
             ordered_quantity=quantity if allowance.capped else None,
         )
         if allowance.capped:
-            self._log_capped_fill(instrument_id, "market", allowance, bar, timestamp)
+            self._log_capped_fill(instrument_id, "market", allowance, effective_bar, timestamp)
             return FillResult(
                 filled=True,
                 trade=trade,
