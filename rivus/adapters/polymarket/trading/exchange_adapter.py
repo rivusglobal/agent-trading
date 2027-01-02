@@ -549,6 +549,7 @@ class _OrderRoute:
     sell_shares: Decimal
     routing_side: Optional[ContractSide]
     size: Decimal
+    wallet_cap: Optional[Decimal] = None
 
 
 @dataclass(frozen=True)
@@ -667,6 +668,12 @@ class PolymarketExchangeAdapter:
         # read by ``check_holdings_drift``/``poll_holdings_drift`` only.
         self._activity_at: dict[str, float] = {}
         self._next_drift_read_at = 0.0
+        # Instruments discovered at runtime while the wallet already held shares
+        # absent from the bot's ledger; kept excluded without repeat warnings.
+        self._manual_holdings_excluded: set[str] = set()
+        # (instrument_id, token_side) -> observed venue wallet shares strictly below
+        # routing state, capping subsequent venue SELL orders until cleared.
+        self._wallet_sell_caps: dict[tuple[str, ContractSide], Decimal] = {}
 
     def close(self) -> None:
         """Release the mutation gateway socket (if any) and the CLOB client's HTTP pool."""
@@ -764,6 +771,8 @@ class PolymarketExchangeAdapter:
         ledger_quantity: Callable[[str], Decimal],
         timeout_seconds: float,
         left_to_fills: frozenset[str] = frozenset(),
+        *,
+        skip_manual_holdings: bool = False,
     ) -> dict[str, VenuePosition]:
         """Set the routing state of EVERY instrument in ``specs`` from one venue
         read, and return the same read as YES-terms positions for the ledger.
@@ -778,7 +787,10 @@ class PolymarketExchangeAdapter:
         lag, a sub-threshold holding) or the ledger is a phantom; either way the
         held token is unknown, and treating it as flat routes the ledger's close
         to a BUY of the opposite token. ``left_to_fills`` names the instruments where a recovered
-        order explains the difference: its fills are booked afterwards.
+        order explains the difference: its fills are booked afterwards. When
+        ``skip_manual_holdings`` is true (mid-run discovery), any instrument with
+        zero ledger quantity and non-zero venue shares is left unreconciled and
+        recorded as excluded rather than adopted.
         """
         self._ledger_quantity = ledger_quantity
         with self._fill_state_lock:
@@ -790,9 +802,32 @@ class PolymarketExchangeAdapter:
             )
             for instrument_id in held
         }
+        skipped_manual: set[str] = set()
         for instrument_id in specs:
             ledger = ledger_quantity(instrument_id)
             venue = held[instrument_id][2].quantity if instrument_id in held else Decimal("0")
+            if skip_manual_holdings and ledger == 0 and venue != 0:
+                side, size, _ = held[instrument_id]
+                spec = specs[instrument_id]
+                token_id = str(spec.yes_token_id if side is ContractSide.YES else spec.no_token_id)
+                with self._fill_state_lock:
+                    self._manual_holdings_excluded.add(instrument_id)
+                skipped_manual.add(instrument_id)
+                logger.warning(
+                    "polymarket_discovered_market_manual_holding_skipped",
+                    extra={
+                        "instrument_id": instrument_id,
+                        "token_side": side.value,
+                        "token_id": token_id,
+                        "venue_shares": str(size),
+                        "ledger_quantity": str(ledger),
+                        "detail": (
+                            "discovered market already has wallet shares not recorded by this "
+                            "bot; market left alone and will not be adopted or sold"
+                        ),
+                    },
+                )
+                continue
             if venue == 0 and ledger != 0:
                 side = ContractSide.YES if ledger > 0 else ContractSide.NO
                 residual = VenueHolding.flat().with_shares(side, abs(ledger))
@@ -837,8 +872,10 @@ class PolymarketExchangeAdapter:
                     "the funder's holding of BOTH tokens at the venue (see the "
                     "operator runbook); no supported tool clears one recovered position yet."
                 )
-        skipped: set[str] = set()
+        skipped: set[str] = set(skipped_manual)
         for instrument_id in specs:
+            if instrument_id in skipped_manual:
+                continue
             holding = holdings.get(instrument_id, VenueHolding.flat())
             with self._fill_state_lock:
                 if self._holdings.get(instrument_id) != holdings_before_read[instrument_id]:
@@ -852,6 +889,8 @@ class PolymarketExchangeAdapter:
                     continue
                 self._holdings[instrument_id] = holding
                 self._activity_at[instrument_id] = time.monotonic()
+                for token_side in ContractSide:
+                    self._wallet_sell_caps.pop((instrument_id, token_side), None)
             logger.info(
                 "polymarket_holding_reconciled",
                 extra={
@@ -883,24 +922,17 @@ class PolymarketExchangeAdapter:
             idle = time.monotonic() - self._activity_at[instrument_id]
         return idle >= VENUE_DRIFT_QUIESCENCE_SECONDS
 
-    def check_holdings_drift(
+    def _read_holdings_drift(
         self, specs: Mapping[str, PolymarketExecutionSpec], timeout_seconds: float
-    ) -> tuple[HoldingsDrift, ...]:
-        """Compare one venue read with the routing state of every quiescent
-        reconciled instrument in ``specs``; detect-only.
-
-        Never writes ``_holdings``, routing or the ledger. An instrument whose
-        holding changed while the read was in flight is skipped. A token the
-        venue does not report and the routing state holds below the read's own
-        ``sizeThreshold`` is not drift: the venue cannot show it. A read failure
-        raises (``PolymarketPositionsUnavailableError``/``PolymarketHoldingsConflictError``).
-        """
+    ) -> tuple[dict[str, VenueHolding], tuple[HoldingsDrift, ...]]:
+        """Read quiescent holdings once and return ``(checked_before, drifts)``."""
         with self._fill_state_lock:
             before = {i: h for i, h in self._holdings.items() if i in specs}
         candidates = {i: specs[i] for i in before if self._is_quiescent(i)}
         if not candidates:
-            return ()
+            return {}, ()
         venue = self._read_venue_positions(candidates, timeout_seconds)
+        checked: dict[str, VenueHolding] = {}
         drifts: list[HoldingsDrift] = []
         with self._fill_state_lock:
             for instrument_id in candidates:
@@ -908,6 +940,7 @@ class PolymarketExchangeAdapter:
                     continue
                 if not self._is_quiescent(instrument_id):
                     continue
+                checked[instrument_id] = before[instrument_id]
                 reported = venue.get(instrument_id)
                 for token_side in ContractSide:
                     venue_shares = (
@@ -923,17 +956,70 @@ class PolymarketExchangeAdapter:
                     drifts.append(
                         HoldingsDrift(instrument_id, token_side, venue_shares, held_shares)
                     )
-        return tuple(drifts)
+        return checked, tuple(drifts)
+
+    def check_holdings_drift(
+        self, specs: Mapping[str, PolymarketExecutionSpec], timeout_seconds: float
+    ) -> tuple[HoldingsDrift, ...]:
+        """Compare one venue read with the routing state of every quiescent
+        reconciled instrument in ``specs``; detect-only.
+
+        Never writes ``_holdings``, routing or the ledger. An instrument whose
+        holding changed while the read was in flight is skipped. A token the
+        venue does not report and the routing state holds below the read's own
+        ``sizeThreshold`` is not drift: the venue cannot show it. A read failure
+        raises (``PolymarketPositionsUnavailableError``/``PolymarketHoldingsConflictError``).
+        """
+        _, drifts = self._read_holdings_drift(specs, timeout_seconds)
+        return drifts
+
+    def _apply_drift_sell_caps(
+        self,
+        checked: Mapping[str, VenueHolding],
+        drifts: tuple[HoldingsDrift, ...],
+    ) -> tuple[list[tuple[HoldingsDrift, Optional[Decimal]]], list[tuple[str, ContractSide]]]:
+        """Record observed wallet shortfalls as sell caps; clear caps once venue matches."""
+        shortfalls = {
+            (drift.instrument_id, drift.token_side): drift
+            for drift in drifts
+            if drift.venue_shares < drift.held_shares
+        }
+        updated: list[tuple[HoldingsDrift, Optional[Decimal]]] = []
+        cleared: list[tuple[str, ContractSide]] = []
+        with self._fill_state_lock:
+            for instrument_id, before_holding in checked.items():
+                if self._holdings.get(instrument_id) != before_holding:
+                    continue
+                if not self._is_quiescent(instrument_id):
+                    continue
+                for token_side in ContractSide:
+                    key = (instrument_id, token_side)
+                    shortfall = shortfalls.get(key)
+                    if shortfall is not None:
+                        previous = self._wallet_sell_caps.get(key)
+                        self._wallet_sell_caps[key] = shortfall.venue_shares
+                        if previous != shortfall.venue_shares:
+                            updated.append((shortfall, previous))
+                    elif (
+                        key in self._wallet_sell_caps
+                        and before_holding.shares_of(token_side) >= POSITIONS_SIZE_THRESHOLD_SEED
+                    ):
+                        del self._wallet_sell_caps[key]
+                        cleared.append(key)
+        return updated, cleared
 
     def poll_holdings_drift(self) -> None:
-        """Rate-limited, report-only drift check: one structured ERROR per
-        drifted token, a distinct one when the read fails. Changes nothing."""
+        """Rate-limited drift check: one structured ERROR per drifted token (and a
+        distinct one when the read fails). Records observed wallet sell caps when
+        the venue holds fewer shares than routing state so subsequent sells never
+        exceed actual wallet holdings; clears a cap once the venue confirms the
+        held quantity again. Never raises ``_holdings`` or adopts extra shares."""
         now = time.monotonic()
         if now < self._next_drift_read_at:
             return
         self._next_drift_read_at = now + VENUE_DRIFT_REREAD_INTERVAL_SECONDS
         try:
-            drifts = self.check_holdings_drift(
+            checked, drifts = self._read_holdings_drift(
                 self._contract_specs(), POSITIONS_READ_TIMEOUT_MIDRUN_SECONDS
             )
         except (PolymarketPositionsUnavailableError, PolymarketHoldingsConflictError) as exc:
@@ -943,6 +1029,7 @@ class PolymarketExchangeAdapter:
                 extra={"error_type": stored_class_name(exc)},
             )
             return
+        updated_caps, cleared_caps = self._apply_drift_sell_caps(checked, drifts)
         for drift in drifts:
             logger.error(
                 "polymarket_holdings_drift",
@@ -951,7 +1038,30 @@ class PolymarketExchangeAdapter:
                     "token_side": drift.token_side.value,
                     "venue_shares": str(drift.venue_shares),
                     "held_shares": str(drift.held_shares),
-                    "detail": "venue read differs from routing state; nothing was changed",
+                    "detail": (
+                        "venue read is below routing state; subsequent sells capped at venue shares"
+                        if drift.venue_shares < drift.held_shares
+                        else "venue read differs from routing state; nothing was changed"
+                    ),
+                },
+            )
+        for drift, previous in updated_caps:
+            logger.warning(
+                "polymarket_holdings_drift_sell_cap_set",
+                extra={
+                    "instrument_id": drift.instrument_id,
+                    "token_side": drift.token_side.value,
+                    "venue_shares": str(drift.venue_shares),
+                    "held_shares": str(drift.held_shares),
+                    "previous_cap": None if previous is None else str(previous),
+                },
+            )
+        for instrument_id, token_side in cleared_caps:
+            logger.info(
+                "polymarket_holdings_drift_sell_cap_cleared",
+                extra={
+                    "instrument_id": instrument_id,
+                    "token_side": token_side.value,
                 },
             )
 
@@ -1045,17 +1155,23 @@ class PolymarketExchangeAdapter:
         (via ``reconcile_perp_positions``, as at startup):
         a position ``StateManager`` already recovered is topped up by the delta,
         never seeded a second time. Routing state is written even when that
-        function finds nothing to change.
+        function finds nothing to change. When the bot's ledger is flat and the
+        wallet already holds shares, the market is left alone and excluded
+        rather than adopting those shares.
         """
-        reconcile_perp_positions(
-            engine,
-            self.reconcile_holdings(
-                {instrument_id: spec},
-                engine._tracker.get_position_quantity,
-                POSITIONS_READ_TIMEOUT_MIDRUN_SECONDS,
-            ),
-            dust=self.unplaceable_below,
+        with self._fill_state_lock:
+            if instrument_id in self._manual_holdings_excluded:
+                return
+        positions = self.reconcile_holdings(
+            {instrument_id: spec},
+            engine._tracker.get_position_quantity,
+            POSITIONS_READ_TIMEOUT_MIDRUN_SECONDS,
+            skip_manual_holdings=True,
         )
+        with self._fill_state_lock:
+            if instrument_id in self._manual_holdings_excluded:
+                return
+        reconcile_perp_positions(engine, positions, dust=self.unplaceable_below)
 
     def reconcile_at_startup(self, engine: "TradingEngine") -> None:
         """Startup reconciliation, after ``recover_sent_order`` cancelled the engine's own leftover
@@ -1409,13 +1525,18 @@ class PolymarketExchangeAdapter:
         spec = self._contract_specs().get(instrument_id)
         if spec is None:
             return True
+        with self._fill_state_lock:
+            if instrument_id in self._manual_holdings_excluded:
+                return False
         retry = self._reconcile_retries.get(instrument_id)
         if retry is not None and time.monotonic() < retry.next_attempt_at:
             return False
         reconciled = False
         try:
             self.reconcile_instrument(engine, instrument_id, spec)
-            reconciled = True
+            with self._fill_state_lock:
+                excluded_manual = instrument_id in self._manual_holdings_excluded
+            reconciled = not excluded_manual
         except PolymarketPositionsSaturatedError as exc:
             # sanctioned: venue positions read (I/O), refused before reading
             return self._defer_reconcile(engine, instrument_id, retry, exc, saturated=True)
@@ -1425,6 +1546,9 @@ class PolymarketExchangeAdapter:
         finally:
             if not reconciled:
                 self._holdings.pop(instrument_id, None)
+        if not reconciled:
+            self._reconcile_retries.pop(instrument_id, None)
+            return False
         if retry is not None:
             logger.info(
                 "polymarket_holdings_reconcile_recovered",
@@ -2327,11 +2451,13 @@ class PolymarketExchangeAdapter:
         # calls below turn RuntimeError into PRICE_UNAVAILABLE, which
         # ExecutionEngine returns like every typed decline: this one
         # names the real cause.
-        # ONE read of the holding, used for the gate, the routing and the
-        # held-size check: a fill on another thread can demote the instrument
-        # (``_record_position``) between two reads.
+        # ONE read of the holding and any drift sell cap, used for the gate,
+        # the routing and the held-size check: a fill on another thread can
+        # demote the instrument (``_record_position``) between two reads.
+        sell_side = ContractSide.NO if signed_quantity > 0 else ContractSide.YES
         with self._fill_state_lock:
             holding = self._holdings.get(order.instrument_id)
+            wallet_cap = self._wallet_sell_caps.get((order.instrument_id, sell_side))
         if holding is None:
             return self._decline_unreconciled(order)
         try:
@@ -2345,7 +2471,6 @@ class PolymarketExchangeAdapter:
         # ``_fill_state_lock``: the check may read the venue minimum fresh, and
         # only when that token holds a sub-threshold residual. A fill landing
         # meanwhile is caught by HOLDING_CHANGED_BEFORE_SEND before the post.
-        sell_side = ContractSide.NO if signed_quantity > 0 else ContractSide.YES
         sell_shares = holding.shares_of(sell_side)
         routes = self._token_routes(order.instrument_id, spec, holding, sell_side)
         if routes is None:
@@ -2360,7 +2485,49 @@ class PolymarketExchangeAdapter:
         # a full match then reads as FILLED instead of a permanent
         # PARTIALLY_FILLED (206.18 matched vs 206.1855 requested) that crashes
         # the live engine.
-        size = abs(signed_quantity).quantize(_VENUE_SIZE_LOT, rounding=ROUND_FLOOR)
+        requested_size = abs(signed_quantity).quantize(_VENUE_SIZE_LOT, rounding=ROUND_FLOOR)
+        routing_side = sell_side if routes or order.reduce_only else None
+        _, venue_side = self._route_token_and_side(signed_quantity, routing_side, spec)
+        size = requested_size
+        if venue_side == "SELL" and wallet_cap is not None:
+            cap_lot = wallet_cap.quantize(_VENUE_SIZE_LOT, rounding=ROUND_FLOOR)
+            capped_size = min(requested_size, cap_lot)
+            if capped_size <= 0:
+                count = self._decline_log.record(
+                    order.instrument_id, OrderDeclineReason.EXCEEDS_HELD_TOKEN
+                )
+                if count.due:
+                    logger.warning(
+                        "polymarket_sell_order_capped_to_wallet_holdings",
+                        extra={
+                            "instrument_id": order.instrument_id,
+                            "order_id": order.order_id,
+                            "token_side": sell_side.value,
+                            "requested_qty": str(requested_size),
+                            "capped_qty": str(capped_size),
+                            "wallet_shares": str(wallet_cap),
+                        },
+                    )
+                return self._decline_counted(
+                    order,
+                    OrderDeclineReason.EXCEEDS_HELD_TOKEN,
+                    f"sell {requested_size} of {sell_side.value} capped to 0; "
+                    f"wallet holds {wallet_cap}",
+                    count,
+                )
+            if capped_size < requested_size:
+                logger.warning(
+                    "polymarket_sell_order_capped_to_wallet_holdings",
+                    extra={
+                        "instrument_id": order.instrument_id,
+                        "order_id": order.order_id,
+                        "token_side": sell_side.value,
+                        "requested_qty": str(requested_size),
+                        "capped_qty": str(capped_size),
+                        "wallet_shares": str(wallet_cap),
+                    },
+                )
+                size = capped_size
         # An uncovered reduce-only order is declined before pricing: a resolved
         # market's empty book must not turn the persistent-close signal
         # (EXCEEDS_HELD_TOKEN) into PRICE_UNAVAILABLE. Same bound as the SELL
@@ -2381,8 +2548,9 @@ class PolymarketExchangeAdapter:
             signed_quantity=signed_quantity,
             sell_side=sell_side,
             sell_shares=sell_shares,
-            routing_side=sell_side if routes or order.reduce_only else None,
+            routing_side=routing_side,
             size=size,
+            wallet_cap=wallet_cap,
         )
 
     def _decline_unreconciled(self, order: Order) -> OrderSubmission:
@@ -2580,7 +2748,12 @@ class PolymarketExchangeAdapter:
         # exit by a bar. No venue call under the lock.
         with self._fill_state_lock:
             current = self._holdings.get(order.instrument_id)
-        if current is None or current.shares_of(route.sell_side) != route.sell_shares:
+            current_cap = self._wallet_sell_caps.get((order.instrument_id, route.sell_side))
+        if (
+            current is None
+            or current.shares_of(route.sell_side) != route.sell_shares
+            or current_cap != route.wallet_cap
+        ):
             return self._decline(
                 order,
                 OrderDeclineReason.HOLDING_CHANGED_BEFORE_SEND,
@@ -3273,9 +3446,22 @@ class PolymarketExchangeAdapter:
                     },
                 )
                 del self._holdings[instrument_id]
+                for side in ContractSide:
+                    self._wallet_sell_caps.pop((instrument_id, side), None)
                 return
             updated = holding.with_shares(token_side, shares)
             self._holdings[instrument_id] = updated
+            cap_key = (instrument_id, token_side)
+            existing_cap = self._wallet_sell_caps.get(cap_key)
+            if existing_cap is not None:
+                if tracked.venue_side == "BUY":
+                    new_cap = existing_cap + filled_size
+                    if new_cap >= shares:
+                        del self._wallet_sell_caps[cap_key]
+                    else:
+                        self._wallet_sell_caps[cap_key] = new_cap
+                else:
+                    self._wallet_sell_caps[cap_key] = max(Decimal("0"), existing_cap - filled_size)
             if updated.yes_shares == 0 or updated.no_shares == 0:
                 self._both_held_fills.pop(instrument_id, None)
                 return
