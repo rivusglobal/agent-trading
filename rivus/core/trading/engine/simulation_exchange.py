@@ -47,6 +47,7 @@ from rivus.core.trading.engine.orders.pending_order_queue import (
 from rivus.core.trading.engine.orders.stop_quote import StopQuote
 from rivus.core.trading.engine.orders.stop_types import StopFillRequest, StopSize
 from rivus.core.trading.engine.orders.types import (
+    BarTrade,
     BarTurn,
     CancelOrder,
     PartialRemainderPolicy,
@@ -362,6 +363,12 @@ class SimulationExchange:
     ) -> None:
         """A venue rule a MARKET order must pass before it fills (A-share limit-lock)."""
         self._queue.market_fill_gate = gate
+
+    def set_bar_trades_source(
+        self, source: Optional[Callable[[Bar], Optional[Sequence[BarTrade]]]]
+    ) -> None:
+        """Optional source of sub-bar trade prints used for post-order market fills."""
+        self._queue.bar_trades_source = source
 
     def set_stop_size(self, size: StopSize) -> None:
         self._queue.stop_size = size
