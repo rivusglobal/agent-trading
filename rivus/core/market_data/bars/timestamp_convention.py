@@ -13,18 +13,34 @@ convention is refused.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from rivus.core.market_data.bars.bar_builder import FREQUENCY_DELTAS
+from rivus.core.market_data.clients.constant import SESSION_DATED_FREQUENCIES
 from rivus.core.market_data.constant import ET_MIDNIGHT_ZONE
 
 if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
 
+    from rivus.core.market_data.client import Bar as MarketDataBar
     from rivus.core.research.features.bar.grid import BarGrid
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MICROSECOND = timedelta(microseconds=1)
+_INTRADAY_ALIGNMENT_MICROS: dict[str, int] = {
+    **{
+        freq.value: int(delta // _MICROSECOND)
+        for freq, delta in FREQUENCY_DELTAS.items()
+        if freq.value not in SESSION_DATED_FREQUENCIES
+    },
+    "2m": 2 * 60 * 1_000_000,
+    "10m": 10 * 60 * 1_000_000,
+}
 
 #: The current convention version. ``"1"`` is the start-aligned convention.
 BAR_TIMESTAMP_CONVENTION_VERSION = "start-aligned-1"
@@ -321,6 +337,71 @@ def _schema_metadata(opened: "pa.NativeFile", suffix: str) -> dict[bytes, bytes]
 
 class BarTimestampConventionError(ValueError):
     """Raised when an artifact's bar-timestamp-convention marker is missing or stale."""
+
+
+class BarEpochAlignmentError(BarTimestampConventionError):
+    """Raised when an intraday bar timestamp is not epoch-aligned to its bar frequency."""
+
+    def __init__(
+        self,
+        instrument_id: str,
+        frequency: str,
+        timestamp: datetime,
+        expected_bucket_start: datetime | None,
+    ) -> None:
+        self.instrument_id = instrument_id
+        self.frequency = frequency
+        self.timestamp = timestamp
+        self.expected_bucket_start = expected_bucket_start
+        if expected_bucket_start is None:
+            detail = (
+                f"intraday bar timestamp is not timezone-aware: "
+                f"instrument_id={instrument_id!r} frequency={frequency!r} "
+                f"timestamp={timestamp.isoformat()}"
+            )
+        else:
+            detail = (
+                f"intraday bar timestamp is not epoch-aligned to its frequency: "
+                f"instrument_id={instrument_id!r} frequency={frequency!r} "
+                f"timestamp={timestamp.isoformat()} "
+                f"expected_bucket_start={expected_bucket_start.isoformat()}"
+            )
+        super().__init__(detail)
+
+
+def find_misaligned_bar(
+    bars: Sequence[MarketDataBar], instrument_id: str, frequency: str
+) -> BarEpochAlignmentError | None:
+    """Return the first intraday bar not aligned to the UTC epoch grid, or ``None``.
+
+    Session-dated (``1d``, ``1w``) and calendar-period frequencies (e.g. ``1mo``) are outside
+    the fixed-duration epoch grid and return ``None``.
+    """
+    if frequency in SESSION_DATED_FREQUENCIES:
+        return None
+    step_us = _INTRADAY_ALIGNMENT_MICROS.get(frequency)
+    if step_us is None:
+        return None
+    for bar in bars:
+        ts = bar.timestamp
+        if ts.tzinfo is None or ts.utcoffset() is None:
+            return BarEpochAlignmentError(instrument_id, frequency, ts, None)
+        ts_utc = ts if ts.tzinfo is timezone.utc else ts.astimezone(timezone.utc)
+        delta_td = ts_utc - _EPOCH_UTC
+        total_us = (delta_td.days * 86_400 + delta_td.seconds) * 1_000_000 + delta_td.microseconds
+        if total_us % step_us != 0:
+            aligned_start = _EPOCH_UTC + timedelta(microseconds=(total_us // step_us) * step_us)
+            return BarEpochAlignmentError(instrument_id, frequency, ts_utc, aligned_start)
+    return None
+
+
+def ensure_bars_epoch_aligned(
+    bars: Sequence[MarketDataBar], instrument_id: str, frequency: str
+) -> None:
+    """Raise :class:`BarEpochAlignmentError` if any intraday bar is off the UTC epoch grid."""
+    error = find_misaligned_bar(bars, instrument_id, frequency)
+    if error is not None:
+        raise error
 
 
 class StampSide(StrEnum):
