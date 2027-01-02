@@ -75,8 +75,9 @@ _SPLIT_BASIS_NOTE = (
 )
 
 _SHARES_SPLIT_BASIS_NOTE = (
-    " Adjusted for splits so that close times this value gives market capitalisation as of that "
-    "date. Daily bars with Tiingo split data only; otherwise empty."
+    " Adjusted for stock splits (excluding vendor spin-off price factors) so that close times this "
+    "value gives market capitalisation as of that date without false jumps across spin-offs. "
+    "Daily bars with split data only; otherwise empty."
 )
 
 

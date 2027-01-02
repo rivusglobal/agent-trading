@@ -51,6 +51,8 @@ _MAX_PAGES = 50
 
 _SYMBOL_COLUMN = "symbolCode"
 _SHORT_POSITION_COLUMN = "currentShortPositionQuantity"
+_STOCK_SPLIT_FLAG_COLUMN = "stockSplitFlag"
+_STOCK_SPLIT_FLAG_VALUE = "S"
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,7 @@ class FinraShortInterestRecord:
     symbol: str
     settlement_date: date
     current_short_position: Decimal
+    stock_split: bool = False
 
     def __post_init__(self) -> None:
         if self.current_short_position < 0:
@@ -249,6 +252,11 @@ def _record_from_row(row: dict[str, str], settlement_date: date) -> FinraSnapsho
             )
     except MalformedVendorNumericError as exc:
         return FinraMalformedRow(symbol=symbol, settlement_date=settlement_date, error=exc)
+    raw_split_flag = row[_STOCK_SPLIT_FLAG_COLUMN] if _STOCK_SPLIT_FLAG_COLUMN in row else ""
+    stock_split = bool(raw_split_flag) and raw_split_flag.strip().upper() == _STOCK_SPLIT_FLAG_VALUE
     return FinraShortInterestRecord(
-        symbol=symbol, settlement_date=settlement_date, current_short_position=shares
+        symbol=symbol,
+        settlement_date=settlement_date,
+        current_short_position=shares,
+        stock_split=stock_split,
     )

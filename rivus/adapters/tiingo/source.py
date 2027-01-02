@@ -65,7 +65,9 @@ _TIINGO_FIELD_DESCRIPTIONS: dict[str, str] = {
     ),
     DIV_TTM_PS: (
         "Trailing-twelve-month dividends per share, as reported by Tiingo. Stamped at the filing "
-        "date. Whether values are as first filed or later restated is not confirmed."
+        "date and adjusted for later splits on read to match the stored daily close; daily bars "
+        "with split data only, otherwise empty. Whether values are as first filed or later "
+        "restated is not confirmed."
     ),
 }
 

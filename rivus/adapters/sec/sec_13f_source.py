@@ -43,10 +43,10 @@ _SEC_13F_DAILY_MAX_WINDOW_DAYS = 100
 
 _SEC_13F_DESCRIPTION_SHARES = (
     "Total shares held by institutions across SEC Form 13F filings for the quarter, amendments "
-    "de-duplicated; option and principal-amount rows are excluded. NOT split-adjusted: the count "
-    "is on the quarter-end share basis, so it jumps at a stock split and must not be compared "
-    "across one or multiplied by the split-adjusted close. Stamped at the latest filing date, no "
-    "earlier than 45 days after quarter end, and carried forward."
+    "de-duplicated; option and principal-amount rows are excluded. Stamped at the latest filing "
+    "date, no earlier than 45 days after quarter end, and carried forward. Adjusted for stock "
+    "splits from quarter end to match the stored daily share basis, excluding vendor spin-off "
+    "price factors. Daily bars with split data only; otherwise empty."
 )
 
 

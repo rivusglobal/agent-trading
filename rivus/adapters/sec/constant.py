@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 from rivus.core.market_data.fields.ingestion.constant import (
+    SEC_13F_INSTITUTIONAL_SHARES_HELD,
     XBRL_BOOK_VALUE_PS,
     XBRL_CFO_PS,
     XBRL_NEW_SERIES_SUFFIX,
@@ -190,8 +191,6 @@ SEC_FORM4_FETCH_FIELD_ID: dict[str, str] = {
         "sum(|notional|), grouped by filingDate"
     ),
 }
-
-SEC_13F_INSTITUTIONAL_SHARES_HELD = "sec_13f_institutional_shares_held"
 
 SEC_13F_INSTITUTIONAL_HOLDER_COUNT = "sec_13f_institutional_holder_count"
 

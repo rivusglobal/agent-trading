@@ -59,7 +59,10 @@ _POLYGON_FIELD_DESCRIPTIONS: dict[str, str] = {
     ),
     DIV_TTM_PS: (
         "Cash dividends per share with ex-dividend dates in the past 365 days (Polygon). Only "
-        "dividends already public at the stamping date are counted."
+        "dividends already public at the stamping date are counted, with exit records when a "
+        "payment leaves the 365-day window and each payment restated for splits before summing. "
+        "Adjusted for later splits on read to match the stored daily close; daily bars with "
+        "split data only, otherwise empty."
     ),
 }
 

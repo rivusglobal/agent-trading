@@ -39,7 +39,7 @@ POLYGON_FUNDAMENTAL_FETCH_FIELD_ID: dict[str, str] = {
         "income_statements.basic_shares_outstanding"
     ),
     SALES_PS: "income_statements.revenue/income_statements.basic_shares_outstanding",
-    DIV_TTM_PS: "sum(dividends.cash_amount, ttm by ex_dividend_date)",
+    DIV_TTM_PS: "sum(dividends.cash_amount, ttm by ex_dividend_date, exit+split_v2)",
 }
 
 # shares_outstanding is DAILY against a 5-day start-gate bound: 3 days leaves room for a

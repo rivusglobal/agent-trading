@@ -59,6 +59,7 @@ from rivus.core.market_data.fields.ingestion.source_manifest import (
     build_ingestion_outcome,
     windowed_job_scope,
 )
+from rivus.core.market_data.fields.split_adjustment import write_finra_split_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -197,14 +198,15 @@ def run_finra_short_interest_job(
     )
     for instrument_id in scope.instruments:
         raw_ticker = instrument_id.removeprefix(_PREFIX)
+        instrument_records = _records_for(
+            instrument_id, raw_ticker, snapshots, literal_tickers=literal_tickers
+        )
         observations = [
             FieldObservation(
                 timestamp=settlement_timestamp(settlement_date),
                 value=float(record.current_short_position),
             )
-            for settlement_date, record in _records_for(
-                instrument_id, raw_ticker, snapshots, literal_tickers=literal_tickers
-            ).items()
+            for settlement_date, record in instrument_records.items()
         ]
         if not observations:
             logger.warning(
@@ -218,6 +220,16 @@ def run_finra_short_interest_job(
             continue
         earliest_ts, latest_ts = write_field_series(
             scope.store, instrument_id, SHORT_INTEREST_SHARES, observations, scope.write_mode
+        )
+        write_finra_split_metadata(
+            scope.store.root,
+            instrument_id,
+            instrument_records.keys(),
+            (
+                settlement_date
+                for settlement_date, record in instrument_records.items()
+                if record.stock_split
+            ),
         )
         write_availability(
             scope.catalog,

@@ -193,6 +193,8 @@ def test_polygon_financials_client_serializes_concurrent_fetches_and_shares_403_
                         200,
                         {"results": [{"ex_dividend_date": "2026-11-10", "cash_amount": 0.25}]},
                     )
+                if "splits" in url:
+                    return _JsonResponse(200, {"results": []})
                 with counter_lock:
                     statement_probes += 1
                 return _JsonResponse(403, {"status": "NOT_AUTHORIZED"})
