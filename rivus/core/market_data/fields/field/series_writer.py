@@ -333,7 +333,7 @@ class FieldObservationBuffer:
         expected_gen = guard.expected_gen if guard is not None else None
         utc_min_after = _to_utc_datetime(min_after) if min_after is not None else None
         with self._lock:
-            if expected_gen is not None and self._flush_gen.get(key, 0) != expected_gen:
+            if expected_gen is not None and self._flush_gen_locked(key) != expected_gen:
                 return False
             if strict_monotonic:
                 last_ts = self._last_timestamp_locked(key)
@@ -454,11 +454,14 @@ class FieldObservationBuffer:
         with self._lock:
             return self._last_timestamp_locked(key)
 
+    def _flush_gen_locked(self, key: Path) -> int:
+        return self._flush_gen[key] if key in self._flush_gen else 0
+
     def generation(self, path: Path) -> int:
         """Return the monotonic commit counter for ``path``."""
         key = path.resolve(strict=False)
         with self._lock:
-            return self._flush_gen.get(key, 0)
+            return self._flush_gen_locked(key)
 
     def snapshot(self, path: Path) -> BufferSnapshot:
         """Capture generation, ordered unflushed observations, and retention for ``path``."""
@@ -466,7 +469,7 @@ class FieldObservationBuffer:
         with self._lock:
             observations, retention = self._ordered_unflushed_locked(key)
             return BufferSnapshot(
-                generation=self._flush_gen.get(key, 0),
+                generation=self._flush_gen_locked(key),
                 observations=tuple(observations),
                 retention=retention,
             )
@@ -606,7 +609,7 @@ class FieldObservationBuffer:
     def _complete_batch(self, key: Path) -> None:
         with self._cond:
             self._inflight.pop(key, None)
-            self._flush_gen[key] = self._flush_gen.get(key, 0) + 1
+            self._flush_gen[key] = self._flush_gen_locked(key) + 1
             self._cond.notify_all()
 
     def _flush_one(
@@ -624,14 +627,15 @@ class FieldObservationBuffer:
             rows = 0 if merged is None else len(merged)
             return merged
 
+        written = False
         try:
             write_series_file(batch.path, derive)
+            written = True
         except _RETRYABLE_FLUSH_ERRORS as exc:
-            self._restore_failed_batch(key, batch)
             return 0, exc
-        except BaseException:
-            self._restore_failed_batch(key, batch)
-            raise
+        finally:
+            if not written:
+                self._restore_failed_batch(key, batch)
         try:
             if on_flushed is not None:
                 on_flushed(batch.path)

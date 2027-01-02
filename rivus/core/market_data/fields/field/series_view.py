@@ -290,19 +290,22 @@ class ExternalViews:
         self._invalidation_gen: dict[Path, int] = {}
         self._lock = threading.Lock()
 
+    def _invalidation_gen_locked(self, key: Path) -> int:
+        return self._invalidation_gen[key] if key in self._invalidation_gen else 0
+
     def invalidate(self, path: Path) -> None:
         """Drop the view of ``path``: its writer is this process, which knows it changed."""
         key = path.resolve(strict=False)
         with self._lock:
             self._views.pop(key, None)
-            self._invalidation_gen[key] = self._invalidation_gen.get(key, 0) + 1
+            self._invalidation_gen[key] = self._invalidation_gen_locked(key) + 1
 
     def view(self, path: Path) -> SeriesView | None:
         """The view of the series file at ``path``, ``None`` when the file does not exist."""
         key = path.resolve(strict=False)
         with self._lock:
             cached = self._views.get(key)
-            gen_before = self._invalidation_gen.get(key, 0)
+            gen_before = self._invalidation_gen_locked(key)
         if cached is not None and self._frozen:
             return cached[1]
         # The writer only ever replaces a series atomically, so absence is stable here.
@@ -314,7 +317,7 @@ class ExternalViews:
             return cached[1]
         view = _external_view(io.BytesIO(file_port.read_bytes(key)))
         with self._lock:
-            if self._invalidation_gen.get(key, 0) == gen_before:
+            if self._invalidation_gen_locked(key) == gen_before:
                 self._views[key] = (token, view)
         return view
 
