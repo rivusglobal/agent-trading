@@ -7,8 +7,7 @@ complete one only its new day. Daily bars are ensured with the hourly ones so th
 restates both in the same run.
 
 The series is ``us_equity:SYM``, the one a bare name resolves to. It is pinned to Tiingo before
-the fetch (an unpinned 1h series would ask yfinance first, which keeps two years); a series
-another vendor already serves fails loudly.
+the fetch; a series another vendor already serves fails loudly.
 """
 
 from __future__ import annotations

@@ -71,7 +71,10 @@ from rivus.core.market_data.bars.shard_index import (
     _read_cold_store_shard_bytes,
     consolidated_scope_entries,
 )
-from rivus.core.market_data.bars.timestamp_convention import read_series_epoch
+from rivus.core.market_data.bars.timestamp_convention import (
+    ensure_bars_epoch_aligned,
+    read_series_epoch,
+)
 from rivus.core.market_data.client import Bar as MarketDataBar
 from rivus.core.market_data.coverage_ledger import CoverageLedger, SeriesConvention
 from rivus.core.market_data.data_coverage_sync import dual_write_bar_epoch_bump
@@ -749,6 +752,7 @@ def prepare_cold_store_resync(
     if not bars:
         return
     source = _serving_vendor(instrument_id, bars)
+    ensure_bars_epoch_aligned(bars, instrument_id, frequency)
     recorded_vendor = _check_recorded_vendor(instrument_id, frequency, source, deps)
     if source is not None and recorded_vendor is None:
         backend = deps.get_backend()
@@ -771,6 +775,7 @@ def write_backfilled_feather_shards(
     if not bars:
         return 0
     source = _serving_vendor(instrument_id, bars)
+    ensure_bars_epoch_aligned(bars, instrument_id, frequency)
 
     bars_by_month: dict[str, list[MarketDataBar]] = defaultdict(list)
     for bar in bars:
@@ -858,6 +863,7 @@ def persist_immutable_bars_to_cold_store(
         )
 
     source = _serving_vendor(instrument_id, bars)
+    ensure_bars_epoch_aligned(bars, instrument_id, frequency)
     series = SeriesId(instrument_id, frequency)
     # Refuse a foreign vendor BEFORE the basis purge, any write or the record claim: a refused batch
     # deletes and creates nothing.

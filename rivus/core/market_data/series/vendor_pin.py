@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from rivus.core.market_data.bar_stream.trade_print_screen import safe_log_text
 from rivus.core.market_data.bars.sources.us_equity_bar_source import (
-    TIINGO_IEX,
     generic_us_equity_vendor_ids,
     us_equity_instrument_prefixes,
 )
@@ -35,8 +34,8 @@ def read_series_vendor(series: SeriesId) -> str | None:
 def serving_vendor_ids(series: SeriesId) -> tuple[str, ...]:
     """Vendor ids a fetch or a stored read of a generic ``us_equity:SYM`` series may use, in order.
 
-    A pinned series is its pinned vendor's id alone. A series with no pin is every vendor in
-    live-backfill order, except that daily bars ask Tiingo first. Only a writer pins
+    A pinned series is its pinned vendor's id alone. A series with no pin walks the installed
+    live-backfill source order (Tiingo first for both daily and intraday). Only a writer pins
     (:func:`pin_series_vendor`), so reads walk until one has written the series.
     """
     symbol = series.instrument_id.partition(":")[2]
@@ -45,10 +44,7 @@ def serving_vendor_ids(series: SeriesId) -> tuple[str, ...]:
         # An empty symbol ("us_equity:") is not a series the vendors can serve.
         if not symbol:
             return (series.instrument_id,)
-        vendor_ids = generic_us_equity_vendor_ids(symbol, frequency=series.frequency)
-        if series.frequency != "1d":
-            return vendor_ids
-        return tuple(sorted(vendor_ids, key=lambda i: i.partition(":")[0] != TIINGO_IEX))
+        return generic_us_equity_vendor_ids(symbol, frequency=series.frequency)
     return (f"{pinned}:{symbol}",)
 
 
