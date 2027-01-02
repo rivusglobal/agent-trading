@@ -78,6 +78,32 @@ class _BoolStatusError(ConnectionError):
     status_code = True
 
 
+class _ConflictingStatusError(ConnectionError):
+    status_code = 503
+    http_status = 401
+
+
+def _with_cause(exc: Exception, cause: BaseException) -> Exception:
+    exc.__cause__ = cause
+    return exc
+
+
+def _with_context(exc: Exception, context: BaseException, *, suppressed: bool = False) -> Exception:
+    exc.__context__ = context
+    exc.__suppress_context__ = suppressed
+    return exc
+
+
+def _cyclic_chain(leaf: Exception | None = None) -> Exception:
+    first = ConnectionError("hop 1")
+    second = ConnectionError("hop 2")
+    third = ConnectionError("hop 3") if leaf is None else leaf
+    first.__cause__ = second
+    second.__cause__ = third
+    third.__cause__ = first
+    return first
+
+
 @pytest.mark.parametrize(
     "exc",
     [
@@ -146,6 +172,21 @@ def test_transient_reconnect_callback_error_is_non_fatal(
         PermissionError("permission denied"),
         FileNotFoundError("missing file"),
         ssl.SSLCertVerificationError("certificate verify failed"),
+        requests.exceptions.SSLError("tls handshake failed"),
+        _with_cause(
+            requests.exceptions.SSLError("cert verify failed"),
+            ssl.SSLCertVerificationError("self-signed certificate"),
+        ),
+        _with_cause(
+            ConnectionError("wrapped auth error"),
+            VenueHTTPError("unauthorized", http_status=401),
+        ),
+        _with_cause(ConnectionError("wrapped value error"), ValueError("bad payload")),
+        _with_context(
+            ConnectionError("context cert error"),
+            ssl.SSLCertVerificationError("bad cert"),
+        ),
+        _cyclic_chain(ValueError("fatal in cycle")),
         PolymarketDataApiRejectedError("/prices", 400),
         PolymarketDataApiRejectedError("/prices", 401),
         PolymarketDataApiRejectedError("/prices", 403),
@@ -162,6 +203,7 @@ def test_transient_reconnect_callback_error_is_non_fatal(
         _requests_http_error(None),
         requests.exceptions.InvalidURL("bad url"),
         _BoolStatusError("bool status must fail closed"),
+        _ConflictingStatusError("conflicting transient and auth status"),
         TransientVenueError("unexpected auth status", http_status=401),
     ],
 )
@@ -371,3 +413,76 @@ def test_recover_after_reconnect_propagates_cancelled_error() -> None:
     assert calls == 1
     assert client._fatal_error is None
     assert not client._recovery_gate.is_set()
+
+
+def test_transient_cyclic_exception_chain_terminates_without_recursion_error() -> None:
+    client = _client(reconnect_delay=5.0)
+    cyclic = _cyclic_chain()
+    client.configure_gap_recovery(
+        on_gap=lambda: None,
+        on_transport_restored=lambda _ts: (_ for _ in ()).throw(cyclic),
+    )
+
+    ok = client._run_reconnect_callback(attempt=1, max_attempts=3, retry_delay_s=5.0)
+
+    assert ok is False
+    assert client._fatal_error is None
+    assert client._connected is True
+
+
+def test_suppressed_fatal_context_does_not_block_transient_classification() -> None:
+    client = _client(reconnect_delay=5.0)
+    exc = _with_context(ConnectionError("network blip"), ValueError("ignored"), suppressed=True)
+    client.configure_gap_recovery(
+        on_gap=lambda: None,
+        on_transport_restored=lambda _ts: (_ for _ in ()).throw(exc),
+    )
+
+    ok = client._run_reconnect_callback(attempt=1, max_attempts=3, retry_delay_s=5.0)
+
+    assert ok is False
+    assert client._fatal_error is None
+    assert client._connected is True
+
+
+def test_stale_epoch_non_transient_callback_error_does_not_kill_new_epoch() -> None:
+    client = _client(reconnect_delay=0.0)
+    client._max_reconnects = 3
+    calls = 0
+
+    def _fail_after_epoch_advances(_cutoff: datetime) -> None:
+        nonlocal calls
+        calls += 1
+        with client._inbound_condition:
+            client._connection_sequence = 2
+            client._inbound_condition.notify_all()
+        raise ValueError("stale epoch error")
+
+    client.configure_gap_recovery(
+        on_gap=lambda: None,
+        on_transport_restored=_fail_after_epoch_advances,
+    )
+
+    client._recover_after_reconnect(connection_epoch=1)
+
+    assert calls == 1
+    assert client._fatal_error is None
+    assert client._connected is True
+
+
+def test_requests_ssl_error_fails_fatally_without_retry() -> None:
+    client = _client(reconnect_delay=0.0)
+    client._max_reconnects = 4
+    calls = 0
+
+    def _ssl_fail(_cutoff: datetime) -> None:
+        nonlocal calls
+        calls += 1
+        raise requests.exceptions.SSLError("certificate verify failed")
+
+    client.configure_gap_recovery(on_gap=lambda: None, on_transport_restored=_ssl_fail)
+
+    client._recover_after_reconnect(connection_epoch=1)
+
+    assert calls == 1
+    assert isinstance(client._fatal_error, PolymarketContinuityGapError)

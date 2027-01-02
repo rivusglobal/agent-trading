@@ -70,6 +70,11 @@ _TRANSIENT_TRANSPORT_ERROR_NAMES = frozenset(
         "ReadTimeoutError",
     }
 )
+_NON_TRANSIENT_RECONNECT_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    VenueHTTPError,
+    ssl.SSLCertVerificationError,
+    requests.exceptions.SSLError,
+)
 _TRANSIENT_RECONNECT_ERROR_TYPES: tuple[type[BaseException], ...] = (
     TransientVenueError,
     DataApiRetriesExhaustedError,
@@ -115,45 +120,46 @@ def _parse_structured_status(value: object) -> tuple[bool, int | None]:
     return (True, value)
 
 
-def _extract_structured_http_status(exc: BaseException) -> tuple[bool, int | None]:
+def _extract_structured_http_statuses(exc: BaseException) -> list[int | None]:
+    statuses: list[int | None] = []
     if isinstance(exc, _HasStatusCodeAttr):
         found, code = _parse_structured_status(exc.status_code)
         if found:
-            return (True, code)
+            statuses.append(code)
     if isinstance(exc, _HasHttpStatusAttr):
         found, code = _parse_structured_status(exc.http_status)
         if found:
-            return (True, code)
+            statuses.append(code)
     if isinstance(exc, _HasStatusAttr):
         found, code = _parse_structured_status(exc.status)
         if found:
-            return (True, code)
+            statuses.append(code)
     if isinstance(exc, _HasResponseAttr) and exc.response is not None:
         response = exc.response
         if isinstance(response, _HasStatusCodeAttr):
             found, code = _parse_structured_status(response.status_code)
             if found:
-                return (True, code)
+                statuses.append(code)
         if isinstance(response, _HasStatusAttr):
             found, code = _parse_structured_status(response.status)
             if found:
-                return (True, code)
-    return (False, None)
+                statuses.append(code)
+    return statuses
 
 
-def _is_transient_reconnect_error(exc: BaseException) -> bool:
-    """Return True only for retryable transport/venue faults; fail closed otherwise."""
+def _is_single_exception_transient(exc: BaseException) -> bool:
     if not isinstance(exc, Exception):
         return False
-    # Check structured HTTP status before ConnectionError/OSError subclasses so
-    # permanent 4xx errors (such as VenueHTTPError 401/403/404) stay fatal.
-    has_status, status_code = _extract_structured_http_status(exc)
-    if has_status:
-        return status_code is not None and (
-            status_code in _TRANSIENT_HTTP_STATUSES or 500 <= status_code <= 599
-        )
-    if isinstance(exc, (VenueHTTPError, ssl.SSLCertVerificationError)):
+    if isinstance(exc, _NON_TRANSIENT_RECONNECT_ERROR_TYPES):
         return False
+    # Check every structured HTTP status before ConnectionError/OSError subclasses
+    # so permanent or conflicting statuses (e.g. 503 paired with 401) stay fatal.
+    statuses = _extract_structured_http_statuses(exc)
+    if statuses:
+        return all(
+            code is not None and (code in _TRANSIENT_HTTP_STATUSES or 500 <= code <= 599)
+            for code in statuses
+        )
     if isinstance(exc, _TRANSIENT_RECONNECT_ERROR_TYPES):
         return True
     root_module = type(exc).__module__.split(".", 1)[0]
@@ -161,6 +167,25 @@ def _is_transient_reconnect_error(exc: BaseException) -> bool:
         root_module in _TRANSIENT_TRANSPORT_MODULES
         and type(exc).__name__ in _TRANSIENT_TRANSPORT_ERROR_NAMES
     )
+
+
+def _is_transient_reconnect_error(exc: BaseException) -> bool:
+    """Return True only when the exception and its entire chain are transient."""
+    visited: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        current_id = id(current)
+        if current_id in visited:
+            continue
+        visited.add(current_id)
+        if not _is_single_exception_transient(current):
+            return False
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None and not current.__suppress_context__:
+            stack.append(current.__context__)
+    return True
 
 
 class PolymarketContinuityGapError(ConnectionError):
@@ -984,6 +1009,7 @@ class PolymarketStreamingClient(MarketDataClient):
         attempt: int = 1,
         max_attempts: int = 1,
         retry_delay_s: float = 0.0,
+        connection_epoch: int | None = None,
     ) -> bool:
         on_reconnect = self._on_reconnect
         if on_reconnect is None:
@@ -1011,11 +1037,16 @@ class PolymarketStreamingClient(MarketDataClient):
                 },
             )
             return False
-        self._set_fatal(
-            PolymarketContinuityGapError(
-                f"Polymarket continuity recovery failed: {failure.summary}"
+        with self._inbound_condition:
+            if connection_epoch is not None and self._recovery_superseded_locked(connection_epoch):
+                return False
+            transitioned = self._transition_to_fatal_locked(
+                PolymarketContinuityGapError(
+                    f"Polymarket continuity recovery failed: {failure.summary}"
+                )
             )
-        )
+        if transitioned and self._ws is not None:
+            self._ws.close()
         return False
 
     def _recovery_superseded_locked(self, connection_epoch: int) -> bool:
@@ -1046,6 +1077,7 @@ class PolymarketStreamingClient(MarketDataClient):
                 attempt=attempt,
                 max_attempts=self._max_reconnects,
                 retry_delay_s=retry_delay,
+                connection_epoch=connection_epoch,
             ):
                 return
             with self._inbound_condition:
