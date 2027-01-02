@@ -821,8 +821,12 @@ def _accumulate_game_market_filter(
     # A game dated before the day ahead of the window ended before it began, and one dated on or
     # after the (exclusive) end starts after it ends: neither has a bar in the window, so
     # requesting it only reported it as skipped no_bars and stamped the result "partial universe".
-    first_day = max(declared.first_day, ctx.backtest_start_dt.date() - timedelta(days=1))
-    last_day = min(declared.last_day, (ctx.backtest_end_dt - timedelta(microseconds=1)).date())
+    window_first = ctx.backtest_start_dt.date() - timedelta(days=1)
+    window_last = (ctx.backtest_end_dt - timedelta(microseconds=1)).date()
+    first_day = (
+        max(declared.first_day, window_first) if declared.first_day is not None else window_first
+    )
+    last_day = min(declared.last_day, window_last) if declared.last_day is not None else window_last
     if first_day > last_day:
         acc.empty_game_filters.append(_empty_game_filter_description(filt_dict, {}, Counter()))
         return
