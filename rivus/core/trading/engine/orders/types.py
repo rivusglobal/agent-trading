@@ -6,14 +6,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import IntEnum, StrEnum
-from typing import Final, Optional, Tuple
+from typing import Optional, Tuple
 
 from rivus.core.contracts.pending_order import PendingOrder
 from rivus.core.contracts.portfolio import Trade
 from rivus.core.contracts.signal import Signal, SignalOrderType
 from rivus.core.market_data.bars.bar_builder import Bar
 
-_UTC_EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+def _is_aware(value: datetime) -> bool:
+    return value.tzinfo is not None and value.utcoffset() is not None
+
+
+def _to_utc(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc) if _is_aware(value) else value
 
 
 @dataclass(frozen=True)
@@ -182,24 +188,26 @@ class SubmitOrder:
     ) -> PendingOrder:
         expires_at = self.expires_at
         if self.fill_timeout_duration is not None:
-            anchor = (
-                self.created_bar_end if placed_at is None else max(self.created_bar_end, placed_at)
-            )
+            origin = _to_utc(self.created_bar_end)
+            placed_utc = None if placed_at is None else _to_utc(placed_at)
+            anchor = origin if placed_utc is None else max(origin, placed_utc)
             if (
                 self.order_type is SignalOrderType.MARKET
-                and placed_at is not None
+                and placed_utc is not None
                 and bar_delta is not None
                 and bar_delta > timedelta(0)
-                and anchor.tzinfo is not None
+                and _is_aware(origin)
+                and _is_aware(anchor)
             ):
-                remainder = (anchor - _UTC_EPOCH) % bar_delta
+                remainder = (anchor - origin) % bar_delta
                 if remainder != timedelta(0):
                     anchor = anchor + (bar_delta - remainder)
             fill_timeout_deadline = anchor + self.fill_timeout_duration
+            expires_utc = None if expires_at is None else _to_utc(expires_at)
             expires_at = (
                 fill_timeout_deadline
-                if expires_at is None
-                else min(expires_at, fill_timeout_deadline)
+                if expires_utc is None
+                else min(expires_utc, fill_timeout_deadline)
             )
         return PendingOrder(
             order_id=self.order_id,

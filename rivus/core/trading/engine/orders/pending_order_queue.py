@@ -488,12 +488,15 @@ class PendingOrderQueue:
         volume from that window only); OHLCV-only callers retain bar-level semantics because
         ``Bar`` carries no sub-bar trade timestamps. ``BarVolumeBudget`` caps conservatively
         bar-wide across competing fills in the same pass."""
+        self._market_bar_partial.pop(order.order_id, None)
         if placed_at is not None:
             self._placed[order.order_id] = (placed_at, order)
             older = self._placed.pop(supersedes_order_id or "", None)
             if older is not None:
                 chain = self._superseded.pop(older[1].order_id, [])
                 self._superseded[order.order_id] = [*chain, older]
+        else:
+            self._placed.pop(order.order_id, None)
         insert_at = (
             next(
                 (
@@ -2128,6 +2131,8 @@ class PendingOrderQueue:
                 remaining.append(order)
         self._orders = remaining
         if expired:
+            for order in expired:
+                self._market_bar_partial.pop(order.order_id, None)
             self._rebuild_order_index()
         return QueueDisposition(filled=[], released=expired, retained=remaining)
 
@@ -2305,9 +2310,15 @@ class PendingOrderQueue:
     def _is_partial_placement_bar(self, order: PendingOrder, at: Optional[datetime]) -> bool:
         if order.order_type is not SignalOrderType.MARKET:
             return False
-        recorded = self._market_bar_partial.pop(order.order_id, None)
-        if recorded is not None and (at is None or recorded[0] == at):
-            return recorded[1]
+        recorded = self._market_bar_partial.get(order.order_id)
+        if recorded is not None:
+            recorded_ts, is_partial = recorded
+            if at is None:
+                self._market_bar_partial.pop(order.order_id, None)
+                return is_partial
+            if at <= recorded_ts:
+                return is_partial
+            self._market_bar_partial.pop(order.order_id, None)
         placed = self._placed.get(order.order_id)
         return (
             at is not None
@@ -2435,6 +2446,7 @@ class PendingOrderQueue:
             for order in cancelled:
                 if order.order_type is SignalOrderType.STOP:
                     self._stop_count -= 1
+                self._market_bar_partial.pop(order.order_id, None)
                 self._count_unfilled_exit(order)
         return QueueDisposition(filled=[], released=cancelled, retained=self._orders)
 
@@ -2835,6 +2847,7 @@ class PendingOrderQueue:
                 order.bars_elapsed,
             )
         self._orders = []
+        self._market_bar_partial.clear()
         self._rebuild_order_index()
         return QueueDisposition(filled=[], released=expired, retained=[])
 
@@ -2955,6 +2968,7 @@ class PendingOrderQueue:
         self._rebuild_order_index()
         self._partial_history = dict(history)
         self._closing_order_ids = set(closing)
+        self._market_bar_partial.clear()
         for name in expected - {"schema_version", "default_limit_ttl", "orders"}:
             value = state[name]
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -2969,6 +2983,7 @@ class PendingOrderQueue:
             self._rebuild_order_index()
             for order in taken:
                 self._partial_history.pop(order.order_id, None)
+                self._market_bar_partial.pop(order.order_id, None)
         return taken
 
     def _all_active_orders(self, run: _FillPass) -> List[PendingOrder]:

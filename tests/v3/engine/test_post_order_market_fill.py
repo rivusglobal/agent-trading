@@ -6,6 +6,7 @@ import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -788,10 +789,11 @@ def test_mid_bar_1m_quiet_remainder_and_next_bar_lapse_honestly(
         if r.levelno == logging.WARNING and r.getMessage() == "pending_order_expired"
     ]
     assert len(expiry_logs) == 1
-    assert expiry_logs[0].order_id == "mid-lapse"
-    assert expiry_logs[0].bars_elapsed == 1
-    assert expiry_logs[0].ttl_bars == 1
-    assert expiry_logs[0].reason == "ttl_exhausted"
+    fields = vars(expiry_logs[0])
+    assert fields["order_id"] == "mid-lapse"
+    assert fields["bars_elapsed"] == 1
+    assert fields["ttl_bars"] == 1
+    assert fields["reason"] == "ttl_exhausted"
 
 
 def test_bar_open_placement_keeps_exact_one_bar_ttl_and_logs_expiry(
@@ -1134,4 +1136,131 @@ def test_gated_and_given_up_market_orders_log_honest_expiry(
         if r.levelno == logging.WARNING and r.getMessage() == "pending_order_expired"
     ]
     assert len(exp_logs) == 1
-    assert exp_logs[0].reason == OrderDeclineReason.EXECUTION_POLICY_CHASE_EXHAUSTED.value
+    assert vars(exp_logs[0])["reason"] == OrderDeclineReason.EXECUTION_POLICY_CHASE_EXHAUSTED.value
+
+
+def test_dst_fallback_fold1_timeout_uses_utc_instants() -> None:
+    eastern = ZoneInfo("America/New_York")
+    for sec, expected_utc in (
+        (0, datetime(2026, 11, 1, 6, 31, 0, tzinfo=timezone.utc)),
+        (30, datetime(2026, 11, 1, 6, 32, 0, tzinfo=timezone.utc)),
+    ):
+        placed_at = datetime(2026, 11, 1, 1, 30, sec, tzinfo=eastern, fold=1)
+        placed_utc = placed_at.astimezone(timezone.utc)
+        submit = SubmitOrder(
+            order_id=f"dst-{sec}",
+            signal=_signal(f"dst-{sec}", placed_at, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=datetime(2026, 11, 1, 1, 0, 0, tzinfo=eastern, fold=0),
+            ttl_bars=1,
+            expires_at=placed_utc + timedelta(minutes=10),
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+        pending = submit.to_pending(placed_at=placed_at, bar_delta=timedelta(minutes=1))
+        assert pending.expires_at == expected_utc
+
+        submit_no_vf = replace(submit, expires_at=None)
+        pending_no_vf = submit_no_vf.to_pending(placed_at=placed_at, bar_delta=timedelta(minutes=1))
+        assert pending_no_vf.expires_at == expected_utc
+
+
+def test_daily_session_open_and_weekly_monday_grid_alignment() -> None:
+    eastern = ZoneInfo("America/New_York")
+    # 1d session open at 09:30 ET (2026-11-02 14:30 UTC): exact open gets no extra bar.
+    day_open = datetime(2026, 11, 2, 9, 30, 0, tzinfo=eastern)
+    day_open_utc = datetime(2026, 11, 2, 14, 30, 0, tzinfo=timezone.utc)
+    day_exact = SubmitOrder(
+        order_id="d-exact",
+        signal=_signal("d-exact", day_open_utc, Decimal("10")),
+        instrument_id=_INST,
+        quantity=Decimal("10"),
+        order_type=SignalOrderType.MARKET,
+        stop_price=None,
+        limit_price=None,
+        created_bar_end=day_open,
+        ttl_bars=1,
+        fill_timeout_duration=timedelta(days=1),
+    ).to_pending(placed_at=day_open_utc, bar_delta=timedelta(days=1))
+    assert day_exact.expires_at == day_open_utc + timedelta(days=1)
+
+    day_mid = SubmitOrder(
+        order_id="d-mid",
+        signal=_signal("d-mid", day_open_utc, Decimal("10")),
+        instrument_id=_INST,
+        quantity=Decimal("10"),
+        order_type=SignalOrderType.MARKET,
+        stop_price=None,
+        limit_price=None,
+        created_bar_end=day_open,
+        ttl_bars=1,
+        fill_timeout_duration=timedelta(days=1),
+    ).to_pending(placed_at=day_open_utc + timedelta(hours=2), bar_delta=timedelta(days=1))
+    assert day_mid.expires_at == day_open_utc + timedelta(days=2)
+
+    # 1w Monday open (2027-01-04 00:00 UTC): exact open gets no extra week.
+    mon_open = datetime(2027, 1, 4, 0, 0, 0, tzinfo=timezone.utc)
+    week_exact = SubmitOrder(
+        order_id="w-exact",
+        signal=_signal("w-exact", mon_open, Decimal("10")),
+        instrument_id=_INST,
+        quantity=Decimal("10"),
+        order_type=SignalOrderType.MARKET,
+        stop_price=None,
+        limit_price=None,
+        created_bar_end=mon_open,
+        ttl_bars=1,
+        fill_timeout_duration=timedelta(days=7),
+    ).to_pending(placed_at=mon_open, bar_delta=timedelta(days=7))
+    assert week_exact.expires_at == mon_open + timedelta(days=7)
+
+    week_mid = SubmitOrder(
+        order_id="w-mid",
+        signal=_signal("w-mid", mon_open, Decimal("10")),
+        instrument_id=_INST,
+        quantity=Decimal("10"),
+        order_type=SignalOrderType.MARKET,
+        stop_price=None,
+        limit_price=None,
+        created_bar_end=mon_open,
+        ttl_bars=1,
+        fill_timeout_duration=timedelta(days=7),
+    ).to_pending(placed_at=mon_open + timedelta(days=2, hours=12), bar_delta=timedelta(days=7))
+    assert week_mid.expires_at == mon_open + timedelta(days=14)
+
+
+def test_cancel_and_reuse_order_id_with_placed_at_none_expires_in_one_bar() -> None:
+    bar1 = _quiet_bar(_T0, Frequency.M_1)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    queue = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    queue.add(
+        _market_order("reuse-1", _T0, Decimal("10"), ttl_bars=1),
+        placed_at=_T0 + timedelta(seconds=30),
+    )
+    assert queue.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio()).filled == []
+    assert queue.cancel_for_instrument(_INST).released[0].order_id == "reuse-1"
+
+    queue.add(_market_order("reuse-1", _T0, Decimal("10"), ttl_bars=1), placed_at=None)
+    assert queue.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio()).filled == []
+    expired = queue.tick(_INST, at=bar1.end_ts)
+    assert [o.order_id for o in expired.released] == ["reuse-1"]
+
+
+def test_double_tick_at_same_partial_bar_end_stays_queued() -> None:
+    bar1 = _quiet_bar(_T0, Frequency.M_1)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    queue = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    assert queue.primary_bar_delta is None
+    queue.add(
+        _market_order("dbl-tick", _T0, Decimal("10"), ttl_bars=1),
+        placed_at=_T0 + timedelta(seconds=30),
+    )
+    assert queue.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio()).filled == []
+    r1 = queue.tick(_INST, at=bar1.end_ts)
+    r2 = queue.tick(_INST, at=bar1.end_ts)
+    assert r1.released == []
+    assert r2.released == []
+    assert queue.orders[0].bars_elapsed == 0
