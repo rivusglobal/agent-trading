@@ -537,19 +537,24 @@ class ExecutionEngine:
         instrument_id: str,
         reason: OrderDeclineReason,
         reduce_only: bool,
+        message: Optional[str] = None,
     ) -> None:
         """Record a pre-send admission refusal through the same sink and decline log as exits."""
-        message = (
-            ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE
-            if reason is OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE
-            else reason.value
+        resolved_message = (
+            message
+            if message is not None
+            else (
+                ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE
+                if reason is OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE
+                else reason.value
+            )
         )
-        self._order_rejections.record(instrument_id=instrument_id, reason=message)
+        self._order_rejections.record(instrument_id=instrument_id, reason=resolved_message)
         self._log_decline(
             order_id=order_id,
             instrument_id=instrument_id,
             reason=reason,
-            decline_message=message,
+            decline_message=resolved_message,
             reduce_only=reduce_only,
         )
 

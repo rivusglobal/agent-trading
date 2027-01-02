@@ -67,6 +67,7 @@ from rivus.core.trading.engine.constant import (
 from rivus.core.trading.engine.execution.adapter import (
     FillResult,
     OrderTelemetryContext,
+    format_below_venue_minimum_message,
     supports_broker_position_reads_for,
 )
 from rivus.core.trading.engine.execution.halt import AdapterHalt
@@ -526,6 +527,10 @@ class LiveAdapter:
         self._unknown_hold_counts: dict[str, int] = {}
         # Consecutive venue-minimum read failures per instrument (``_placeable``).
         self._minimum_read_failures = DeclineLogThrottle(
+            first_decline_always_logs=False, max_instruments=DECLINE_LOG_MAX_INSTRUMENTS
+        )
+        # Consecutive below-venue-minimum warnings per instrument (``_placeable``).
+        self._below_minimum_warnings = DeclineLogThrottle(
             first_decline_always_logs=False, max_instruments=DECLINE_LOG_MAX_INSTRUMENTS
         )
         # instrument id -> why its venue position may be unaccounted for. The
@@ -1531,8 +1536,9 @@ class LiveAdapter:
             otherwise=partial(self._note_minimum_read_failed, instrument_id),
         )
 
-    def _placeable(self, order: Order) -> bool:
-        """False, with a warning, when the venue accepts no order this small.
+    def _placeable(self, order: Order, *, mark_price: Optional[Decimal] = None) -> bool:
+        """False, with a throttled warning and recorded refusal, when the venue accepts no order
+        this small.
 
         An order below the venue minimum is refused on every attempt, so it is
         declined here without a venue call
@@ -1545,17 +1551,37 @@ class LiveAdapter:
             return True  # submit_order re-checks the minimum authoritatively
         self._minimum_read_failures.clear(order.instrument_id)
         if order.quantity >= minimum:
+            self._below_minimum_warnings.clear(order.instrument_id)
             return True
-        logger.warning(
-            "live_order_below_venue_minimum_not_submitted",
-            extra={
-                "instrument_id": order.instrument_id,
-                "side": order.side,
-                "quantity": str(order.quantity),
-                "venue_minimum": str(minimum),
-                "reduce_only": order.reduce_only,
-            },
+        price = order.limit_price if order.limit_price is not None else mark_price
+        message = format_below_venue_minimum_message(
+            quantity=order.quantity,
+            minimum=minimum,
+            price=price,
         )
+        self._execution_engine.record_admission_refusal(
+            order_id=order.order_id,
+            instrument_id=order.instrument_id,
+            reason=OrderDeclineReason.BELOW_VENUE_MINIMUM,
+            reduce_only=order.reduce_only,
+            message=message,
+        )
+        decline = self._below_minimum_warnings.record(
+            order.instrument_id, OrderDeclineReason.BELOW_VENUE_MINIMUM
+        )
+        if decline.due:
+            logger.warning(
+                "live_order_below_venue_minimum_not_submitted",
+                extra={
+                    "instrument_id": order.instrument_id,
+                    "side": order.side,
+                    "quantity": str(order.quantity),
+                    "venue_minimum": str(minimum),
+                    "price": None if price is None else str(price),
+                    "reduce_only": order.reduce_only,
+                    "consecutive_declines": decline.count,
+                },
+            )
         return False
 
     def _mark_price(self, bar: Bar) -> Optional[Decimal]:
@@ -2582,7 +2608,9 @@ class LiveAdapter:
         if not unheld < order.quantity <= abs(total):
             return refused, placed
         on_hold = replace(refused, declined=OrderDeclineReason.UNITS_ON_HOLD)
-        if not unheld or not self._placeable(replace(order, quantity=unheld)):
+        if not unheld or not self._placeable(
+            replace(order, quantity=unheld), mark_price=mark_price
+        ):
             return on_hold, placed
         self._record_accepted_submission(engine_order_id)
         retry_id = self._client_order_id(engine_order_id)
@@ -3809,7 +3837,7 @@ class LiveAdapter:
             reduce_only=reduce_only,
             state=OrderState.RESTING,
         )
-        if not self._placeable(order):
+        if not self._placeable(order, mark_price=mark_price):
             return FillResult(filled=False, declined=OrderDeclineReason.BELOW_VENUE_MINIMUM)
         submit = self._submit_exit if reduce_only else self._submit_as_asked
         refused, placed = submit(order_id, order, placed, mark_price)
@@ -4478,7 +4506,7 @@ class LiveAdapter:
             state=OrderState.RESTING,
             is_stop_exit=exiting,
         )
-        if not self._placeable(order):
+        if not self._placeable(order, mark_price=self._mark_price(bar)):
             return FillResult(filled=False, declined=OrderDeclineReason.BELOW_VENUE_MINIMUM)
         submit = self._submit_exit if exiting else self._submit_as_asked
         refused, placed = submit(order_id, order, placed, self._mark_price(bar))
