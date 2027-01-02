@@ -4,7 +4,7 @@ import logging
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import (
     Callable,
     Dict,
@@ -28,8 +28,11 @@ from rivus.core.research.analysis.constant import FLAT_QUANTITY_EPSILON
 from rivus.core.strategies.pipeline.constraint_resolver import (
     merge_adjustments,
 )
+from rivus.core.trading.engine.collateral_mode import CollateralMode
 from rivus.core.trading.engine.constant import (
     A_SHARE_BELOW_ONE_LOT_REASON,
+    ADMISSION_PRECISION,
+    ADMISSION_QUANTITY_QUANTUM,
     BINARY_PRICE_OUT_OF_RANGE_REASON,
     BPS_PER_UNIT,
     COPIED_EXIT_BELOW_VENUE_MIN_REASON,
@@ -48,7 +51,11 @@ from rivus.core.trading.engine.constant import (
     TOO_SMALL_FOR_ONE_SHARE_REASON,
 )
 from rivus.core.trading.engine.exchange import Exchange
-from rivus.core.trading.engine.execution.adapter import is_unsent, sends_after_decision
+from rivus.core.trading.engine.execution.adapter import (
+    fee_schedule_for_adapter,
+    is_unsent,
+    sends_after_decision,
+)
 from rivus.core.trading.engine.fee.model import FeeModelKind, compute_fee
 from rivus.core.trading.engine.fill.modelling import instrument_prefix
 from rivus.core.trading.engine.market.price_domain import is_price_admitted
@@ -69,6 +76,7 @@ from rivus.core.trading.engine.risk.pre_trade_admission import (
     exposure_unit,
     is_binary_prediction_instrument,
 )
+from rivus.core.trading.engine.risk.pre_trade_limits import PreTradeLimits
 from rivus.core.trading.engine.risk.sub_minimum_exit import (
     SubMinimumPosition,
     SubMinimumResidual,
@@ -82,6 +90,7 @@ from rivus.core.trading.engine.structured_logger import (
 )
 from rivus.core.trading.engine.trading_engine_state import TradingEngineState
 from rivus.core.trading.engine.types import AdmissionVerdict
+from rivus.core.trading.engine.venue.fee_schedule import MIN_FEE, VenueFeeSchedule
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +107,80 @@ _PENDING_ORDER_CANCEL_HELD = "pending_order_cancel_held"
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
 _NEG_ONE = Decimal("-1")
+
+
+def _slipped_schedule_price(price: Decimal, slippage_rate: Decimal) -> Decimal:
+    """Buy execution price after adverse slippage, clamped to the binary payout ceiling."""
+    if not (_ZERO < price <= _ONE) or slippage_rate <= _ZERO:
+        return price
+    return min(price * (_ONE + slippage_rate), _ONE)
+
+
+def _schedule_taker_fee_rate(
+    schedule: VenueFeeSchedule,
+    price: Decimal,
+    slippage_rate: Decimal = _ZERO,
+) -> Decimal:
+    """Effective taker fee plus slippage per unit unslipped notional for ``schedule``."""
+    if not (_ZERO < price <= _ONE):
+        return _ZERO
+    execution_price = _slipped_schedule_price(price, slippage_rate)
+    if not schedule.fees_enabled or schedule.rate == _ZERO:
+        return slippage_rate
+    unit_fee = schedule.rate * (execution_price * (_ONE - execution_price)) ** schedule.exponent
+    return (execution_price + unit_fee) / price - _ONE
+
+
+def _shrink_buy_to_schedule_cash(
+    opening_quantity: Decimal,
+    price: Decimal,
+    available_cash: Decimal,
+    slippage_rate: Decimal,
+    schedule: VenueFeeSchedule,
+) -> Decimal:
+    """Round down ``opening_quantity`` so slipped notional and exact ``schedule.fee`` at the
+    slipped execution price fit strictly inside ``available_cash`` (or ``_ZERO`` if impossible)."""
+    if (
+        opening_quantity <= _ZERO
+        or price <= _ZERO
+        or not schedule.fees_enabled
+        or schedule.rate == _ZERO
+    ):
+        return opening_quantity
+    execution_price = _slipped_schedule_price(price, slippage_rate)
+    unit_fee = schedule.rate * (execution_price * (_ONE - execution_price)) ** schedule.exponent
+    if available_cash <= _ZERO or (unit_fee > _ZERO and available_cash <= MIN_FEE):
+        return _ZERO
+    if (
+        opening_quantity * execution_price + schedule.fee(opening_quantity, execution_price, False)
+        <= available_cash
+    ):
+        return opening_quantity
+    unit_cost = execution_price + unit_fee
+    with localcontext() as context:
+        context.prec = ADMISSION_PRECISION
+        candidate = min(
+            opening_quantity,
+            (available_cash / unit_cost).quantize(ADMISSION_QUANTITY_QUANTUM, rounding=ROUND_DOWN),
+        )
+        fee = schedule.fee(candidate, execution_price, is_maker=False)
+        if candidate * execution_price + fee <= available_cash:
+            return candidate
+        # schedule.fee is monotonically non-decreasing in quantity, so backing out fee
+        # from available_cash yields candidate_1 * execution_price + fee_1 <= available_cash
+        # in one step even across ROUND_HALF_UP and MIN_FEE cliffs.
+        if fee >= available_cash:
+            return _ZERO
+        candidate = ((available_cash - fee) / execution_price).quantize(
+            ADMISSION_QUANTITY_QUANTUM, rounding=ROUND_DOWN
+        )
+        if candidate <= _ZERO:
+            return _ZERO
+        if candidate * execution_price + schedule.fee(candidate, execution_price, False) <= (
+            available_cash
+        ):
+            return candidate
+    return _ZERO
 
 
 @dataclass(frozen=True)
@@ -698,6 +781,71 @@ class EngineSignalSizing(TradingEngineState):
                 return self._size_against_venue_minimum(signal, basis, close, price)
             return VenueSizingVerdict(qty, BINARY_PRICE_OUT_OF_RANGE_REASON)
 
+    def _slippage_rate(self, instrument_id: str) -> Decimal:
+        prefix = instrument_prefix(instrument_id)
+        slippage_bps = self._config.slippage_bps
+        if (
+            prefix is not None
+            and self._config.slippage_bps_by_prefix is not None
+            and prefix in self._config.slippage_bps_by_prefix
+        ):
+            slippage_bps = self._config.slippage_bps_by_prefix[prefix]
+        return Decimal(str(slippage_bps)) / BPS_PER_UNIT
+
+    def _apply_schedule_cash_cap(
+        self,
+        order: AdmissionOrder,
+        book: AdmissionBook,
+        limits: Optional[PreTradeLimits],
+        closing_quantity: Decimal,
+        verdict: AdmissionVerdict,
+    ) -> AdmissionVerdict:
+        """Enforce exact rounded ``VenueFeeSchedule.fee`` cash headroom on opening buys."""
+        if (
+            order.quantity <= _ZERO
+            or limits is None
+            or limits.collateral is not CollateralMode.FULLY_COLLATERALIZED
+            or not (_ZERO < order.price <= _ONE)
+        ):
+            return verdict
+        schedule = self._fee_schedule_for(order.instrument_id)
+        if schedule is None:
+            return verdict
+        opening_qty = max(verdict.quantity - closing_quantity, _ZERO)
+        closing_notional = closing_quantity * order.price
+        closing_cash = -closing_notional if closing_quantity else _ZERO
+        available_cash = (
+            book.cash
+            + closing_cash
+            - closing_notional * book.cost_rate
+            - limits.cash_floor
+            - book.other_in_flight_buy_notional
+            - max(book.in_flight_quantity, _ZERO) * order.price
+        )
+        shrunk_opening = _shrink_buy_to_schedule_cash(
+            opening_qty,
+            order.price,
+            available_cash,
+            self._slippage_rate(order.instrument_id),
+            schedule,
+        )
+        if shrunk_opening == opening_qty:
+            return verdict
+        return replace(verdict, quantity=closing_quantity + shrunk_opening)
+
+    def _fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]:
+        prefix = instrument_prefix(instrument_id)
+        fee_model = self._config.fee_model
+        if (
+            prefix is not None
+            and self._config.fee_model_by_prefix is not None
+            and prefix in self._config.fee_model_by_prefix
+        ):
+            fee_model = self._config.fee_model_by_prefix[prefix]
+        if fee_model is None or fee_model.kind is not FeeModelKind.VENUE_SCHEDULE:
+            return None
+        return fee_schedule_for_adapter(self._adapter, instrument_id)
+
     def _admission_cost_rate(self, instrument_id: str, price: Decimal) -> Decimal:
         """Fee plus slippage per unit notional used when admitting an order against the limits."""
         prefix = instrument_prefix(instrument_id)
@@ -708,20 +856,18 @@ class EngineSignalSizing(TradingEngineState):
             and prefix in self._config.fee_model_by_prefix
         ):
             fee_model = self._config.fee_model_by_prefix[prefix]
+        slippage_rate = self._slippage_rate(instrument_id)
         if fee_model is not None and fee_model.kind is not FeeModelKind.VENUE_SCHEDULE:
-            # Taker rate: the conservative side. VENUE_SCHEDULE rates are per market and
-            # unavailable here, so fees_bps is the estimate and the fill-time guard backstops.
             fee_rate = compute_fee(fee_model, Decimal("1"), price, is_maker=False)
-        else:
-            fee_rate = Decimal(str(self._config.fees_bps)) / BPS_PER_UNIT
-        slippage_bps = self._config.slippage_bps
-        if (
-            prefix is not None
-            and self._config.slippage_bps_by_prefix is not None
-            and prefix in self._config.slippage_bps_by_prefix
-        ):
-            slippage_bps = self._config.slippage_bps_by_prefix[prefix]
-        return fee_rate + Decimal(str(slippage_bps)) / BPS_PER_UNIT
+            return fee_rate + slippage_rate
+        schedule = (
+            fee_schedule_for_adapter(self._adapter, instrument_id)
+            if fee_model is not None
+            else None
+        )
+        if schedule is not None:
+            return _schedule_taker_fee_rate(schedule, price, slippage_rate)
+        return Decimal(str(self._config.fees_bps)) / BPS_PER_UNIT + slippage_rate
 
     def _other_book_exposure_lookup(
         self, instrument_id: str, portfolio: Portfolio
@@ -819,6 +965,7 @@ class EngineSignalSizing(TradingEngineState):
                 qty, format_in_flight_order_unpriced_reason(other_lookup.unpriced_instrument_id)
             )
         other_gross, other_buys = other_lookup.exposure
+        cost_rate = self._admission_cost_rate(instrument_id, price)
         book = AdmissionBook(
             equity=basis.equity,
             cash=portfolio.cash,
@@ -827,7 +974,7 @@ class EngineSignalSizing(TradingEngineState):
             in_flight_quantity=basis.in_flight_quantity,
             other_gross=other_gross,
             other_in_flight_buy_notional=other_buys,
-            cost_rate=self._admission_cost_rate(instrument_id, price),
+            cost_rate=cost_rate,
         )
 
         def admit(quantity: Decimal) -> AdmissionVerdict:
@@ -839,27 +986,38 @@ class EngineSignalSizing(TradingEngineState):
             )
 
         verdict = admit(qty)
-        if verdict.adjustment is None:
+        closing_quantity = min(abs(qty), abs(committed)) if committed * qty < 0 else _ZERO
+        verdict = self._apply_schedule_cash_cap(
+            AdmissionOrder(instrument_id, qty, price),
+            book,
+            limits,
+            closing_quantity,
+            verdict,
+        )
+        if verdict.adjustment is None and verdict.quantity == qty:
             return VenueSizingVerdict(qty, None)
         cut = (
             LONG_ONLY_SHORT_NOT_SENT_REASON
-            if verdict.adjustment.constraint == "pre_trade_limits.allow_short"
+            if (
+                verdict.adjustment is not None
+                and verdict.adjustment.constraint == "pre_trade_limits.allow_short"
+            )
             else None
         )
-        closing_quantity = min(abs(qty), abs(committed)) if committed * qty < 0 else Decimal("0")
         unit = exposure_unit(qty, price, is_binary_prediction_instrument(instrument_id))
         opening = (abs(verdict.quantity) - closing_quantity) * unit
         # A rounding rest of the room would open a position that counts as held.
         nothing_opens = self._adapter.is_simulated and 0 <= opening < MIN_CUT_BUY_NOTIONAL
-        if (
-            nothing_opens
-            and qty > 0
-            and verdict.adjustment.constraint == "pre_trade_limits.cash_floor"
-        ):
-            # A purchase refused for cash, not a clamp: nothing of the clamped order is sent.
-            self._exchange.note_cash_refusal(instrument_id, decided_at)
-        else:
-            merge_adjustments(self._limit_adjustments, verdict.adjustment)
+        if verdict.adjustment is not None:
+            if (
+                nothing_opens
+                and qty > 0
+                and verdict.adjustment.constraint == "pre_trade_limits.cash_floor"
+            ):
+                # A purchase refused for cash, not a clamp: nothing of the clamped order is sent.
+                self._exchange.note_cash_refusal(instrument_id, decided_at)
+            else:
+                merge_adjustments(self._limit_adjustments, verdict.adjustment)
         if nothing_opens:
             verdict = replace(verdict, quantity=closing_quantity.copy_sign(qty))
         if verdict.quantity == 0:

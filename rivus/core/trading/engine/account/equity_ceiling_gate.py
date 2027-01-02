@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from decimal import Decimal
+from functools import partial
 from typing import Optional
 
 from rivus.core.contracts.types import OrderDeclineReason
@@ -111,7 +112,7 @@ class AccountEquityCeilingGate:
             "account_equity_ceiling_gate.read_account_snapshot",
             self._reader.read_account_snapshot,
             project=exception_type_and_origin,
-            otherwise=self._note_read_failed,
+            otherwise=partial(self._note_read_failed, request.instrument_id),
         )
         if snapshot is None:
             return OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE
@@ -162,12 +163,15 @@ class AccountEquityCeilingGate:
         )
         return OrderDeclineReason.ACCOUNT_GROSS_LEVERAGE_EXCEEDED
 
-    def _note_read_failed(self, failure: FailureRecord[tuple[str, str]]) -> None:
+    def _note_read_failed(
+        self, instrument_id: str, failure: FailureRecord[tuple[str, str]]
+    ) -> None:
         error_type, error_origin = failure.detail
         logger.error(
             "live_order_refused_account_equity_unavailable",
             extra={
                 "venue": self._venue,
+                "instrument_id": instrument_id,
                 "error_type": error_type,
                 "error_origin": error_origin,
                 "refusal": (
