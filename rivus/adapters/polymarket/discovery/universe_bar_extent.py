@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 
+from rivus.adapters.polymarket.discovery.nba_universe_filter import season_games_index
 from rivus.adapters.polymarket.discovery.universe_resolver import asset_class_for_filter
 from rivus.core.infra.storage.base import StorageBackend
 from rivus.core.infra.storage.json_value import JsonValue
@@ -63,37 +64,39 @@ def active_metadata_constraints(game_filter: GameMarketFilter) -> tuple[str, ...
 def schedule_game_metadata(
     schedule_games: Sequence[NbaWindowGame],
 ) -> dict[str, GameScheduleMeta]:
-    """Compute per-game ``game_type`` and strictly prior team games played from schedule rows.
+    """Compute per-game ``game_type`` and strictly prior team games played per NBA season.
 
-    Orders rows by ``(date, game_id)`` so only games played strictly before a game's ``date``
-    count toward its home and away teams' prior games played.
+    Groups rows with ``season_games_index`` (resetting counts every October 1) and orders each
+    season by ``(date, game_id)`` so only games played strictly before a game's ``date`` in the
+    same season count toward its home and away teams' prior games played.
     """
-    ordered = sorted(schedule_games, key=lambda row: (row["date"], row["game_id"]))
-    counts_before_day: dict[str, int] = {}
-    pending_day_counts: dict[str, int] = {}
-    current_day: str | None = None
     meta_by_slug: dict[str, GameScheduleMeta] = {}
-    for row in ordered:
-        row_day = row["date"]
-        if row_day != current_day:
-            for team, delta in pending_day_counts.items():
-                counts_before_day[team] = counts_before_day.get(team, 0) + delta
-            pending_day_counts.clear()
-            current_day = row_day
-        game_id = row["game_id"]
-        home = row["home_team"].upper()
-        away = row["away_team"].upper()
-        raw_type = row["game_type"].strip()
-        if game_id:
-            meta_by_slug[game_id] = GameScheduleMeta(
-                game_type=raw_type or None,
-                home_games_played=counts_before_day.get(home, 0),
-                away_games_played=counts_before_day.get(away, 0),
-            )
-        if home:
-            pending_day_counts[home] = pending_day_counts.get(home, 0) + 1
-        if away and away != home:
-            pending_day_counts[away] = pending_day_counts.get(away, 0) + 1
+    for season_rows in season_games_index(schedule_games).values():
+        ordered = sorted(season_rows, key=lambda row: (row["date"], row["game_id"]))
+        counts_before_day: dict[str, int] = {}
+        pending_day_counts: dict[str, int] = {}
+        current_day: str | None = None
+        for row in ordered:
+            row_day = row["date"]
+            if row_day != current_day:
+                for team, delta in pending_day_counts.items():
+                    counts_before_day[team] = counts_before_day.get(team, 0) + delta
+                pending_day_counts.clear()
+                current_day = row_day
+            game_id = row["game_id"]
+            home = row["home_team"].upper()
+            away = row["away_team"].upper()
+            raw_type = row["game_type"].strip()
+            if game_id:
+                meta_by_slug[game_id] = GameScheduleMeta(
+                    game_type=raw_type or None,
+                    home_games_played=counts_before_day.get(home, 0),
+                    away_games_played=counts_before_day.get(away, 0),
+                )
+            if home:
+                pending_day_counts[home] = pending_day_counts.get(home, 0) + 1
+            if away and away != home:
+                pending_day_counts[away] = pending_day_counts.get(away, 0) + 1
     return meta_by_slug
 
 
@@ -163,7 +166,7 @@ def _game_market_filter_spans(
     game_filter = GameMarketFilter.from_dict(filt)
     constraints = require_schedule_metadata_support(
         game_filter,
-        schedule_available=schedule_games is not None,
+        schedule_available=bool(schedule_games),
         caller="stored_bar_extent",
     )
     meta_by_slug = (

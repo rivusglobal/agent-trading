@@ -13,7 +13,11 @@ import pytest
 
 from rivus.adapters.local.storage.local_backend import LocalStorageBackend
 from rivus.adapters.polymarket.discovery import stored_universe_bars as stored_bars_mod
-from rivus.adapters.polymarket.discovery.universe_bar_extent import stored_bar_extent
+from rivus.adapters.polymarket.discovery.nba_universe_filter import season_games_index
+from rivus.adapters.polymarket.discovery.universe_bar_extent import (
+    schedule_game_metadata,
+    stored_bar_extent,
+)
 from rivus.adapters.polymarket.game_markets.game_market_feed_seams import GameMarketFeedSeams
 from rivus.adapters.polymarket.game_markets.resolve_game_market_filter import (
     resolve_game_market_filter,
@@ -25,6 +29,7 @@ from rivus.adapters.polymarket.market_data.game_market_price_client import (
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.bars.timestamp_convention import stamped_parquet_bytes
 from rivus.core.prediction_markets.data.types import NbaWindowGame
+from rivus.core.prediction_markets.discovery.nba_universe_filter_spec import NbaUniverseFilter
 from rivus.core.prediction_markets.discovery.types import BarExtent
 from rivus.core.prediction_markets.game_market.filter import GameMarketFilter
 from rivus.core.prediction_markets.game_market.game_slug_league import slug_date
@@ -719,3 +724,61 @@ def test_nba_stored_bars_joins_schedule_metadata_and_skips_lookup_when_unneeded(
             "2026-01-01",
             "2026-01-11",
         )
+
+
+def test_empty_schedule_metadata_raises_instead_of_empty_bars_or_bar_gap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = LocalStorageBackend(root_dir=tmp_path)
+    backend.write_bytes(
+        "bar/polymarket_sports_nba-bos-nyk-2026-01-10_15s_20260110_20260111.parquet",
+        b"x",
+    )
+    monkeypatch.setattr(stored_bars_mod, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(stored_bars_mod, "games_for_window", lambda *_a, **_k: [])
+
+    cases: tuple[tuple[str, dict[str, JsonValue]], ...] = (
+        ("game_types", {"asset_class": "game_market", "league": "nba", "game_types": ["regular"]}),
+        (
+            "min_games_played",
+            {"asset_class": "game_market", "league": "nba", "min_games_played": 2},
+        ),
+    )
+    for constraint, filt in cases:
+        with pytest.raises(ValueError, match=constraint):
+            stored_bars_mod.nba_stored_bars([filt], "15s", "2026-01-01", "2026-01-11")
+        with pytest.raises(ValueError, match=constraint):
+            stored_bar_extent(
+                [filt],
+                worldview_frequency="15s",
+                backend=backend,
+                schedule_games=[],
+            )
+
+
+def test_schedule_game_metadata_resets_counts_across_nba_seasons() -> None:
+    rows = [
+        _nba_schedule_row(f"nba-bos-nyk-2025-03-0{idx}", f"2025-03-0{idx}", "BOS", "NYK")
+        for idx in range(1, 4)
+    ]
+    rows.append(_nba_schedule_row("nba-bos-nyk-2025-10-20", "2025-10-20", "BOS", "NYK"))
+    target = _nba_schedule_row("nba-bos-nyk-2025-10-22", "2025-10-22", "BOS", "NYK")
+    rows.append(target)
+
+    meta = schedule_game_metadata(rows)
+    assert meta["nba-bos-nyk-2025-10-22"].home_games_played == 1
+    assert meta["nba-bos-nyk-2025-10-22"].away_games_played == 1
+
+    filt = GameMarketFilter(league_spec("nba"), min_games_played=2)
+    assert (
+        filt.matches_game(
+            day=date(2025, 10, 22),
+            game_type=meta["nba-bos-nyk-2025-10-22"].game_type,
+            home_games_played=meta["nba-bos-nyk-2025-10-22"].home_games_played,
+            away_games_played=meta["nba-bos-nyk-2025-10-22"].away_games_played,
+        )
+        is False
+    )
+    legacy = NbaUniverseFilter(asset_class="nba", game_types=("regular",), min_games_played=2)
+    assert legacy.matches_game(target, season_games_index(rows)["2025-26"]) is False

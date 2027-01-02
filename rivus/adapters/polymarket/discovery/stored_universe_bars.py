@@ -24,6 +24,7 @@ from rivus.adapters.polymarket.discovery.universe_bar_extent import (
 from rivus.adapters.polymarket.discovery.universe_resolver import asset_class_for_filter
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.paths import get_storage_backend
+from rivus.core.prediction_markets.data.types import NbaWindowGame
 from rivus.core.prediction_markets.discovery.constant import SPORTS_GAME_BAR_KEY_PREFIX
 from rivus.core.prediction_markets.discovery.types import BarExtent, BarGap
 from rivus.core.prediction_markets.discovery.universe_bar_reader import (
@@ -73,6 +74,7 @@ def _game_market_stored_bars(
     keys = get_storage_backend().list_keys(SPORTS_GAME_BAR_KEY_PREFIX)
     scheduled: set[NbaScheduledGame] = set()
     spans: dict[str, NbaBarSpan] = {}
+    nba_schedule_games: Sequence[NbaWindowGame] | None = None
     nba_schedule_meta: dict[str, GameScheduleMeta] | None = None
     for raw in prediction_universes:
         game_filter = GameMarketFilter.from_dict(raw)
@@ -83,10 +85,15 @@ def _game_market_stored_bars(
         )
         meta_by_slug: dict[str, GameScheduleMeta] | None = None
         if constraints:
+            if nba_schedule_games is None:
+                nba_schedule_games = games_for_window(start, exclusive_end, refresh=False)
+            require_schedule_metadata_support(
+                game_filter,
+                schedule_available=bool(nba_schedule_games),
+                caller="nba_stored_bars",
+            )
             if nba_schedule_meta is None:
-                nba_schedule_meta = schedule_game_metadata(
-                    games_for_window(start, exclusive_end, refresh=False)
-                )
+                nba_schedule_meta = schedule_game_metadata(nba_schedule_games)
             meta_by_slug = nba_schedule_meta
         frequency = (
             frequency_token
