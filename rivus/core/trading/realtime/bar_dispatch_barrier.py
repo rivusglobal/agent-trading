@@ -63,10 +63,23 @@ class BarDispatchBarrier:
     def released_through(self) -> Optional[datetime]:
         return self._released_through
 
-    def feed(self, bars: List[Bar], *, now: datetime) -> Tuple[List[BarrierRelease], List[Bar]]:
+    def feed(
+        self,
+        bars: List[Bar],
+        *,
+        now: datetime,
+        clock_closed_through: Optional[datetime] = None,
+    ) -> Tuple[List[BarrierRelease], List[Bar]]:
         """Accumulate ``bars`` (already filtered to primary instrument+frequency
         bars) and return ``(releases, late_rejected_bars)`` produced by this
         call, in the order they were produced.
+
+        When the caller has just run the producer's clock seal across all
+        instruments, passing ``clock_closed_through`` (the latest bucket end
+        guaranteed closed by that sweep) releases any partial step whose
+        buckets are already closed instead of waiting the full ``timeout``.
+        Event-driven calls leave it ``None`` so an early single-instrument
+        close keeps waiting for siblings.
         """
         releases: List[BarrierRelease] = []
         late: List[Bar] = []
@@ -117,9 +130,15 @@ class BarDispatchBarrier:
         # completes without a new bar arriving.
         if self._pending_step_timestamp is not None:
             expected = self._primary_instrument_ids_provider()
+            clock_closed = (
+                clock_closed_through is not None
+                and self._pending_step_timestamp <= clock_closed_through
+            )
             if self._pending and set(self._pending) == expected:
                 releases.append(self._release(force_advanced=False))
-            elif not expected or now - self._pending_step_timestamp >= self._timeout:
+            elif (
+                not expected or clock_closed or now - self._pending_step_timestamp >= self._timeout
+            ):
                 releases.extend(self._force_advance())
 
         self._late_bars_total += len(late)

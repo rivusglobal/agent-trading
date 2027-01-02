@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, Mapping, Optional
 
 from rivus.core.market_data.bars.bar_builder import FREQUENCY_DELTAS
@@ -124,3 +124,17 @@ def bar_dispatch_timeout(primary_frequency: str, producer: Optional[BarDataProdu
     return FREQUENCY_DELTAS[FREQUENCY_MAP[canonical_frequency(primary_frequency)]] + timedelta(
         seconds=hold
     )
+
+
+def bar_dispatch_clock_closed_through(
+    now: datetime, producer: Optional[BarDataProducer]
+) -> Optional[datetime]:
+    """Latest bucket end closed by ``producer.seal_through(now)`` when a hold is configured.
+
+    Returns ``None`` when no sealing delay is configured so callers preserve the
+    ``bar_dispatch_timeout`` window for unheld feeds.
+    """
+    hold = 0 if producer is None else producer.max_sealing_delay_seconds
+    if hold == 0:
+        return None
+    return now - timedelta(seconds=hold)
