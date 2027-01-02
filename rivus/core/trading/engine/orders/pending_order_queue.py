@@ -14,7 +14,7 @@ import logging
 import math
 from collections import deque
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import AbstractSet, Callable, Dict, Final, List, Mapping, Optional, Sequence, Tuple
 
@@ -2320,12 +2320,16 @@ class PendingOrderQueue:
                 return is_partial
             self._market_bar_partial.pop(order.order_id, None)
         placed = self._placed.get(order.order_id)
-        return (
-            at is not None
-            and placed is not None
-            and self.primary_bar_delta is not None
-            and at - self.primary_bar_delta < placed[0] < at
-        )
+        if at is None or placed is None or self.primary_bar_delta is None:
+            return False
+        if at.tzinfo is None or at.utcoffset() is None:
+            raise ValueError(f"tick timestamp must be timezone-aware, got {at!r}")
+        placed_at = placed[0]
+        if placed_at.tzinfo is None or placed_at.utcoffset() is None:
+            raise ValueError(f"placed_at must be timezone-aware, got {placed_at!r}")
+        at_utc = at.astimezone(timezone.utc)
+        placed_utc = placed_at.astimezone(timezone.utc)
+        return at_utc - self.primary_bar_delta < placed_utc < at_utc
 
     def _will_expire_on_tick(self, order: PendingOrder, bar: Bar) -> bool:
         if (

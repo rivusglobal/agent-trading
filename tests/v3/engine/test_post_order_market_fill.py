@@ -1264,3 +1264,60 @@ def test_double_tick_at_same_partial_bar_end_stays_queued() -> None:
     assert r1.released == []
     assert r2.released == []
     assert queue.orders[0].bars_elapsed == 0
+
+
+def test_partial_bar_fallback_normalizes_dst_fallback_tick_to_utc() -> None:
+    eastern = ZoneInfo("America/New_York")
+    tick_0200_est = datetime(2026, 11, 1, 2, 0, 0, tzinfo=eastern)  # 07:00 UTC
+    tick_0201_est = datetime(2026, 11, 1, 2, 1, 0, tzinfo=eastern)  # 07:01 UTC
+
+    # 60.5m-old ET fold=0 (05:59:30 UTC) and 30m-old UTC (06:30:00 UTC) must expire at 02:00 EST.
+    for order_id, placed_at in (
+        ("old-et", datetime(2026, 11, 1, 1, 59, 30, tzinfo=eastern, fold=0)),
+        ("old-utc", datetime(2026, 11, 1, 6, 30, 0, tzinfo=timezone.utc)),
+    ):
+        queue = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+        queue.primary_bar_delta = timedelta(minutes=1)
+        created = placed_at.astimezone(timezone.utc)
+        queue.add(_market_order(order_id, created, Decimal("10"), ttl_bars=1), placed_at=placed_at)
+        expired = queue.tick(_INST, at=tick_0200_est)
+        assert [o.order_id for o in expired.released] == [order_id]
+
+    # 01:59:30 EST fold=1 (06:59:30 UTC) is mid-bar inside [06:59Z, 07:00Z): queued then expires.
+    placed_mid = datetime(2026, 11, 1, 1, 59, 30, tzinfo=eastern, fold=1)
+    queue_mid = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    queue_mid.primary_bar_delta = timedelta(minutes=1)
+    queue_mid.add(
+        _market_order("mid-est", placed_mid.astimezone(timezone.utc), Decimal("10"), ttl_bars=1),
+        placed_at=placed_mid,
+    )
+    assert queue_mid.tick(_INST, at=tick_0200_est).released == []
+    expired_next = queue_mid.tick(_INST, at=tick_0201_est)
+    assert [o.order_id for o in expired_next.released] == ["mid-est"]
+
+
+def test_pending_order_rejects_null_offset_expires_at() -> None:
+    class _NullOffsetTz(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return None
+
+    null_ts = datetime(2026, 11, 1, 2, 0, 0, tzinfo=_NullOffsetTz())
+    with pytest.raises(ValueError, match="timezone-aware"):
+        PendingOrder(
+            order_id="null-exp",
+            signal=_signal("null-exp", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            trigger_price=None,
+            limit_price=None,
+            created_bar_timestamp=_T0,
+            ttl_bars=1,
+            expires_at=null_ts,
+        )

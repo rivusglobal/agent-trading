@@ -80,7 +80,9 @@ class PendingOrder:
             )
 
     def _validate_prices_and_bounds(self) -> None:
-        if self.expires_at is not None and self.expires_at.tzinfo is None:
+        if self.expires_at is not None and (
+            self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None
+        ):
             raise ValueError("expires_at must be timezone-aware")
 
         if self.triggered_at is not None:
