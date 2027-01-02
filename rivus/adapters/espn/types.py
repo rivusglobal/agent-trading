@@ -240,6 +240,8 @@ class EspnPlayRow:
     away_ftm: int | None = None
     home_fta: int | None = None
     away_fta: int | None = None
+    home_ft_pct: float | None = None
+    away_ft_pct: float | None = None
     home_oreb: int | None = None
     away_oreb: int | None = None
     home_dreb: int | None = None
