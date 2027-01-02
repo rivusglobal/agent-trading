@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -28,6 +29,10 @@ from rivus.core.contracts.target_weight_domain import (
 from rivus.core.market_data.bars.bar_builder import Frequency
 from rivus.core.market_data.fields.contract_terms import ContractTerms
 from rivus.core.market_data.fields.data_context import DataContext
+from rivus.core.market_data.fields.field.series_writer import (
+    FieldObservationBuffer,
+    FlushResult,
+)
 from rivus.core.market_data.fields.field.types import FieldObservation
 from rivus.core.market_data.fields.ingestion.source_registry import known_external_field_names
 from rivus.core.market_data.fields.instrument_meta import InstrumentMeta
@@ -93,6 +98,7 @@ class EngineUniverseFields(TradingEngineState):
             self._historical_bars,
             effective_fields=self._effective_fields or {},
             inline_live_field_names=self._inline_live_field_names,
+            observation_buffer=FieldObservationBuffer(),
         )
         if self._field_store_seed is not None:
             self._field_store_seed(store)
@@ -129,6 +135,21 @@ class EngineUniverseFields(TradingEngineState):
                 f"{type(observation).__name__}"
             )
         self._ensure_field_store().append(instrument_id, field_name, observation)
+
+    def flush_field_observations(
+        self,
+        *,
+        field_name: str | None = None,
+        root: Path | None = None,
+    ) -> FlushResult:
+        """Flush buffered field observations to parquet in one atomic write per file.
+
+        Returns an empty :class:`FlushResult` with zero disk I/O when no store
+        exists yet or no pending observations match the scope.
+        """
+        if self._field_store is None:
+            return FlushResult(flushed_paths=(), rows_written=0)
+        return self._field_store.flush_observations(field_name=field_name, root=root)
 
     def reload_static(self) -> None:
         """Reconnect hook: re-verify the declared external fields.

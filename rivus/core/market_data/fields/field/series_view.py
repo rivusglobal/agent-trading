@@ -287,14 +287,17 @@ class ExternalViews:
     def __init__(self, frozen: bool) -> None:
         self._frozen = frozen
         self._views: dict[Path, tuple[tuple[int, int, int], SeriesView]] = {}
+        self._lock = threading.Lock()
 
     def invalidate(self, path: Path) -> None:
         """Drop the view of ``path``: its writer is this process, which knows it changed."""
-        self._views.pop(path, None)
+        with self._lock:
+            self._views.pop(path, None)
 
     def view(self, path: Path) -> SeriesView | None:
         """The view of the series file at ``path``, ``None`` when the file does not exist."""
-        cached = self._views.get(path)
+        with self._lock:
+            cached = self._views.get(path)
         if cached is not None and self._frozen:
             return cached[1]
         # The writer only ever replaces a series atomically, so absence is stable here.
@@ -305,7 +308,8 @@ class ExternalViews:
         if cached is not None and cached[0] == token:
             return cached[1]
         view = _external_view(io.BytesIO(file_port.read_bytes(path)))
-        self._views[path] = (token, view)
+        with self._lock:
+            self._views[path] = (token, view)
         return view
 
 
