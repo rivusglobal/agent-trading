@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from rivus.adapters.local.storage.local_backend import LocalStorageBackend
+from rivus.adapters.polymarket.discovery import stored_universe_bars as stored_bars_mod
 from rivus.adapters.polymarket.discovery.universe_bar_extent import stored_bar_extent
 from rivus.adapters.polymarket.game_markets.game_market_feed_seams import GameMarketFeedSeams
 from rivus.adapters.polymarket.game_markets.resolve_game_market_filter import (
@@ -23,7 +24,8 @@ from rivus.adapters.polymarket.market_data.game_market_price_client import (
 )
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.bars.timestamp_convention import stamped_parquet_bytes
-from rivus.core.prediction_markets.discovery.types import BarExtent, BarGap
+from rivus.core.prediction_markets.data.types import NbaWindowGame
+from rivus.core.prediction_markets.discovery.types import BarExtent
 from rivus.core.prediction_markets.game_market.filter import GameMarketFilter
 from rivus.core.prediction_markets.game_market.game_slug_league import slug_date
 from rivus.core.prediction_markets.game_market.league_table import (
@@ -523,7 +525,47 @@ def test_price_client_non_nba_uses_season_type_only_and_fails_closed_on_venue_on
     assert [game.slug for game in feed.tracked_games()] == [cbb_slug]
 
 
-def test_stored_bar_extent_handles_open_ended_dates_and_fails_closed_on_metadata_filters(
+def _nba_schedule_row(
+    game_id: str,
+    day: str,
+    away: str,
+    home: str,
+    game_type: str = "regular",
+) -> NbaWindowGame:
+    return {
+        "game_id": game_id,
+        "date": day,
+        "home_team": home,
+        "away_team": away,
+        "home_score": 100,
+        "away_score": 95,
+        "tipoff_utc": f"{day}T23:00:00Z",
+        "status": "final",
+        "game_type": game_type,
+    }
+
+
+def _sample_nba_schedule() -> list[NbaWindowGame]:
+    # BOS, NYK, LAL, GSW each play 5 strictly prior days before 2026-01-10.
+    # MIA and PHI only play 2 prior days before 2026-01-10.
+    rows: list[NbaWindowGame] = []
+    for idx in range(1, 6):
+        day = f"2026-01-0{idx}"
+        rows.append(_nba_schedule_row(f"nba-bos-nyk-{day}", day, "BOS", "NYK", "regular"))
+        rows.append(_nba_schedule_row(f"nba-lal-gsw-{day}", day, "LAL", "GSW", "regular"))
+    for idx in (1, 2):
+        day = f"2026-01-0{idx}"
+        rows.append(_nba_schedule_row(f"nba-mia-phi-{day}", day, "MIA", "PHI", "regular"))
+    # Target day games: matching regular (>=5), excluded preseason (>=5), excluded regular (<5).
+    rows.append(_nba_schedule_row("nba-bos-nyk-2026-01-10", "2026-01-10", "BOS", "NYK", "regular"))
+    rows.append(
+        _nba_schedule_row("nba-lal-gsw-2026-01-10", "2026-01-10", "LAL", "GSW", "preseason")
+    )
+    rows.append(_nba_schedule_row("nba-mia-phi-2026-01-10", "2026-01-10", "MIA", "PHI", "regular"))
+    return rows
+
+
+def test_stored_bar_extent_joins_schedule_metadata_and_refuses_missing_metadata(
     tmp_path: Path,
 ) -> None:
     backend = LocalStorageBackend(root_dir=tmp_path)
@@ -532,7 +574,19 @@ def test_stored_bar_extent_handles_open_ended_dates_and_fails_closed_on_metadata
         b"x",
     )
     backend.write_bytes(
-        "bar/polymarket_sports_nba-lal-gsw-2026-01-10_15s_20260110_20260111.parquet",
+        "bar/polymarket_sports_nba-bos-nyk-2026-01-10_15s_20260110_20260111.parquet",
+        b"x",
+    )
+    backend.write_bytes(
+        "bar/polymarket_sports_nba-lal-gsw-2026-01-10_15s_20260112_20260113.parquet",
+        b"x",
+    )
+    backend.write_bytes(
+        "bar/polymarket_sports_nba-mia-phi-2026-01-10_15s_20260114_20260115.parquet",
+        b"x",
+    )
+    backend.write_bytes(
+        "bar/polymarket_sports_nba-den-phx-2026-01-10_15s_20260116_20260117.parquet",
         b"x",
     )
 
@@ -541,27 +595,127 @@ def test_stored_bar_extent_handles_open_ended_dates_and_fails_closed_on_metadata
         worldview_frequency="15s",
         backend=backend,
     )
-    assert open_extent == BarExtent(date(2025, 11, 3), date(2026, 1, 11))
+    assert open_extent == BarExtent(date(2025, 11, 3), date(2026, 1, 17))
 
     year_extent = stored_bar_extent(
         [{"asset_class": "game_market", "league": "nba", "calendar_years": [2026]}],
         worldview_frequency="15s",
         backend=backend,
     )
-    assert year_extent == BarExtent(date(2026, 1, 10), date(2026, 1, 11))
+    assert year_extent == BarExtent(date(2026, 1, 10), date(2026, 1, 17))
 
-    gap_gt = stored_bar_extent(
-        [{"asset_class": "game_market", "league": "nba", "game_types": ["playoff"]}],
+    schedule = _sample_nba_schedule()
+    filtered_extent = stored_bar_extent(
+        [
+            {
+                "asset_class": "game_market",
+                "league": "nba",
+                "game_types": ["regular"],
+                "min_games_played": 5,
+            }
+        ],
         worldview_frequency="15s",
         backend=backend,
+        schedule_games=schedule,
     )
-    assert isinstance(gap_gt, BarGap)
-    assert "game_types" in gap_gt.reason
+    # Only nba-bos-nyk-2026-01-10 matches regular + >=5 prior games (preseason, <5, and unscheduled
+    # slugs are all excluded).
+    assert filtered_extent == BarExtent(date(2026, 1, 10), date(2026, 1, 11))
 
-    gap_mgp = stored_bar_extent(
-        [{"asset_class": "game_market", "league": "nba", "min_games_played": 5}],
-        worldview_frequency="15s",
-        backend=backend,
+    with pytest.raises(ValueError, match="game_types"):
+        stored_bar_extent(
+            [{"asset_class": "game_market", "league": "nba", "game_types": ["playoff"]}],
+            worldview_frequency="15s",
+            backend=backend,
+        )
+    with pytest.raises(ValueError, match="min_games_played"):
+        stored_bar_extent(
+            [{"asset_class": "game_market", "league": "nba", "min_games_played": 5}],
+            worldview_frequency="15s",
+            backend=backend,
+        )
+    with pytest.raises(ValueError, match="game_types, min_games_played"):
+        stored_bar_extent(
+            [
+                {
+                    "asset_class": "game_market",
+                    "league": "nfl",
+                    "game_types": ["regular"],
+                    "min_games_played": 2,
+                }
+            ],
+            worldview_frequency="1m",
+            backend=backend,
+            schedule_games=schedule,
+        )
+
+
+def test_nba_stored_bars_joins_schedule_metadata_and_skips_lookup_when_unneeded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = LocalStorageBackend(root_dir=tmp_path)
+    for slug, start_d, end_d in (
+        ("nba-bos-nyk-2026-01-10", "20260110", "20260111"),
+        ("nba-lal-gsw-2026-01-10", "20260110", "20260111"),
+        ("nba-mia-phi-2026-01-10", "20260110", "20260111"),
+        ("nba-den-phx-2026-01-10", "20260110", "20260111"),
+    ):
+        backend.write_bytes(
+            f"bar/polymarket_sports_{slug}_15s_{start_d}_{end_d}.parquet",
+            b"x",
+        )
+
+    calls: list[tuple[str, str, bool]] = []
+    schedule = _sample_nba_schedule()
+
+    def fake_games_for_window(
+        start_date: str, end_date: str, *, refresh: bool
+    ) -> list[NbaWindowGame]:
+        calls.append((start_date, end_date, refresh))
+        return schedule
+
+    monkeypatch.setattr(stored_bars_mod, "get_storage_backend", lambda: backend)
+    monkeypatch.setattr(stored_bars_mod, "games_for_window", fake_games_for_window)
+
+    unfiltered = stored_bars_mod.nba_stored_bars(
+        [{"asset_class": "game_market", "league": "nba"}],
+        "15s",
+        "2026-01-10",
+        "2026-01-11",
     )
-    assert isinstance(gap_mgp, BarGap)
-    assert "min_games_played" in gap_mgp.reason
+    assert unfiltered is not None
+    assert len(unfiltered.scheduled) == 4
+    assert calls == []
+
+    filtered = stored_bars_mod.nba_stored_bars(
+        [
+            {
+                "asset_class": "game_market",
+                "league": "nba",
+                "game_types": ["regular"],
+                "min_games_played": 5,
+            }
+        ],
+        "15s",
+        "2026-01-01",
+        "2026-01-11",
+    )
+    assert filtered is not None
+    assert [game.game_id for game in filtered.scheduled] == ["nba-bos-nyk-2026-01-10"]
+    assert calls == [("2026-01-01", "2026-01-11", False)]
+
+    with pytest.raises(ValueError, match="game_types"):
+        stored_bars_mod.nba_stored_bars(
+            [{"asset_class": "game_market", "league": "nfl", "game_types": ["regular"]}],
+            "1m",
+            "2026-01-01",
+            "2026-01-11",
+        )
+    with pytest.raises(ValueError, match="min_games_played"):
+        stored_bars_mod.nba_stored_bars(
+            [{"asset_class": "game_market", "league": "cbb", "min_games_played": 3}],
+            "1m",
+            "2026-01-01",
+            "2026-01-11",
+        )

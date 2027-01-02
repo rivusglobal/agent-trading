@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 
 from rivus.adapters.polymarket.discovery.universe_resolver import asset_class_for_filter
 from rivus.core.infra.storage.base import StorageBackend
 from rivus.core.infra.storage.json_value import JsonValue
+from rivus.core.prediction_markets.data.types import NbaWindowGame
 from rivus.core.prediction_markets.discovery.constant import (
     BAR_EXTENT_ASSET_CLASSES,
     NBA_ASSET_CLASS,
@@ -24,6 +26,7 @@ from rivus.core.prediction_markets.game_market.bar_manifest import (
 from rivus.core.prediction_markets.game_market.constant import GAME_MARKET_ASSET_CLASS
 from rivus.core.prediction_markets.game_market.filter import GameMarketFilter
 from rivus.core.prediction_markets.game_market.game_slug_league import (
+    base_game_slug,
     is_line_market_slug,
     slug_date,
     slug_market_type,
@@ -38,6 +41,113 @@ from rivus.core.prediction_markets.game_market.types import GameMarketType
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class GameScheduleMeta:
+    """Schedule metadata joined onto a stored game-market slug."""
+
+    game_type: str | None
+    home_games_played: int
+    away_games_played: int
+
+
+def active_metadata_constraints(game_filter: GameMarketFilter) -> tuple[str, ...]:
+    """Names of active filter constraints that require schedule metadata."""
+    constraints: list[str] = []
+    if game_filter.game_types is not None:
+        constraints.append("game_types")
+    if game_filter.min_games_played is not None:
+        constraints.append("min_games_played")
+    return tuple(constraints)
+
+
+def schedule_game_metadata(
+    schedule_games: Sequence[NbaWindowGame],
+) -> dict[str, GameScheduleMeta]:
+    """Compute per-game ``game_type`` and strictly prior team games played from schedule rows.
+
+    Orders rows by ``(date, game_id)`` so only games played strictly before a game's ``date``
+    count toward its home and away teams' prior games played.
+    """
+    ordered = sorted(schedule_games, key=lambda row: (row["date"], row["game_id"]))
+    counts_before_day: dict[str, int] = {}
+    pending_day_counts: dict[str, int] = {}
+    current_day: str | None = None
+    meta_by_slug: dict[str, GameScheduleMeta] = {}
+    for row in ordered:
+        row_day = row["date"]
+        if row_day != current_day:
+            for team, delta in pending_day_counts.items():
+                counts_before_day[team] = counts_before_day.get(team, 0) + delta
+            pending_day_counts.clear()
+            current_day = row_day
+        game_id = row["game_id"]
+        home = row["home_team"].upper()
+        away = row["away_team"].upper()
+        raw_type = row["game_type"].strip()
+        if game_id:
+            meta_by_slug[game_id] = GameScheduleMeta(
+                game_type=raw_type or None,
+                home_games_played=counts_before_day.get(home, 0),
+                away_games_played=counts_before_day.get(away, 0),
+            )
+        if home:
+            pending_day_counts[home] = pending_day_counts.get(home, 0) + 1
+        if away and away != home:
+            pending_day_counts[away] = pending_day_counts.get(away, 0) + 1
+    return meta_by_slug
+
+
+def require_schedule_metadata_support(
+    game_filter: GameMarketFilter,
+    *,
+    schedule_available: bool,
+    caller: str,
+) -> tuple[str, ...]:
+    """Validate that active schedule-dependent constraints can be evaluated, returning their names.
+
+    Raises ``ValueError`` naming the unsupported constraint(s) rather than silently returning empty
+    bars or a misleading missing-bars ``BarGap``.
+    """
+    constraints = active_metadata_constraints(game_filter)
+    if not constraints:
+        return ()
+    joined = ", ".join(constraints)
+    if game_filter.league.code != "nba":
+        raise ValueError(
+            f"{caller} cannot evaluate game_market filter constraint(s) {joined} "
+            f"for league {game_filter.league.code!r}: schedule metadata is only supported for nba"
+        )
+    if not schedule_available:
+        raise ValueError(
+            f"{caller} cannot evaluate game_market filter constraint(s) {joined} "
+            f"for league {game_filter.league.code!r}: schedule metadata was not supplied"
+        )
+    return constraints
+
+
+def matches_game_with_schedule(
+    game_filter: GameMarketFilter,
+    slug: str,
+    day: date,
+    meta_by_slug: Mapping[str, GameScheduleMeta] | None,
+) -> bool:
+    """Match ``slug`` and ``day`` against ``game_filter``, joining schedule metadata when loaded.
+
+    When ``meta_by_slug`` is loaded and a game is absent from it, matching fails closed.
+    """
+    if meta_by_slug is None:
+        return game_filter.matches_game(day=day)
+    meta = meta_by_slug.get(base_game_slug(slug))
+    if meta is None:
+        return game_filter.matches_game(day=day)
+    return game_filter.matches_game(
+        day=day,
+        game_type=meta.game_type,
+        home_games_played=meta.home_games_played,
+        away_games_played=meta.away_games_played,
+    )
+
+
 def stored_nba_game_spans(backend: StorageBackend, frequency_token: str) -> dict[str, NbaBarSpan]:
     """The UTC bar span per NBA game id of the stored ``polymarket_nba_*`` files at
     ``frequency_token`` (the bar-file spelling, e.g. ``"15s"``)."""
@@ -48,8 +158,19 @@ def _game_market_filter_spans(
     filt: Mapping[str, JsonValue],
     worldview_frequency: str,
     backend: StorageBackend,
+    schedule_games: Sequence[NbaWindowGame] | None = None,
 ) -> tuple[list[NbaBarSpan], str]:
     game_filter = GameMarketFilter.from_dict(filt)
+    constraints = require_schedule_metadata_support(
+        game_filter,
+        schedule_available=schedule_games is not None,
+        caller="stored_bar_extent",
+    )
+    meta_by_slug = (
+        schedule_game_metadata(schedule_games)
+        if constraints and schedule_games is not None
+        else None
+    )
     league = game_filter.league
     frequency = (
         worldview_frequency
@@ -72,7 +193,7 @@ def _game_market_filter_spans(
             malformed.append(slug)
         elif not is_line and GameMarketType.MONEYLINE not in game_filter.market_types:
             continue
-        elif game_filter.matches_game(day=day):
+        elif matches_game_with_schedule(game_filter, slug, day, meta_by_slug):
             found.append(span)
     if malformed:
         logger.warning(
@@ -100,6 +221,7 @@ def stored_bar_extent(
     *,
     worldview_frequency: str,
     backend: StorageBackend,
+    schedule_games: Sequence[NbaWindowGame] | None = None,
 ) -> BarExtent | BarGap:
     """The union of the UTC days the stored game bars of every filter span.
 
@@ -108,14 +230,17 @@ def stored_bar_extent(
     ``polymarket_sports_*`` files at ``worldview_frequency`` when the league supports it (including
     declared read-only transition frequencies), otherwise at the league row's native frequency,
     only for that league's games dated inside the filter's ``start_date``..``end_date`` inclusive.
+    Filters declaring ``game_types`` or ``min_games_played`` require NBA ``schedule_games``
+    metadata and raise ``ValueError`` otherwise rather than returning a misleading missing-bars
+    ``BarGap``.
     The extent is those games' bar-file UTC
     envelope, so it may start before ``start_date`` (pre-game bars) and end after ``end_date`` (UTC
     overshoot). A stored slug that does not conform to the league's slug shape is skipped, with one
     counted ``bar_extent_malformed_slug_skipped`` warning per filter, and never widens the extent.
     Every filter must contribute bars: a filter with none makes the result a :class:`BarGap` naming
     it, never masked by another filter. Missing bars and a class without per-game stored bars return
-    a ``BarGap``; empty input, a malformed filter, an unknown league or an unknown ``asset_class``
-    raise (``ValueError`` / ``UnknownLeagueError``).
+    a ``BarGap``; empty input, a malformed filter, an unknown league, an unknown ``asset_class``, or
+    an unsupported schedule-dependent constraint raise (``ValueError`` / ``UnknownLeagueError``).
     """
     if not prediction_universes:
         raise ValueError("stored_bar_extent needs at least one prediction_universes filter")
@@ -127,7 +252,9 @@ def stored_bar_extent(
             found = list(stored_nba_game_spans(backend, worldview_frequency).values())
             label = f"nba games at {worldview_frequency}"
         elif asset_class == GAME_MARKET_ASSET_CLASS:
-            found, label = _game_market_filter_spans(filt, worldview_frequency, backend)
+            found, label = _game_market_filter_spans(
+                filt, worldview_frequency, backend, schedule_games
+            )
         else:
             return BarGap(
                 f"the stored bar extent cannot be resolved for prediction universe asset_class "
