@@ -1321,3 +1321,78 @@ def test_pending_order_rejects_null_offset_expires_at() -> None:
             ttl_bars=1,
             expires_at=null_ts,
         )
+
+
+def test_wired_bar_trades_source_none_skips_partial_bar_grace_while_empty_tape_keeps_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    placed_at = _T0 + timedelta(seconds=30)
+    bar1 = _quiet_bar(_T0, Frequency.M_1)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    ex_fallback = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+        placement_clock=lambda: placed_at,
+    )
+    ex_fallback._queue.primary_bar_delta = timedelta(minutes=1)
+    ex_fallback.bind(lambda: adapter, lambda: _portfolio())
+    ex_fallback.set_bar_trades_source(lambda _bar: None)
+    ex_fallback.submit(
+        SubmitOrder(
+            order_id="ohlcv-fallback-no-grace",
+            signal=_signal("ohlcv-fallback-no-grace", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert ex_fallback.on_bar(bar1, bar1.end_ts) == []
+        expired = ex_fallback.tick(_INST, bar1.end_ts)
+    assert [(e.kind, e.order_id, e.order.bars_elapsed) for e in expired] == [
+        (ExchangeEventKind.EXPIRED, "ohlcv-fallback-no-grace", 1)
+    ]
+    assert any(r.getMessage() == "market_order_unfilled_at_ttl_limit" for r in caplog.records)
+    assert not any(r.getMessage() == "market_order_unfilled_kept_for_retry" for r in caplog.records)
+    expiry_logs = [r for r in caplog.records if r.getMessage() == "pending_order_expired"]
+    assert len(expiry_logs) == 1
+    fields = vars(expiry_logs[0])
+    assert fields["order_id"] == "ohlcv-fallback-no-grace"
+    assert fields["instrument_id"] == _INST
+    assert fields["order_type"] == SignalOrderType.MARKET.value
+    assert fields["quantity"] == "10"
+    assert fields["limit_price"] is None
+    assert fields["ttl_bars"] == 1
+    assert fields["bars_elapsed"] == 1
+    assert fields["reason"] == "ttl_exhausted"
+    assert "expires_at" not in fields
+
+    ex_empty = _exchange_with_clock(placed_at, timedelta(minutes=1), {_T0: ()})
+    ex_empty.submit(
+        SubmitOrder(
+            order_id="empty-tape-grace",
+            signal=_signal("empty-tape-grace", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert ex_empty.on_bar(bar1, bar1.end_ts) == []
+        assert ex_empty.tick(_INST, bar1.end_ts) == []
+    assert any(r.getMessage() == "market_order_unfilled_kept_for_retry" for r in caplog.records)
+    assert ex_empty.open_orders()[0].bars_elapsed == 0
