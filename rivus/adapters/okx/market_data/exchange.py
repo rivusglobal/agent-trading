@@ -13,6 +13,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -27,8 +28,19 @@ from decimal import (
     localcontext,
 )
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, NoReturn, Optional
-from urllib.parse import urlencode
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    NoReturn,
+    Optional,
+    TypedDict,
+    Unpack,
+)
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from rivus.core.contracts.venue.live_execution_venue import EXCHANGE_ADAPTER
 from rivus.core.market_data.errors.code import stored_class_name, stored_repr
@@ -68,6 +80,20 @@ from rivus.adapters.okx.constant import (
     OKX_READ_LANE_READ_TIMEOUT_SECONDS,
     OKX_READ_LANE_TOTAL_SECONDS,
     OKX_SIMULATED_TRADING_HEADER,
+)
+from rivus.adapters.okx.trading.gateway_port import (
+    OKX_PATH_TO_READ_KIND,
+    OKX_PUBLIC_GET_PATHS,
+    ManagedEnvSigningDeniedError,
+    OkxGatewayAuthorityLostError,
+    OkxGatewayCancelOrderRequest,
+    OkxGatewayMutationStatus,
+    OkxGatewayReadRequest,
+    OkxGatewaySubmitOrderRequest,
+    OkxGatewayTransportError,
+    OkxMutationGateway,
+    adopted_okx_mutation_gateway,
+    require_unmanaged_okx_direct_signing,
 )
 from rivus.adapters.okx.types import OkxConnection, OkxRequest
 from rivus.adapters.okx.volume_units import (
@@ -237,12 +263,28 @@ class OkxCoinMarginedContractError(ValueError):
 # A pre-send read that did not answer, or answered a body of the wrong shape.
 _PRE_SEND_READ_FAILURES = (
     OKXApiError,
+    OkxGatewayTransportError,
     requests.exceptions.RequestException,
     AttributeError,
     TypeError,
     LookupError,
     ArithmeticError,
 )
+
+
+@dataclass(frozen=True)
+class _GatewayJsonResponse:
+    """Minimal response wrapper exposing ``json()`` for gateway-proxied OKX reads."""
+
+    _payload: Mapping[str, object]
+    status_code: int = 200
+
+    def json(self) -> dict[str, Any]:
+        return dict(self._payload)
+
+
+class _OkxAdapterGatewayOption(TypedDict, total=False):
+    mutation_gateway: Optional[OkxMutationGateway]
 
 
 @dataclass(frozen=True)
@@ -412,72 +454,100 @@ class OKXExchangeAdapter:
 
     def __init__(
         self,
-        api_key: str,
-        api_secret: str,
-        passphrase: str,
+        api_key: str = "",
+        api_secret: str = "",
+        passphrase: str = "",
         connection: OkxConnection = DEFAULT_OKX_CONNECTION,
         http_client: Optional[requests.Session] = None,
+        **options: Unpack[_OkxAdapterGatewayOption],
     ):
         """Initialize OKX exchange adapter."""
-        if not api_key:
-            raise ValueError("api_key is required")
-        if not api_secret:
-            raise ValueError("api_secret is required")
-        if not passphrase:
-            raise ValueError("passphrase is required")
-
-        self._api_key = api_key
-        self._api_secret = api_secret
-        self._passphrase = passphrase
-        self._base_url = connection.base_url
-        self._simulated = connection.simulated
-
-        # Place-order lane: one long-lived session, never abandoned.
-        self._session = http_client or requests.Session()
-        # Read lane (every other call): its own bounded worker per call on a fresh
-        # abandonable session. ``http_client`` (a test seam) serves this lane too.
-        self._read_session_override = http_client
-        self._reads = BoundedCaller(
-            name="okx-read",
-            max_live_workers=OKX_READ_LANE_MAX_LIVE_CALLS,
-            unavailable=requests.exceptions.Timeout,
-            saturated=requests.exceptions.ConnectionError,
+        mutation_gateway = options.pop("mutation_gateway", None)
+        if options:
+            unexpected = ", ".join(sorted(options))
+            raise TypeError(f"Unexpected keyword argument(s): {unexpected}")
+        adopted_gateway = None if mutation_gateway is not None else adopted_okx_mutation_gateway()
+        self._mutation_gateway: Optional[OkxMutationGateway] = (
+            mutation_gateway if mutation_gateway is not None else adopted_gateway
         )
+        built = False
+        try:
+            if self._mutation_gateway is None:
+                if not api_key:
+                    raise ValueError("api_key is required")
+                if not api_secret:
+                    raise ValueError("api_secret is required")
+                if not passphrase:
+                    raise ValueError("passphrase is required")
+                self._api_key = api_key
+                self._api_secret = api_secret
+                self._passphrase = passphrase
+            else:
+                self._api_key = ""
+                self._api_secret = ""
+                self._passphrase = ""
+            self._base_url = connection.base_url
+            self._simulated = connection.simulated
 
-        # Thread-safe rate limiter
-        self._rate_limiter = _RateLimiter(
-            rate=float(connection.rate_limit_per_second),
-            burst=connection.rate_limit_per_second,
-        )
+            # Place-order lane: one long-lived session, never abandoned.
+            self._session = http_client or requests.Session()
+            # Read lane (every other call): its own bounded worker per call on a fresh
+            # abandonable session. ``http_client`` (a test seam) serves this lane too.
+            self._read_session_override = http_client
+            self._reads = BoundedCaller(
+                name="okx-read",
+                max_live_workers=OKX_READ_LANE_MAX_LIVE_CALLS,
+                unavailable=requests.exceptions.Timeout,
+                saturated=requests.exceptions.ConnectionError,
+            )
 
-        # Lock for thread safety on shared mutable state
-        self._lock = threading.Lock()
+            # Thread-safe rate limiter
+            self._rate_limiter = _RateLimiter(
+                rate=float(connection.rate_limit_per_second),
+                burst=connection.rate_limit_per_second,
+            )
 
-        # Map our internal order IDs to OKX order IDs for lookups
-        self._order_id_map: Dict[str, str] = {}
+            # Lock for thread safety on shared mutable state
+            self._lock = threading.Lock()
 
-        # Map our internal order IDs to instId (OKX requires instId for
-        # cancel and status queries)
-        self._order_inst_map: Dict[str, str] = {}
+            # Map our internal order IDs to OKX order IDs for lookups
+            self._order_id_map: Dict[str, str] = {}
 
-        # Lazy cache: okx_inst_id -> {lotSz, minSz, tickSz[, ctVal]} (public endpoint, no auth)
-        self._instrument_info_cache: Dict[str, Dict[str, Decimal]] = {}
+            # Map our internal order IDs to instId (OKX requires instId for
+            # cancel and status queries)
+            self._order_inst_map: Dict[str, str] = {}
 
-        # Every spot instrument asked for so far: a balance names a coin, not the pair it trades in.
-        self._spot_instruments: set[str] = set()
+            # Lazy cache: okx_inst_id -> {lotSz, minSz, tickSz[, ctVal]} (public endpoint, no auth)
+            self._instrument_info_cache: Dict[str, Dict[str, Decimal]] = {}
 
-        # Set once GET /api/v5/account/config has confirmed net_mode.
-        self._net_position_mode_verified = False
+            # Every spot instrument asked for so far: a balance names a coin, not the pair.
+            self._spot_instruments: set[str] = set()
 
-        # Optional live L2 book reader and non-blocking ticker BBO cache for send-time telemetry.
-        self._book_quote_provider: Optional[Callable[[str], BookQuote]] = None
-        self._ticker_bbo: Dict[
-            str, tuple[Optional[Decimal], Optional[Decimal], Optional[datetime]]
-        ] = {}
+            # Set once GET /api/v5/account/config has confirmed net_mode.
+            self._net_position_mode_verified = False
+
+            # Optional live L2 book reader and non-blocking ticker BBO cache for telemetry.
+            self._book_quote_provider: Optional[Callable[[str], BookQuote]] = None
+            self._ticker_bbo: Dict[
+                str, tuple[Optional[Decimal], Optional[Decimal], Optional[datetime]]
+            ] = {}
+            built = True
+        finally:
+            if not built and adopted_gateway is not None:
+                adopted_gateway.close()
 
         logger.info(
             f"OKXExchangeAdapter initialized (rate_limit={connection.rate_limit_per_second}/s)"
         )
+
+    def close(self) -> None:
+        """Release the signing gateway socket (if any) and the place-order HTTP session."""
+        gateway = self._mutation_gateway
+        try:
+            if gateway is not None:
+                gateway.close()
+        finally:
+            self._session.close()
 
     def set_book_quote_provider(self, provider: Optional[Callable[[str], BookQuote]]) -> None:
         """Bind a non-blocking L2 book-quote reader for send-time BBO telemetry."""
@@ -496,6 +566,8 @@ class OKXExchangeAdapter:
 
     def submit_order(self, order: Order) -> OrderSubmission:
         """Submit an order to OKX."""
+        if self._mutation_gateway is None:
+            require_unmanaged_okx_direct_signing("OKXExchangeAdapter.submit_order")
         # Before the POST nothing was sent, so every failure here is a decline, never
         # unknown state. Only a wrong position mode or refused credentials need the owner.
         try:
@@ -514,10 +586,27 @@ class OKXExchangeAdapter:
         self._track_unknown_order(order.order_id, inst_id)
         best_bid, best_ask, quote_as_of = self._capture_send_bbo(order.instrument_id, inst_id)
         sent_at = datetime.now(timezone.utc)
+        if self._mutation_gateway is not None:
+            return self._submit_via_gateway(
+                order,
+                inst_id,
+                payload,
+                telemetry=_DeclineTelemetry(
+                    sent_at=sent_at,
+                    best_bid=best_bid,
+                    best_ask=best_ask,
+                    quote_as_of=quote_as_of,
+                ),
+            )
+        require_unmanaged_okx_direct_signing("OKXExchangeAdapter.submit_order")
         try:
             response = self._request(
                 "POST", OKX_ORDER_PATH, json_body=payload, retry_ambiguous=False
             )
+            if isinstance(response, _GatewayJsonResponse):
+                raise ManagedEnvSigningDeniedError(
+                    "OKXExchangeAdapter.submit_order", reason="gateway_mode_no_local_signing"
+                )
         except OKXAuthenticationError as exc:
             answer = PlaceAnswer(None, None, str(exc), stored_repr(exc))
         except (OKXServerError, requests.exceptions.RequestException) as exc:
@@ -548,6 +637,67 @@ class OKXExchangeAdapter:
         if submission.success and submission.exchange_order_id is not None:
             self._track_venue_order(order.order_id, submission.exchange_order_id, inst_id)
         return submission
+
+    def _submit_via_gateway(
+        self,
+        order: Order,
+        inst_id: str,
+        payload: Mapping[str, Any],
+        *,
+        telemetry: _DeclineTelemetry,
+    ) -> OrderSubmission:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._submit_via_gateway", reason="gateway_missing"
+            )
+        request = OkxGatewaySubmitOrderRequest(
+            operation_id=f"sub-{order.order_id}-{uuid.uuid4().hex[:12]}",
+            client_order_id=order.order_id,
+            inst_id=payload["instId"],
+            td_mode=payload["tdMode"],
+            side=payload["side"],
+            ord_type=payload["ordType"],
+            sz=payload["sz"],
+            px=payload.get("px"),
+            tgt_ccy=payload.get("tgtCcy"),
+            reduce_only=payload.get("reduceOnly"),
+            simulated=self._simulated,
+        )
+        self._rate_limiter.acquire()
+        outcome = gateway.submit_mutation(request)
+        detail = scrub_telemetry_text(outcome.detail) or ""
+        if outcome.status is OkxGatewayMutationStatus.AUTHORITY_LOST:
+            raise OkxGatewayAuthorityLostError(detail, quarantined=outcome.quarantined)
+        if outcome.status is OkxGatewayMutationStatus.AMBIGUOUS:
+            raise OrderStateUnknownError(
+                f"OKX gateway submit outcome ambiguous for {order.order_id} ({detail})"
+            )
+        if outcome.status is OkxGatewayMutationStatus.DECLINED:
+            return OrderSubmission(
+                order_id=order.order_id,
+                success=False,
+                error_message=detail,
+                decline_reason=OrderDeclineReason.VENUE_REJECTED,
+                sent_at=telemetry.sent_at,
+                best_bid=telemetry.best_bid,
+                best_ask=telemetry.best_ask,
+                quote_as_of=telemetry.quote_as_of,
+            )
+        if not outcome.venue_order_id:
+            raise OrderStateUnknownError(
+                f"OKX gateway accepted submit for {order.order_id} without venue_order_id"
+            )
+        self._track_venue_order(order.order_id, outcome.venue_order_id, inst_id)
+        return OrderSubmission(
+            order_id=order.order_id,
+            success=True,
+            exchange_order_id=outcome.venue_order_id,
+            sent_at=telemetry.sent_at,
+            best_bid=telemetry.best_bid,
+            best_ask=telemetry.best_ask,
+            quote_as_of=telemetry.quote_as_of,
+        )
 
     def _capture_send_bbo(
         self, instrument_id: str, inst_id: str
@@ -616,7 +766,7 @@ class OKXExchangeAdapter:
         )
         try:
             data = self._read(request, budget).json()
-        except (OKXApiError, requests.exceptions.RequestException) as exc:
+        except (OKXApiError, OkxGatewayTransportError, requests.exceptions.RequestException) as exc:
             raise OrderStateUnknownError(
                 f"Order {client_order_id} ({inst_id}): {cause} "
                 f"and the clOrdId lookup failed ({stored_repr(exc)}); it may be live at OKX"
@@ -780,6 +930,8 @@ class OKXExchangeAdapter:
 
         True only on a venue-confirmed cancel.
         """
+        if self._mutation_gateway is not None:
+            return self._cancel_via_gateway(inst_id, venue_id, order_id)
         failure: str | None = None
         try:
             response = self._post(
@@ -811,6 +963,34 @@ class OKXExchangeAdapter:
             failure = f"HTTP error cancelling order {order_id}: {stored_class_name(e)}"
 
         logger.error(failure)
+        return False
+
+    def _cancel_via_gateway(self, inst_id: str, venue_id: Mapping[str, str], order_id: str) -> bool:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._cancel_via_gateway", reason="gateway_missing"
+            )
+        request = OkxGatewayCancelOrderRequest(
+            operation_id=f"cxl-{order_id}-{uuid.uuid4().hex[:12]}",
+            inst_id=inst_id,
+            client_order_id=venue_id.get("clOrdId", ""),
+            venue_order_id=venue_id.get("ordId"),
+            simulated=self._simulated,
+        )
+        self._rate_limiter.acquire()
+        outcome = gateway.cancel_mutation(request)
+        detail = scrub_telemetry_text(outcome.detail) or ""
+        if outcome.status is OkxGatewayMutationStatus.AUTHORITY_LOST:
+            raise OkxGatewayAuthorityLostError(detail, quarantined=outcome.quarantined)
+        if outcome.status is OkxGatewayMutationStatus.AMBIGUOUS:
+            raise OrderStateUnknownError(
+                f"OKX gateway cancel outcome ambiguous for {order_id} ({detail})"
+            )
+        if outcome.status is OkxGatewayMutationStatus.ACCEPTED:
+            logger.info(f"Order {order_id} cancelled on OKX via gateway")
+            return True
+        logger.warning(f"Failed to cancel order {order_id} via gateway: {detail}")
         return False
 
     def get_order_status(self, order_id: str) -> Optional[OrderStatusUpdate]:
@@ -1268,7 +1448,7 @@ class OKXExchangeAdapter:
     def _fetch_fills_page(self, order_id: str, params: Dict[str, str]) -> List[Dict[str, Any]]:
         try:
             response = self._get(OKX_FILLS_PATH, params=params)
-        except requests.exceptions.RequestException as e:
+        except (OkxGatewayTransportError, requests.exceptions.RequestException) as e:
             raise OKXApiError(f"HTTP error getting fills for order {order_id}: {e}") from e
 
         data = response.json()
@@ -1646,8 +1826,10 @@ class OKXExchangeAdapter:
         self,
         path: str,
         params: Optional[Dict[str, str]] = None,
-    ) -> requests.Response:
-        """Make an authenticated GET request to the OKX API."""
+    ) -> requests.Response | _GatewayJsonResponse:
+        """Make a GET request to the OKX API (authenticated unless ``path`` is public)."""
+        if path not in OKX_PUBLIC_GET_PATHS and self._mutation_gateway is None:
+            require_unmanaged_okx_direct_signing("OKXExchangeAdapter._get")
         # GETs are idempotent: retrying an ambiguous failure is safe.
         return self._request("GET", path, params=params, retry_ambiguous=True)
 
@@ -1657,10 +1839,49 @@ class OKXExchangeAdapter:
         json_body: Optional[Dict[str, Any]] = None,
     ) -> requests.Response:
         """Make an authenticated POST request to the OKX API."""
+        if self._mutation_gateway is not None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._post", reason="direct_post_blocked_with_gateway"
+            )
+        require_unmanaged_okx_direct_signing("OKXExchangeAdapter._post")
         # Only cancel-order posts through here. A cancel is idempotent: a repeat is
         # refused as already cancelled. Place-order calls _request directly with
         # retry_ambiguous=False.
-        return self._request("POST", path, json_body=json_body, retry_ambiguous=True)
+        response = self._request("POST", path, json_body=json_body, retry_ambiguous=True)
+        if isinstance(response, _GatewayJsonResponse):
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._post", reason="gateway_mode_no_local_signing"
+            )
+        return response
+
+    def _post_direct(
+        self,
+        path: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        *,
+        retry_ambiguous: bool,
+    ) -> requests.Response:
+        if self._mutation_gateway is not None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._post_direct", reason="direct_post_blocked_with_gateway"
+            )
+        require_unmanaged_okx_direct_signing("OKXExchangeAdapter._post_direct")
+        request = _okx_request(self._base_url, "POST", path, None, json_body)
+        if not retry_ambiguous:
+            self._rate_limiter.acquire()
+            return self._exchange(
+                self._session,
+                request,
+                retry_ambiguous=False,
+                timeout=OKX_REQUEST_TIMEOUT,
+                pause=time.sleep,
+            )
+        started = time.monotonic()
+        self._rate_limiter.acquire()
+        return self._reads.call(
+            partial(self._read_exchange, request),
+            OKX_READ_LANE_BUDGET.total_seconds - (time.monotonic() - started),
+        )
 
     def _request(
         self,
@@ -1670,8 +1891,8 @@ class OKXExchangeAdapter:
         json_body: Optional[Dict[str, Any]] = None,
         *,
         retry_ambiguous: bool,
-    ) -> requests.Response:
-        """Make an authenticated HTTP request with rate limiting and retry.
+    ) -> requests.Response | _GatewayJsonResponse:
+        """Make an HTTP request with rate limiting and retry.
 
         ``retry_ambiguous=False`` raises on the first timeout, connection error,
         or 5xx instead of retrying. Use it for non-idempotent requests (placing
@@ -1694,8 +1915,21 @@ class OKXExchangeAdapter:
             requests.exceptions.ConnectionError: The read lane is saturated
         Authentication, insufficient-funds, invalid-instrument and other 4xx errors are not retried.
         """
+        if method != "GET":
+            if self._mutation_gateway is not None:
+                raise ManagedEnvSigningDeniedError(
+                    "OKXExchangeAdapter._request", reason="direct_post_blocked_with_gateway"
+                )
+            require_unmanaged_okx_direct_signing("OKXExchangeAdapter._request")
+            return self._post_direct(path, json_body=json_body, retry_ambiguous=retry_ambiguous)
         request = _okx_request(self._base_url, method, path, params, json_body)
         if not retry_ambiguous:
+            if path not in OKX_PUBLIC_GET_PATHS:
+                if self._mutation_gateway is not None:
+                    raise ManagedEnvSigningDeniedError(
+                        "OKXExchangeAdapter._request", reason="gateway_mode_no_local_signing"
+                    )
+                require_unmanaged_okx_direct_signing("OKXExchangeAdapter._request")
             self._rate_limiter.acquire()
             return self._exchange(
                 self._session,
@@ -1706,13 +1940,51 @@ class OKXExchangeAdapter:
             )
         return self._read(request, OKX_READ_LANE_BUDGET.total_seconds)
 
-    def _read(self, request: OkxRequest, budget: float) -> requests.Response:
+    def _read(self, request: OkxRequest, budget: float) -> requests.Response | _GatewayJsonResponse:
         """One read-lane call; the rate-limiter wait counts against ``budget`` seconds."""
+        path = urlsplit(request.request_path).path
+        if request.method == "GET" and path in OKX_PUBLIC_GET_PATHS:
+            started = time.monotonic()
+            self._rate_limiter.acquire()
+            return self._reads.call(
+                partial(self._read_exchange, request),
+                budget - (time.monotonic() - started),
+            )
+        if self._mutation_gateway is not None:
+            return self._read_via_gateway(request, path)
+        require_unmanaged_okx_direct_signing("OKXExchangeAdapter._read")
         started = time.monotonic()
         self._rate_limiter.acquire()
         return self._reads.call(
-            partial(self._read_exchange, request), budget - (time.monotonic() - started)
+            partial(self._read_exchange, request),
+            budget - (time.monotonic() - started),
         )
+
+    def _read_via_gateway(self, request: OkxRequest, path: str) -> _GatewayJsonResponse:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._read_via_gateway", reason="gateway_missing"
+            )
+        kind = OKX_PATH_TO_READ_KIND.get(path)
+        if kind is None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._read_via_gateway", reason="disallowed_read_path"
+            )
+        query = urlsplit(request.request_path).query
+        params = dict(parse_qsl(query, keep_blank_values=True)) if query else {}
+        self._rate_limiter.acquire()
+        reply = gateway.read(
+            OkxGatewayReadRequest(kind=kind, params=params, simulated=self._simulated)
+        )
+        top_code = reply.payload.get("code", "0")
+        if isinstance(top_code, str) and top_code in OKX_AUTH_ERROR_CODES:
+            msg = scrub_telemetry_text(str(reply.payload.get("msg", ""))) or ""
+            raise OKXAuthenticationError(
+                f"Authentication failed (OKX error {top_code}): {msg}",
+                code=top_code,
+            )
+        return _GatewayJsonResponse(reply.payload)
 
     def _read_exchange(
         self,
@@ -1741,6 +2013,27 @@ class OKXExchangeAdapter:
                 pause=abandonment.pause,
             )
 
+    def _require_direct_signing_allowed(self, caller: str) -> None:
+        if self._mutation_gateway is not None:
+            raise ManagedEnvSigningDeniedError(caller, reason="gateway_mode_no_local_signing")
+        require_unmanaged_okx_direct_signing(caller)
+
+    @staticmethod
+    def _handle_okx_rate_limit(
+        data: Mapping[str, Any],
+        attempt: int,
+        retry_ambiguous: bool,
+        pause: Callable[[float], None],
+    ) -> bool:
+        if data.get("code", "0") != OKX_CODE_RATE_LIMIT or not retry_ambiguous:
+            return False
+        if attempt < OKX_MAX_RETRIES - 1:
+            delay = 2**attempt
+            logger.warning(f"Rate limited by OKX, retrying in {delay}s (attempt {attempt + 1})")
+            pause(delay)
+            return True
+        raise OKXRateLimitError(f"Rate limit exceeded: {data.get('msg', '')}")
+
     def _exchange(
         self,
         session: requests.Session,
@@ -1750,11 +2043,19 @@ class OKXExchangeAdapter:
         timeout: float | tuple[float, float],
         pause: Callable[[float], None],
     ) -> requests.Response:
-        """Sign, send and retry one request on ``session`` (see ``_request``)."""
+        """Sign (if authenticated), send and retry one request on ``session``."""
+        is_public = (
+            request.method == "GET" and urlsplit(request.request_path).path in OKX_PUBLIC_GET_PATHS
+        )
+        authenticated = not is_public
+        if authenticated:
+            self._require_direct_signing_allowed("OKXExchangeAdapter._exchange")
         last_error: Optional[Exception] = None
 
         for attempt in range(OKX_MAX_RETRIES):
-            headers = self._build_auth_headers(request)
+            headers = (
+                self._build_auth_headers(request) if authenticated else self._build_public_headers()
+            )
 
             try:
                 response = self._send(session, request, headers, timeout)
@@ -1762,29 +2063,16 @@ class OKXExchangeAdapter:
                 if self._backoff_server_error(response, attempt, retry_ambiguous, pause):
                     continue
 
-                # Parse OKX response to check for API-level errors
                 data = response.json()
                 top_code = data.get("code", "0")
-
-                # Handle specific error codes that should not be retried
                 if top_code in OKX_AUTH_ERROR_CODES:
+                    msg = scrub_telemetry_text(str(data.get("msg", ""))) or ""
                     raise OKXAuthenticationError(
-                        f"Authentication failed (OKX error {top_code}): {data.get('msg', '')}",
+                        f"Authentication failed (OKX error {top_code}): {msg}",
                         code=top_code,
                     )
-
-                if top_code == OKX_CODE_RATE_LIMIT and retry_ambiguous:
-                    if attempt < OKX_MAX_RETRIES - 1:
-                        delay = 2**attempt
-                        logger.warning(
-                            f"Rate limited by OKX, retrying in {delay}s (attempt {attempt + 1})"
-                        )
-                        pause(delay)
-                        continue
-                    raise OKXRateLimitError(f"Rate limit exceeded: {data.get('msg', '')}")
-
-                # For HTTP 200 with error codes, return the response
-                # and let the caller handle per-order sCode errors
+                if self._handle_okx_rate_limit(data, attempt, retry_ambiguous, pause):
+                    continue
                 return response
 
             except (
@@ -1794,30 +2082,35 @@ class OKXExchangeAdapter:
                 OKXRateLimitError,
                 OKXApiError,
             ):
-                # Not retryable; re-raise immediately
                 raise
 
-            except requests.exceptions.Timeout:
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
                 if not retry_ambiguous:
                     raise
-                last_error = requests.exceptions.Timeout(f"Request timeout (attempt {attempt + 1})")
+                last_error = (
+                    requests.exceptions.Timeout(f"Request timeout (attempt {attempt + 1})")
+                    if isinstance(exc, requests.exceptions.Timeout)
+                    else exc
+                )
                 if attempt < OKX_MAX_RETRIES - 1:
                     pause(2**attempt)
-                    continue
 
-            except requests.exceptions.ConnectionError as e:
-                if not retry_ambiguous:
-                    raise
-                last_error = e
-                if attempt < OKX_MAX_RETRIES - 1:
-                    pause(2**attempt)
-                    continue
-
-        # All retries exhausted
         self._raise_retries_exhausted(last_error)
+
+    def _build_public_headers(self) -> Dict[str, str]:
+        """Build headers for unauthenticated OKX public REST requests."""
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if self._simulated:
+            headers[OKX_SIMULATED_TRADING_HEADER] = "1"
+        return headers
 
     def _build_auth_headers(self, request: OkxRequest) -> Dict[str, str]:
         """Build signed authentication headers for one OKX REST request."""
+        if self._mutation_gateway is not None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._build_auth_headers", reason="gateway_mode_no_local_signing"
+            )
+        require_unmanaged_okx_direct_signing("OKXExchangeAdapter._build_auth_headers")
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         signature = self._sign_request(
             timestamp, request.method, request.request_path, request.body_str
@@ -1885,6 +2178,11 @@ class OKXExchangeAdapter:
         body: str,
     ) -> str:
         """Create Base64(HMAC-SHA256) signature for OKX API authentication."""
+        if self._mutation_gateway is not None:
+            raise ManagedEnvSigningDeniedError(
+                "OKXExchangeAdapter._sign_request", reason="gateway_mode_no_local_signing"
+            )
+        require_unmanaged_okx_direct_signing("OKXExchangeAdapter._sign_request")
         message = timestamp + method + path + body
         mac = hmac.new(
             self._api_secret.encode("utf-8"),
