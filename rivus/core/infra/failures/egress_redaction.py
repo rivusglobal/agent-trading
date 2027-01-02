@@ -127,10 +127,10 @@ _AKID_RE = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")
 _URL_AUTH_RE = re.compile(r"(://[^/\s:@]+(?:@[^/\s:@]+)?:)([^/\s@]+)(@)")
 # Bare URL query parameter ``?key=...`` / ``&key=...`` (case-insensitive), stopping at
 # query, fragment, whitespace, quote, or closing paren/bracket delimiters while leaving
-# already-redacted markers intact across repeated passes.
+# canonical redacted markers intact and consuming non-canonical/repeated marker prefixes.
 _URL_KEY_PARAM_RE = re.compile(
     r"([?&](?i:key)=)(?!\[REDACTED[A-Z-]*\](?:$|[&#\s'\")\]]))"
-    r"(?:\[REDACTED[A-Z-]*\])?[^&#\s'\")\]]+"
+    r"(?:(?:\[(?i:redacted)[A-Za-z0-9_:-]*\])+[^&#\s'\")\]]*|[^&#\s'\")\]]+)"
 )
 # Bare token shapes (5f2d). Linear by construction: every body class excludes the
 # separator the next element needs, a repeat only starts at a fixed literal prefix, and

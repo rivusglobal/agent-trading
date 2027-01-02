@@ -69,7 +69,31 @@ from rivus.core.infra.failures.egress_redaction import (
         ),
         (
             "https://example.com/trades?key=[redacted]&limit=1",
-            "https://example.com/trades?key=[REDACTED]]&limit=1",
+            "https://example.com/trades?key=[REDACTED]&limit=1",
+        ),
+        (
+            "https://example.com/trades?key=[redacted]REAL_SECRET",
+            "https://example.com/trades?key=[REDACTED]",
+        ),
+        (
+            "https://example.com/trades?key=[Redacted]REAL_SECRET",
+            "https://example.com/trades?key=[REDACTED]",
+        ),
+        (
+            "https://example.com/trades?key=[REDACTED_1]REAL_SECRET",
+            "https://example.com/trades?key=[REDACTED]",
+        ),
+        (
+            "https://example.com/trades?key=[REDACTED:a]REAL_SECRET",
+            "https://example.com/trades?key=[REDACTED]",
+        ),
+        (
+            "https://example.com/trades?key=[REDACTED][REDACTED]",
+            "https://example.com/trades?key=[REDACTED]",
+        ),
+        (
+            "https://example.com/trades?key=[REDACTED][REDACTED]REAL_SECRET&limit=1",
+            "https://example.com/trades?key=[REDACTED]&limit=1",
         ),
         (
             "https://example.com/trades?key=SECRET\nnext line",
