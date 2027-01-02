@@ -27,12 +27,12 @@ DATABENTO_DATA_CLIENT: Final[DataClient] = DataClient("databento_equity")
 # intraday/microstructure data only (daily bars are unadjusted venue-subset closes and excluded
 # from the split-adjusted daily-bar contract).
 US_EQUITY_BAR_SOURCES: Final[tuple[USEquityBarSourceDeclaration, ...]] = (
-    USEquityBarSourceDeclaration(YFINANCE_EQUITY, CredentialGate.UNIMPLEMENTED),
     USEquityBarSourceDeclaration(TIINGO_IEX, CredentialGate.GATED),
     USEquityBarSourceDeclaration(TWELVE_DATA_EQUITY, CredentialGate.GATED),
     USEquityBarSourceDeclaration(ALPACA_EQUITY, CredentialGate.GATED),
     USEquityBarSourceDeclaration(POLYGON_EQUITY, CredentialGate.UNGATED),
     USEquityBarSourceDeclaration(MASSIVE_EQUITY, CredentialGate.UNGATED),
+    USEquityBarSourceDeclaration(YFINANCE_EQUITY, CredentialGate.UNIMPLEMENTED),
     USEquityBarSourceDeclaration(
         DATABENTO_EQUITY,
         CredentialGate.UNIMPLEMENTED,

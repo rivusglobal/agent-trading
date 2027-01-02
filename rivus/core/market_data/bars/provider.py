@@ -601,6 +601,7 @@ from rivus.core.market_data.bars.timestamp_convention import (
     classify_stamps,
     ensure_data_convention,
     ensure_stamps_clean,
+    find_misaligned_bar,
     read_schema_series_epoch,
     read_series_epoch,
 )
@@ -1073,6 +1074,21 @@ def _fetch_live_backfill_request(
                 break
             continue
         if bars:
+            misaligned = find_misaligned_bar(bars, candidate_instrument_id, frequency)
+            if misaligned is not None:
+                failure = _classify_candidate_failure(misaligned)
+                tally.record_failure(candidate_instrument_id, failure)
+                logger.warning(
+                    "bar_backfill_live_source_misaligned",
+                    extra={
+                        "requested_instrument_id": instrument_id,
+                        "candidate_instrument_id": candidate_instrument_id,
+                        "frequency": frequency,
+                        "error_type": failure.error_type,
+                        "error": safe_log_text(failure.message, _LOG_DETAIL_MAX_CHARS),
+                    },
+                )
+                continue
             logger.info(
                 "bar_backfill_live_source_hit",
                 extra={
