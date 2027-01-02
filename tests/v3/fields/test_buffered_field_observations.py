@@ -677,3 +677,34 @@ def test_discard_preserves_flush_generation_and_direct_append_rejects_naive_ts(
     with pytest.raises(ValueError, match="tz-aware UTC"):
         buf.append(path, naive_obs)
     assert buf.pending_count() == 0
+
+
+def test_non_retryable_flush_abort_propagates_and_restores_pending_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "fields" / "metric_a" / "INST_1.parquet"
+    buf = FieldObservationBuffer()
+    buf.append(path, _obs(10, 1.5), field_name="metric_a", root=tmp_path / "fields")
+
+    real_write = series_writer.write_series_file
+
+    def abort_write(target: Path, derive: series_writer.DeriveFrame) -> bool:
+        del target, derive
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(series_writer, "write_series_file", abort_write)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+        buf.flush()
+
+    assert buf.pending_count() == 1
+    assert buf.generation(path) == 0
+
+    monkeypatch.setattr(series_writer, "write_series_file", real_write)
+    result = buf.flush()
+    assert result.flushed_paths == (path.resolve(),)
+    assert result.rows_written == 1
+    assert buf.pending_count() == 0
+    assert buf.generation(path) == 1
+    stored = series_writer.read_series_frame(path)
+    assert stored is not None
+    assert_allclose(stored[FIELD_PARQUET_VALUE_COL].to_numpy(), [1.5])
