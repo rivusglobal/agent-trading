@@ -429,7 +429,11 @@ def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_
     # First row: home FG% is 1/1 = 1.0, away FGA is 0 -> away FG% is None (NaN in field values).
     assert rows[0].home_fg_pct == pytest.approx(1.0)
     assert rows[0].away_fg_pct is None
+    assert rows[0].home_ft_pct is None
+    assert rows[0].away_ft_pct is None
     assert math.isnan(row_field_values(rows[0])[sg.SG_AWAY_FG_PCT])
+    assert math.isnan(row_field_values(rows[0])[sg.SG_HOME_FT_PCT])
+    assert math.isnan(row_field_values(rows[0])[sg.SG_AWAY_FT_PCT])
 
     # Final OT row totals.
     last = rows[-1]
@@ -439,6 +443,7 @@ def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_
     assert last.home_fg_pct == pytest.approx(2.0 / 3.0)
     assert (last.home_3pm, last.home_3pa) == (1, 2)
     assert (last.home_ftm, last.home_fta) == (1, 2)
+    assert last.home_ft_pct == pytest.approx(0.5)
     assert (last.home_oreb, last.home_dreb, last.home_reb) == (1, 1, 2)
     assert last.home_tov == 0
     assert last.home_ast == 1
@@ -447,6 +452,7 @@ def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_
     assert last.away_fg_pct == pytest.approx(1.0)
     assert (last.away_3pm, last.away_3pa) == (0, 0)
     assert (last.away_ftm, last.away_fta) == (0, 0)
+    assert last.away_ft_pct is None
     assert (last.away_oreb, last.away_dreb, last.away_reb) == (0, 1, 1)
     assert last.away_tov == 2
     assert last.away_ast == 1
@@ -457,6 +463,8 @@ def test_cbb_causal_boxscore_nov2025_and_2026_ast_ot_team_reb_deadball_and_team_
     assert roundtripped == rows
     vals = row_field_values(roundtripped[-1])
     assert vals[sg.SG_HOME_FG_PCT] == pytest.approx(2.0 / 3.0)
+    assert vals[sg.SG_HOME_FT_PCT] == pytest.approx(0.5)
+    assert math.isnan(vals[sg.SG_AWAY_FT_PCT])
     assert vals[sg.SG_HOME_REB] == 2.0
     assert vals[sg.SG_AWAY_TOV] == 2.0
     assert vals[sg.SG_HOME_AST] == 1.0
@@ -556,44 +564,8 @@ def test_legacy_sg_gamestate_parquet_without_boxscore_columns_loads_cleanly_as_n
         assert math.isnan(vals[name])
 
 
-def test_nba_and_nfl_parsers_leave_cbb_boxscore_fields_none_and_nan() -> None:
-    """Non-regression: NBA and NFL parsers keep all CBB box-score fields None / NaN."""
-    nba_summary = cast(
-        EspnSummary,
-        {
-            "header": {
-                "competitions": [
-                    {
-                        "status": {"type": {"state": "post", "completed": True}},
-                        "competitors": [
-                            {"homeAway": "home", "team": {"id": "1"}},
-                            {"homeAway": "away", "team": {"id": "2"}},
-                        ],
-                    }
-                ]
-            },
-            "plays": [
-                _box_play(
-                    "2026-01-17T19:01:00Z",
-                    (1, "11:30"),
-                    (3, 0),
-                    team_id="1",
-                    type_text="JumpShot",
-                    shooting=True,
-                    scoring=True,
-                    points_attempted=3,
-                    score_value=3,
-                    participants=[{"athlete": {"id": "a"}}, {"athlete": {"id": "b"}}],
-                )
-            ],
-        },
-    )
-    nba_rows = parse_nfl_summary(nba_summary, GamestateParserKey.NBA_PLAYS)
-    assert len(nba_rows) == 1
-    assert nba_rows[0].home_fgm is None
-    for name in sg.SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES:
-        assert math.isnan(row_field_values(nba_rows[0])[name])
-
+def test_nfl_parser_leaves_basketball_boxscore_fields_none_and_nan() -> None:
+    """Non-regression: NFL parser keeps all basketball box-score fields None / NaN."""
     nfl_summary = cast(
         EspnSummary,
         {
@@ -1035,3 +1007,257 @@ def test_skew_valid_keep_mask_performance_on_large_play_count() -> None:
     actual_dropped = {idx for idx, flag in enumerate(keep) if not flag}
     assert actual_dropped == expected_dropped
     assert elapsed < 2.0
+
+
+def test_nba_plays_populates_boxscore_and_ft_pct_with_edge_cases() -> None:
+    """NBA_PLAYS accumulates all basketball box-score fields including ft_pct and enforces
+    zero-attempt NaN semantics, monotonicity, and OT/sub-minute clocks."""
+    plays: list[EspnPlay] = [
+        # Play 1: home assisted made 3PT.
+        _box_play(
+            "2026-01-17T19:01:00Z",
+            (1, "11:30"),
+            (3, 0),
+            team_id="1",
+            type_text="Jump Shot",
+            text="Home Player makes 26-foot three point jumper (Teammate assists)",
+            shooting=True,
+            scoring=True,
+            points_attempted=3,
+            score_value=3,
+            participants=[{"athlete": {"id": "h1"}}, {"athlete": {"id": "h2"}}],
+        ),
+        # Play 2: missing team id and text -> safely ignored, counters unchanged.
+        cast(
+            EspnPlay,
+            {
+                "sequenceNumber": "2",
+                "wallclock": "2026-01-17T19:01:15Z",
+                "period": {"number": 1},
+                "clock": {"displayValue": "11:15"},
+                "homeScore": 3,
+                "awayScore": 0,
+            },
+        ),
+        # Play 3: away unassisted made 2PT layup.
+        _box_play(
+            "2026-01-17T19:01:30Z",
+            (1, "11:00"),
+            (3, 2),
+            team_id="2",
+            type_text="Driving Layup Shot",
+            text="Away Player makes driving layup",
+            shooting=True,
+            scoring=True,
+            points_attempted=2,
+            score_value=2,
+            participants=[{"athlete": {"id": "a1"}}],
+        ),
+        # Play 4: away missed 3PT (2 participants for block must NOT increment assists).
+        _box_play(
+            "2026-01-17T19:01:45Z",
+            (1, "45.3"),
+            (3, 2),
+            team_id="2",
+            type_text="Jump Shot",
+            text="Away Player misses three point jumper (Home Player blocks)",
+            shooting=True,
+            scoring=False,
+            points_attempted=3,
+            score_value=0,
+            participants=[{"athlete": {"id": "a1"}}, {"athlete": {"id": "h3"}}],
+        ),
+        # Play 5: home missed 2PT.
+        _box_play(
+            "2026-01-17T19:02:00Z",
+            (2, "10:00"),
+            (3, 2),
+            team_id="1",
+            type_text="Hook Turnaround Bank",
+            text="Home Player misses 8-foot hook shot",
+            shooting=True,
+            scoring=False,
+            points_attempted=2,
+            score_value=0,
+            participants=[{"athlete": {"id": "h1"}}],
+        ),
+        # Play 6: home made FT 1 of 2 (small backward wallclock step <= 5 min delays stamp).
+        _box_play(
+            "2026-01-17T19:01:20Z",
+            (4, "2:00"),
+            (4, 2),
+            team_id="1",
+            type_text="Free Throw - 1 of 2",
+            text="Home Player makes free throw 1 of 2",
+            shooting=True,
+            scoring=True,
+            points_attempted=1,
+            score_value=1,
+            participants=[{"athlete": {"id": "h1"}}],
+        ),
+        # Play 7: home missed FT 2 of 2.
+        _box_play(
+            "2026-01-17T19:02:30Z",
+            (4, "2:00"),
+            (4, 2),
+            team_id="1",
+            type_text="Free Throw - 2 of 2",
+            text="Home Player misses free throw 2 of 2",
+            shooting=True,
+            scoring=False,
+            points_attempted=1,
+            score_value=0,
+            participants=[{"athlete": {"id": "h1"}}],
+        ),
+        # Play 8: OT assisted made 2PT for away, sub-minute clock "0.0".
+        _box_play(
+            "2026-01-17T19:05:00Z",
+            (5, "0.0"),
+            (4, 4),
+            team_id="2",
+            type_text="Jump Shot",
+            text="Away Player makes 18-foot jumper (Teammate assists)",
+            shooting=True,
+            scoring=True,
+            points_attempted=2,
+            score_value=2,
+            participants=[{"athlete": {"id": "a1"}}, {"athlete": {"id": "a2"}}],
+        ),
+    ]
+    summary = cast(
+        EspnSummary,
+        {
+            "header": {
+                "competitions": [
+                    {
+                        "status": {"type": {"state": "post", "completed": True}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"id": "1"}},
+                            {"homeAway": "away", "team": {"id": "2"}},
+                        ],
+                    }
+                ]
+            },
+            "plays": plays,
+        },
+    )
+    rows = parse_nfl_summary(summary, GamestateParserKey.NBA_PLAYS)
+    assert len(rows) == len(plays)
+
+    # First row: away has 0 FGA and 0 FTA, home has 0 FTA -> all zero-attempt pcts are None / NaN.
+    first_vals = row_field_values(rows[0])
+    assert rows[0].home_fg_pct == pytest.approx(1.0)
+    assert rows[0].away_fg_pct is None
+    assert rows[0].home_ft_pct is None
+    assert rows[0].away_ft_pct is None
+    assert first_vals[sg.SG_HOME_FG_PCT] == pytest.approx(1.0)
+    assert math.isnan(first_vals[sg.SG_AWAY_FG_PCT])
+    assert math.isnan(first_vals[sg.SG_HOME_FT_PCT])
+    assert math.isnan(first_vals[sg.SG_AWAY_FT_PCT])
+
+    # Small backward wallclock step at play 6 is clamped to running max without raising.
+    assert rows[5].wallclock == rows[4].wallclock
+    for prev, nxt in zip(rows, rows[1:], strict=False):
+        assert nxt.wallclock >= prev.wallclock
+        assert (nxt.home_ftm or 0) >= (prev.home_ftm or 0)
+        assert (nxt.home_fta or 0) >= (prev.home_fta or 0)
+        assert (nxt.home_ast or 0) >= (prev.home_ast or 0)
+        assert (nxt.away_ftm or 0) >= (prev.away_ftm or 0)
+        assert (nxt.away_fta or 0) >= (prev.away_fta or 0)
+        assert (nxt.away_ast or 0) >= (prev.away_ast or 0)
+
+    # Missing team/text play leaves counters identical to play 1.
+    assert rows[1].home_fgm == rows[0].home_fgm
+    assert rows[1].away_fgm == rows[0].away_fgm
+    assert rows[1].home_ast == rows[0].home_ast
+
+    # Sub-minute clock parsed accurately.
+    assert rows[3].period_seconds_remaining == 45
+    assert rows[-1].period == 5
+    assert rows[-1].period_seconds_remaining == 0
+    assert rows[-1].ended is True
+
+    # Verify all 10 fields on the final OT row and in row_field_values.
+    last = rows[-1]
+    vals = row_field_values(last)
+    assert last.home_fg_pct == pytest.approx(0.5)
+    assert last.away_fg_pct == pytest.approx(2.0 / 3.0)
+    assert (last.home_ftm, last.home_fta) == (1, 2)
+    assert last.home_ft_pct == pytest.approx(0.5)
+    assert (last.away_ftm, last.away_fta) == (0, 0)
+    assert last.away_ft_pct is None
+    assert (last.home_ast, last.away_ast) == (1, 1)
+
+    assert vals[sg.SG_HOME_FG_PCT] == pytest.approx(0.5)
+    assert vals[sg.SG_AWAY_FG_PCT] == pytest.approx(2.0 / 3.0)
+    assert vals[sg.SG_HOME_FTM] == 1.0
+    assert vals[sg.SG_AWAY_FTM] == 0.0
+    assert vals[sg.SG_HOME_FTA] == 2.0
+    assert vals[sg.SG_AWAY_FTA] == 0.0
+    assert vals[sg.SG_HOME_FT_PCT] == pytest.approx(0.5)
+    assert math.isnan(vals[sg.SG_AWAY_FT_PCT])
+    assert vals[sg.SG_HOME_AST] == 1.0
+    assert vals[sg.SG_AWAY_AST] == 1.0
+
+    # Full parquet roundtrip preserves both populated and NaN ft_pct values.
+    frame = rows_to_frame(rows)
+    assert frame_to_rows(pd.read_parquet(io.BytesIO(parquet_bytes(frame)))) == rows
+
+
+def test_nba_plays_missing_teams_and_wallclock_skew_guard() -> None:
+    """ft_pct fields are registered across sport-neutral gamestate maps; NBA_PLAYS leaves
+    box-score fields None without header team IDs and still enforces MAX_NBA_WALLCLOCK_SKEW."""
+    assert sg.SG_HOME_FT_PCT in sg.SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES
+    assert sg.SG_AWAY_FT_PCT in sg.SPORTS_GAMESTATE_BASKETBALL_BOXSCORE_FIELD_NAMES
+    assert sg.SG_HOME_FT_PCT in sg.SPORTS_GAMESTATE_FIELD_NAMES
+    assert sg.SG_AWAY_FT_PCT in sg.SPORTS_GAMESTATE_FIELD_NAMES
+    assert sg.SG_HOME_FT_PCT in sg.SPORTS_AUX_KEY_TO_GAMESTATE_FIELD
+    assert sg.SG_AWAY_FT_PCT in sg.SPORTS_AUX_KEY_TO_GAMESTATE_FIELD
+    no_teams_summary = cast(
+        EspnSummary,
+        {
+            "header": {
+                "competitions": [{"status": {"type": {"state": "post", "completed": True}}}]
+            },
+            "plays": [
+                _box_play(
+                    "2026-01-17T19:01:00Z",
+                    (1, "11:30"),
+                    (3, 0),
+                    team_id="1",
+                    type_text="Jump Shot",
+                    shooting=True,
+                    scoring=True,
+                    points_attempted=3,
+                    score_value=3,
+                    participants=[{"athlete": {"id": "h1"}}, {"athlete": {"id": "h2"}}],
+                )
+            ],
+        },
+    )
+    no_team_rows = parse_nfl_summary(no_teams_summary, GamestateParserKey.NBA_PLAYS)
+    assert no_team_rows[0].home_fgm is None
+    assert no_team_rows[0].home_ft_pct is None
+
+    skewed_summary = cast(
+        EspnSummary,
+        {
+            "header": {
+                "competitions": [
+                    {
+                        "status": {"type": {"state": "post", "completed": True}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"id": "1"}},
+                            {"homeAway": "away", "team": {"id": "2"}},
+                        ],
+                    }
+                ]
+            },
+            "plays": [
+                _box_play("2026-01-17T19:10:00Z", (1, "10:00"), (0, 0), team_id="1"),
+                _box_play("2026-01-17T19:04:00Z", (1, "9:50"), (0, 0), team_id="1"),
+            ],
+        },
+    )
+    with pytest.raises(ValueError, match="before the preceding play"):
+        parse_nfl_summary(skewed_summary, GamestateParserKey.NBA_PLAYS)

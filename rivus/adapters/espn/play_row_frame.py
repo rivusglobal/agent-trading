@@ -58,6 +58,8 @@ _OPTIONAL_INT_BOUNDS: dict[str, tuple[int, int]] = {
 _OPTIONAL_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "home_fg_pct": (0.0, 1.0),
     "away_fg_pct": (0.0, 1.0),
+    "home_ft_pct": (0.0, 1.0),
+    "away_ft_pct": (0.0, 1.0),
 }
 _OPTIONAL_BOOL_COLUMNS = (
     "home_possession",
@@ -79,6 +81,8 @@ BASKETBALL_BOXSCORE_PARQUET_COLUMNS: tuple[str, ...] = (
     "away_ftm",
     "home_fta",
     "away_fta",
+    "home_ft_pct",
+    "away_ft_pct",
     "home_oreb",
     "away_oreb",
     "home_dreb",
@@ -279,6 +283,8 @@ def frame_to_rows(frame: pd.DataFrame) -> list[EspnPlayRow]:
             away_ftm=opt_ints["away_ftm"][idx],
             home_fta=opt_ints["home_fta"][idx],
             away_fta=opt_ints["away_fta"][idx],
+            home_ft_pct=opt_floats["home_ft_pct"][idx],
+            away_ft_pct=opt_floats["away_ft_pct"][idx],
             home_oreb=opt_ints["home_oreb"][idx],
             away_oreb=opt_ints["away_oreb"][idx],
             home_dreb=opt_ints["home_dreb"][idx],
