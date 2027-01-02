@@ -17,8 +17,14 @@ from typing import Final
 import requests
 
 from rivus.adapters.local.http_retry import (
+    DEFAULT_MAX_RESPONSE_BYTES,
+    HTTP_REQUEST_TIMEOUT_SECONDS,
     HTTP_RETRY_BUDGET_SECONDS,
+    HttpAccessBlockedError,
     TransientHTTPError,
+    raise_for_access_block,
+    raise_for_challenge_body,
+    read_bounded_response_bytes,
     retry_with_budget,
 )
 from rivus.core.infra.storage.json_value import JsonValue
@@ -36,9 +42,8 @@ _CHANGED: Final = {
 _ASCII_POSITIVE_INT: Final = re.compile(r"^[1-9][0-9]{0,17}$")
 _MAX_ANNOUNCEMENT_ID: Final = 10**18 - 1
 _SEARCH_ROWS: Final = 20
-_MAX_RESPONSE_BYTES: Final = 2 * 1024 * 1024
-_CHUNK_BYTES: Final = 65_536
-_IDENTITY_ENCODINGS: Final = frozenset({"", "identity"})
+_MAX_RETRIES: Final = 0
+_MAX_RESPONSE_BYTES: Final = DEFAULT_MAX_RESPONSE_BYTES
 _REQUEST_HEADERS: Final = {"Accept-Encoding": "identity"}
 
 
@@ -74,31 +79,17 @@ def parse_rebalance_notice(title: str, content: str, published: str) -> Rebalanc
 
 
 def _read_bounded_json(response: requests.Response, url: str, deadline: float) -> object:
-    encoding = response.headers.get("Content-Encoding", "").strip().lower()
-    if encoding not in _IDENTITY_ENCODINGS:
-        raise ValueError(f"Unexpected Content-Encoding {encoding!r} for {url}")
-    raw_length = response.headers.get("Content-Length")
-    if raw_length is not None:
-        length_text = raw_length.strip()
-        if not length_text.isascii() or not length_text.isdigit():
-            raise ValueError(f"Malformed Content-Length {raw_length!r} for {url}")
-        if int(length_text) > _MAX_RESPONSE_BYTES:
-            raise ValueError(
-                f"CSIndex announcement response exceeds {_MAX_RESPONSE_BYTES} bytes for {url}"
-            )
-    buf = bytearray()
-    for chunk in response.iter_content(chunk_size=_CHUNK_BYTES):
-        if not chunk:
-            continue
-        buf.extend(chunk)
-        if len(buf) > _MAX_RESPONSE_BYTES:
-            raise ValueError(
-                f"CSIndex announcement response exceeds {_MAX_RESPONSE_BYTES} bytes for {url}"
-            )
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"CSIndex announcement budget exhausted for {url}")
+    body = read_bounded_response_bytes(
+        response, url=url, deadline=deadline, max_bytes=_MAX_RESPONSE_BYTES
+    )
+    raise_for_challenge_body(
+        body,
+        content_type=response.headers.get("Content-Type", ""),
+        url=url,
+        status_code=response.status_code,
+    )
     try:
-        payload: object = json.loads(bytes(buf).decode("utf-8"))
+        payload: object = json.loads(body.decode("utf-8"))
     except RecursionError as exc:
         raise ValueError(f"Deeply nested JSON in CSIndex announcement response for {url}") from exc
     if not isinstance(payload, Mapping) or "data" not in payload:
@@ -122,11 +113,12 @@ def _request(
             url,
             json=body,
             headers=_REQUEST_HEADERS,
-            timeout=min(30.0, remaining),
+            timeout=min(HTTP_REQUEST_TIMEOUT_SECONDS, remaining),
             allow_redirects=False,
             verify=True,
             stream=True,
         )
+        raise_for_access_block(response, url)
         if response.status_code >= 500:
             response.close()
             raise TransientHTTPError(f"{response.status_code} for {url}")
@@ -141,6 +133,7 @@ def _request(
         ),
         deadline=deadline,
         label="csindex_announcements",
+        max_retries=_MAX_RETRIES,
     )
     with closing(response):
         if 300 <= response.status_code < 400:
@@ -224,6 +217,15 @@ def fetch_rebalance_notices(
             )
             if notice is not None:
                 notices.append(notice)
+    except HttpAccessBlockedError as exc:
+        detail = (
+            f"CSIndex announcements unavailable: {exc.detail}"
+            if exc.detail
+            else "CSIndex announcements unavailable"
+        )
+        raise HttpAccessBlockedError(
+            exc.reason, status_code=exc.status_code, url=exc.url, detail=detail
+        ) from exc
     except (requests.RequestException, TimeoutError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError(
             f"CSIndex announcements unavailable: {type(exc).__name__}: {exc}"
