@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -15,6 +16,7 @@ from rivus.adapters.sec.constant import (
     SIC_INDUSTRY,
     SIC_SECTOR,
     SIC_SUBINDUSTRY,
+    XBRL_ROE,
 )
 from rivus.adapters.sec.sic_job import (
     SicHierarchy,
@@ -26,10 +28,23 @@ from rivus.adapters.sec.sic_source import sec_sic_field_definitions
 from rivus.adapters.sec.symbol_ledger import FilerWindow
 from rivus.adapters.sec.types import SecFilingArrays, SecSubmissions
 from rivus.adapters.sec.xbrl_client import HttpSecXbrlClient
+from rivus.adapters.sec.xbrl_source import xbrl_field_definitions
+from rivus.core.market_data.catalog.field_definition import FieldDefinition
 from rivus.core.market_data.catalog.schema import AvailabilityStatus
 from rivus.core.market_data.coverage_ledger_hook import override_coverage_ledger_factory
+from rivus.core.market_data.fields.constant import (
+    ANNUAL_FILING_FIELD_MAX_AGE_DAYS,
+    DAILY_FIELD_MAX_AGE_DAYS,
+    FIELD_MAX_AGE_DAYS_BY_NAME,
+    QUARTERLY_FIELD_MAX_AGE_DAYS,
+    UNBOUNDED_CARRY,
+)
+from rivus.core.market_data.fields.field.freshness_policy import (
+    FieldFreshnessPolicy,
+    freshness_policy_for,
+)
 from rivus.core.market_data.fields.field.store import FieldStore
-from rivus.core.market_data.fields.field.types import FieldObservation
+from rivus.core.market_data.fields.field.types import FieldCadence, FieldObservation
 from rivus.core.market_data.fields.ingestion.constant import CLIENT_SEC_SIC
 from rivus.core.market_data.fields.ingestion.errors import (
     HttpStatusError,
@@ -37,6 +52,9 @@ from rivus.core.market_data.fields.ingestion.errors import (
 )
 from rivus.core.market_data.fields.ingestion.field.types import FieldJobScope
 from rivus.core.market_data.fields.ingestion.field.writer import FieldSeriesWriteMode
+from rivus.core.market_data.fields.types import AlignmentPolicy
+from rivus.core.trading.engine.field.readiness import evaluate_field_readiness
+from rivus.core.trading.engine.field.types import FieldReadinessStatus
 
 _EVERGY_MULTI_FILER_HEADER = """<SEC-HEADER>0001711269-26-000017.hdr.sgml : 20260219
 <ACCEPTANCE-DATETIME>20260218183624
@@ -582,3 +600,113 @@ def test_sec_sic_field_descriptions_omit_raw_header_extension() -> None:
     for defn in defs:
         assert "hdr.sgml" not in defn.description.lower()
         assert "from SEC EDGAR periodic filing headers" in defn.description
+
+
+def test_sec_sic_annual_20f_freshness_policy_and_readiness() -> None:
+    assert isinstance(FIELD_MAX_AGE_DAYS_BY_NAME, MappingProxyType)
+    assert set(FIELD_MAX_AGE_DAYS_BY_NAME) == set(SEC_SIC_FIELD_NAMES)
+
+    sic_defs = {defn.name: defn for defn in sec_sic_field_definitions()}
+    assert set(sic_defs) == set(SEC_SIC_FIELD_NAMES)
+    for defn in sic_defs.values():
+        assert defn.cadence is FieldCadence.QUARTERLY
+        assert freshness_policy_for(defn) == FieldFreshnessPolicy(
+            live_capable=True,
+            max_age_days=ANNUAL_FILING_FIELD_MAX_AGE_DAYS,
+        )
+
+    # Override applies only to QUARTERLY fields; BAR, EVENT, and DAILY keep their own rules.
+    assert freshness_policy_for(
+        FieldDefinition(
+            name=SIC_SECTOR,
+            cadence=FieldCadence.BAR,
+            alignment_policy=AlignmentPolicy.FFILL,
+            carry=UNBOUNDED_CARRY,
+            description="bar precedence check",
+        )
+    ) == FieldFreshnessPolicy(live_capable=False, max_age_days=None)
+    assert freshness_policy_for(
+        FieldDefinition(
+            name=SIC_SECTOR,
+            cadence=FieldCadence.DAILY,
+            alignment_policy=AlignmentPolicy.FFILL,
+            carry=UNBOUNDED_CARRY,
+            description="daily precedence check",
+        )
+    ) == FieldFreshnessPolicy(live_capable=True, max_age_days=DAILY_FIELD_MAX_AGE_DAYS)
+    with pytest.raises(KeyError, match=SIC_SECTOR):
+        freshness_policy_for(
+            FieldDefinition(
+                name=SIC_SECTOR,
+                cadence=FieldCadence.EVENT,
+                alignment_policy=AlignmentPolicy.FFILL,
+                carry=UNBOUNDED_CARRY,
+                description="event precedence check",
+            )
+        )
+
+    today_utc = date(2027, 1, 1)
+
+    def _stamp(age_days: int) -> datetime:
+        return datetime(
+            *(today_utc - timedelta(days=age_days)).timetuple()[:3],
+            20,
+            0,
+            tzinfo=timezone.utc,
+        )
+
+    obs_by_inst = {
+        "ANNUAL_221D": _stamp(221),
+        "ANNUAL_303D": _stamp(303),
+        "BOUNDARY_400D": _stamp(400),
+        "STALE_401D": _stamp(401),
+        "NULL_SERIES": None,
+    }
+    instruments = (*obs_by_inst.keys(), "UNCOVERED")
+    covered = frozenset(
+        (field_name, inst) for field_name in SEC_SIC_FIELD_NAMES for inst in obs_by_inst
+    )
+
+    findings = evaluate_field_readiness(
+        sic_defs,
+        covered,
+        instruments,
+        lambda _, inst: obs_by_inst[inst],
+        today_utc,
+    )
+    by_key = {(f.field_name, f.instrument_id): f for f in findings}
+    for field_name in SEC_SIC_FIELD_NAMES:
+        for fresh_inst, expected_age in (
+            ("ANNUAL_221D", 221),
+            ("ANNUAL_303D", 303),
+            ("BOUNDARY_400D", 400),
+        ):
+            finding = by_key[(field_name, fresh_inst)]
+            assert finding.status is FieldReadinessStatus.FRESH
+            assert finding.age_days == expected_age
+            assert finding.max_age_days == ANNUAL_FILING_FIELD_MAX_AGE_DAYS
+
+        stale = by_key[(field_name, "STALE_401D")]
+        assert stale.status is FieldReadinessStatus.STALE
+        assert stale.age_days == 401
+        assert stale.max_age_days == ANNUAL_FILING_FIELD_MAX_AGE_DAYS
+
+        for missing_inst in ("NULL_SERIES", "UNCOVERED"):
+            assert by_key[(field_name, missing_inst)].status is FieldReadinessStatus.MISSING
+
+    # Non-overridden QUARTERLY fields retain the 135-day bound.
+    roe_def = {defn.name: defn for defn in xbrl_field_definitions()}[XBRL_ROE]
+    assert freshness_policy_for(roe_def) == FieldFreshnessPolicy(
+        live_capable=True,
+        max_age_days=QUARTERLY_FIELD_MAX_AGE_DAYS,
+    )
+    roe_findings = evaluate_field_readiness(
+        {XBRL_ROE: roe_def},
+        frozenset({(XBRL_ROE, "Q_135D"), (XBRL_ROE, "Q_136D")}),
+        ("Q_135D", "Q_136D"),
+        lambda _, inst: _stamp(135 if inst == "Q_135D" else 136),
+        today_utc,
+    )
+    roe_by_inst = {f.instrument_id: f for f in roe_findings}
+    assert roe_by_inst["Q_135D"].status is FieldReadinessStatus.FRESH
+    assert roe_by_inst["Q_136D"].status is FieldReadinessStatus.STALE
