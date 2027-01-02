@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -87,6 +88,8 @@ def test_polymarket_reconcile_rolls_back_holdings_on_halfway_failure(
     adapter = object.__new__(PolymarketExchangeAdapter)
     adapter._holdings = {}
     adapter._reconcile_retries = {}
+    adapter._fill_state_lock = threading.RLock()
+    adapter._manual_holdings_excluded = set()
     monkeypatch.setattr(
         adapter, "_contract_specs", lambda: {"polymarket:cond-1": object()}, raising=False
     )
