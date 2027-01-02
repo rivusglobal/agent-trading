@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 
 import pytest
@@ -548,4 +548,85 @@ def test_bar_trades_validation_and_side_volume_refusal_and_empty_tape() -> None:
             reduce_only=False,
             placed_at=datetime(2026, 5, 1, 0, 0),
         )
+
+    class _NullOffsetTz(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return None
+
+    null_offset_ts = datetime(2026, 5, 1, 0, 0, tzinfo=_NullOffsetTz())
+    with pytest.raises(ValueError, match="timezone-aware"):
+        BarTrade(null_offset_ts, Decimal("0.61"), Decimal("10"))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="n2",
+            quantity=Decimal("5"),
+            reduce_only=False,
+            placed_at=null_offset_ts,
+        )
     assert OrderDeclineReason.BAR_VOLUME_TAKEN is not None
+
+
+def test_pre_bar_stray_trade_excluded_when_placed_before_bar_start() -> None:
+    placed_at = _T0
+    bar_start = _T0 + timedelta(minutes=1)
+    stray_pre_bar = BarTrade(_T0 + timedelta(seconds=30), Decimal("0.40"), Decimal("500"))
+    in_bar_first = BarTrade(bar_start, Decimal("0.70"), Decimal("30"))
+    in_bar_second = BarTrade(bar_start + timedelta(seconds=20), Decimal("0.72"), Decimal("20"))
+    bar = _bar(bar_start, Frequency.M_1, (in_bar_first, in_bar_second))
+    mixed_trades = (stray_pre_bar, in_bar_first, in_bar_second)
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    direct = adapter.try_fill_market_order(
+        MarketFillRequest(
+            instrument_id=_INST,
+            order_id="d1",
+            quantity=Decimal("100"),
+            reduce_only=False,
+            placed_at=placed_at,
+            bar_trades=mixed_trades,
+        ),
+        bar,
+        bar.end_ts,
+    )
+    assert direct.filled and direct.partial and direct.trade is not None
+    assert direct.trade.requested_price == Decimal("0.70")
+    assert direct.trade.price == Decimal("0.70")
+    assert direct.trade.quantity == Decimal("50")
+    assert direct.remaining_quantity == Decimal("50")
+
+    exchange = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+        placement_clock=lambda: placed_at,
+    )
+    exchange.bind(lambda: adapter, lambda: _portfolio())
+    exchange.set_bar_trades_source(lambda _bar: mixed_trades)
+    exchange.submit(
+        SubmitOrder(
+            order_id="e-prebar",
+            signal=_signal("e-prebar", _T0, Decimal("100")),
+            instrument_id=_INST,
+            quantity=Decimal("100"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+        )
+    )
+    events = exchange.on_bar(bar, bar.end_ts)
+    fills = [
+        e.trade
+        for e in events
+        if e.kind in (ExchangeEventKind.FILL, ExchangeEventKind.PARTIAL_FILL)
+        and e.trade is not None
+    ]
+    assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.70"), Decimal("50"))]

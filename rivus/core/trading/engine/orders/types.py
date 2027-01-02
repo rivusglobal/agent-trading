@@ -23,7 +23,7 @@ class BarTrade:
     size: Decimal
 
     def __post_init__(self) -> None:
-        if self.timestamp.tzinfo is None:
+        if self.timestamp.tzinfo is None or self.timestamp.utcoffset() is None:
             raise ValueError(
                 f"BarTrade.timestamp must be timezone-aware, got naive {self.timestamp!r}"
             )
@@ -46,8 +46,8 @@ class MarketFillRequest:
     the execution bar's own OHLC.
     ``placed_at``: optional order placement instant. When both ``placed_at`` and
     ``bar_trades`` are supplied, simulated market fills only consider trades with
-    ``placed_at <= trade.timestamp < bar.end_ts`` (first eligible trade price and
-    post-order volume only). ``bar_trades=None`` keeps OHLCV-only bar semantics;
+    ``max(placed_at, bar.timestamp) <= trade.timestamp < bar.end_ts`` (first eligible trade
+    price and volume from that window only). ``bar_trades=None`` keeps OHLCV-only bar semantics;
     ``bar_trades=()`` means no observed trades occurred in the bar.
     """
 
@@ -60,7 +60,9 @@ class MarketFillRequest:
     bar_trades: Optional[Tuple[BarTrade, ...]] = None
 
     def __post_init__(self) -> None:
-        if self.placed_at is not None and self.placed_at.tzinfo is None:
+        if self.placed_at is not None and (
+            self.placed_at.tzinfo is None or self.placed_at.utcoffset() is None
+        ):
             raise ValueError(
                 f"MarketFillRequest.placed_at must be timezone-aware, got naive {self.placed_at!r}"
             )

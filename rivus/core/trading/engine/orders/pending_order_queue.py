@@ -479,10 +479,13 @@ class PendingOrderQueue:
     ) -> None:
         """Add a pending order to the queue. ``placed_at`` is the paper wall-clock instant: no
         price from before it may fill these terms; a bar that closed earlier is matched against the
-        order it supersedes, which was still resting then. When a bar carries sub-bar
-        ``bar_trades``, market fills only consider trades at or after ``placed_at`` (first eligible
-        trade price and post-order volume only); OHLCV-only bars retain bar-level semantics because
-        they carry no sub-bar trade timestamps."""
+        order it supersedes, which was still resting then. When sub-bar ``bar_trades`` are
+        supplied via ``bar_trades_source``, ``TurnOffer.bar_trades``, or
+        ``MarketFillRequest.bar_trades`` (not carried on ``Bar``), market fills only consider
+        trades in ``[max(placed_at, bar.timestamp), bar.end_ts)`` (first eligible trade price and
+        volume from that window only); OHLCV-only callers retain bar-level semantics because
+        ``Bar`` carries no sub-bar trade timestamps. ``BarVolumeBudget`` caps conservatively
+        bar-wide across competing fills in the same pass."""
         if placed_at is not None:
             self._placed[order.order_id] = (placed_at, order)
             older = self._placed.pop(supersedes_order_id or "", None)

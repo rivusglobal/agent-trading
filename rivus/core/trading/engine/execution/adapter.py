@@ -162,14 +162,16 @@ def _post_order_market_slice(
 ) -> Optional[Tuple[Bar, Decimal]]:
     """Build the post-order OHLCV slice and first eligible price from ``bar_trades``.
 
-    Only trades with ``placed_at <= trade.timestamp < bar.end_ts`` are eligible.
-    Returns ``None`` when no trade occurred at or after ``placed_at`` inside the bar.
-    Stale full-bar side/quote/base volumes are cleared to NaN so they cannot leak into
-    post-order allowance checks.
+    Only trades with ``max(placed_at, bar.timestamp) <= trade.timestamp < bar.end_ts`` are
+    eligible. Returns ``None`` when no trade occurred in that window. Stale full-bar
+    side/quote/base volumes are cleared to NaN so they cannot leak into post-order allowance
+    checks.
     """
+    bar_start = bar.timestamp
     bar_end = bar.end_ts
+    lower_bound = bar_start if placed_at < bar_start else placed_at
     eligible = sorted(
-        (trade for trade in bar_trades if placed_at <= trade.timestamp < bar_end),
+        (trade for trade in bar_trades if lower_bound <= trade.timestamp < bar_end),
         key=lambda trade: trade.timestamp,
     )
     if not eligible:
@@ -861,9 +863,10 @@ class SimulatedAdapter:
         """Fill market order at bar's OPEN price (OHLCV-only) or first post-order trade.
 
         When both ``request.placed_at`` and ``request.bar_trades`` are supplied, only trades
-        with ``placed_at <= trade.timestamp < bar.end_ts`` are eligible: the fill uses the first
-        eligible trade's price and counts only post-order volume. If no trade in the bar meets
-        that bound, the order remains unfilled without falling back to pre-order OHLCV data.
+        with ``max(placed_at, bar.timestamp) <= trade.timestamp < bar.end_ts`` are eligible: the
+        fill uses the first eligible trade's price and counts only volume from that window. If no
+        trade in the bar meets that bound, the order remains unfilled without falling back to
+        pre-order OHLCV data.
 
         ``order_id`` (the engine-assigned ``PendingOrder.order_id``) is accepted
         to satisfy the ExecutionAdapter interface but unused here: simulated
