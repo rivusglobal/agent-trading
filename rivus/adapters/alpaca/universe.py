@@ -7,6 +7,8 @@ import os
 
 import requests
 
+from rivus.adapters.alpaca.trading.gateway_port import require_unmanaged_alpaca_direct_signing
+
 logger = logging.getLogger(__name__)
 
 _ALPACA_ASSETS_URL = "https://paper-api.alpaca.markets/v2/assets"
@@ -19,6 +21,7 @@ def load_alpaca_us_equity_symbols() -> tuple[str, ...]:
     Raises RuntimeError when ALPACA_KEY/ALPACA_SECRET are not configured —
     callers must not silently substitute a smaller universe.
     """
+    require_unmanaged_alpaca_direct_signing("load_alpaca_us_equity_symbols")
     key = os.environ.get("ALPACA_KEY", "").strip()
     secret = os.environ.get("ALPACA_SECRET", "").strip()
     if not key or not secret:

@@ -10,6 +10,7 @@ from rivus.adapters.alpaca.constant import (
     ALPACA_PROVIDER,
     ALPACA_READ_TIMEOUT_SECONDS,
 )
+from rivus.adapters.alpaca.trading.gateway_port import require_unmanaged_alpaca_direct_signing
 from rivus.adapters.alpaca.types import AlpacaEnv
 from rivus.core.trading.brokers.errors import BrokerAuthError, BrokerConnectionError
 
@@ -24,6 +25,7 @@ def read_account_number(env: AlpacaEnv, access_token: str) -> str:
         BrokerAuthError: Alpaca rejected the token (401/403).
         BrokerConnectionError: Alpaca could not be reached or gave any other answer.
     """
+    require_unmanaged_alpaca_direct_signing("read_account_number")
     try:
         response = requests.get(
             env.trading_url + ALPACA_ACCOUNT_PATH,
