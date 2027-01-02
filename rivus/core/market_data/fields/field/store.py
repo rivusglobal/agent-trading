@@ -81,6 +81,7 @@ from rivus.core.market_data.fields.field.series_writer import (
     DeriveFrame,
     FieldObservationBuffer,
     FlushResult,
+    StrictAppendGuard,
     merge_series_columns,
     read_series_frame,
     remove_series_file,
@@ -1450,25 +1451,31 @@ class FieldStore:
         for observation in observations:
             _require_utc(observation.timestamp, "observation.timestamp")
 
-        if self._observation_buffer is not None and not self._is_canonical_write(name):
+        buffer = self._observation_buffer
+        if buffer is not None and not self._is_canonical_write(name):
             storage_name = self._storage_name(name)
             path = self._series_path(name, instrument_id)
             base, _label = self._series_base_and_label(name)
-            disk_view = self._external_views.view(path)
-            disk_tail = (
-                disk_view.timestamps[-1] if disk_view is not None and disk_view.timestamps else None
+            meta = BufferedSeriesMeta(
+                field_name=storage_name,
+                root=base,
+                retention=self._retention,
             )
-            self._observation_buffer.append_strict_many(
-                path,
-                observations,
-                meta=BufferedSeriesMeta(
-                    field_name=storage_name,
-                    root=base,
-                    retention=self._retention,
-                ),
-                min_after=disk_tail,
-            )
-            return
+            while True:
+                expected_gen = buffer.generation(path)
+                disk_view = self._external_views.view(path)
+                disk_tail = (
+                    disk_view.timestamps[-1]
+                    if disk_view is not None and disk_view.timestamps
+                    else None
+                )
+                if buffer.append_strict_many(
+                    path,
+                    observations,
+                    meta=meta,
+                    guard=StrictAppendGuard(min_after=disk_tail, expected_gen=expected_gen),
+                ):
+                    return
 
         new_rows = self._observation_frame(observations)
         retention = self._retention

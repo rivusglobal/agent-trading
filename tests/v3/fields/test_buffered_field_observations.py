@@ -24,6 +24,7 @@ from rivus.core.market_data.fields.constant import (
 from rivus.core.market_data.fields.data_context import DataContext
 from rivus.core.market_data.fields.field import series_writer
 from rivus.core.market_data.fields.field import store as store_mod
+from rivus.core.market_data.fields.field.series_view import ExternalViews
 from rivus.core.market_data.fields.field.series_writer import (
     FieldObservationBuffer,
     FieldSeriesFlushError,
@@ -71,14 +72,15 @@ def _make_store(
     field_names: tuple[str, ...],
     *,
     observation_buffer: FieldObservationBuffer | None = None,
-    retention: int | None = None,
+    frozen_history: bool = False,
+    root: Path | None = None,
 ) -> FieldStore:
     defs = {name: _definition(name) for name in field_names}
     return FieldStore(
         defs,
-        location=FieldStoreLocation(root=tmp_path / "fields"),
+        location=FieldStoreLocation(root=root if root is not None else tmp_path / "fields"),
         policy=FieldSeriesPolicy(
-            retention=retention,
+            frozen_history=frozen_history,
             observation_buffer=observation_buffer,
         ),
     )
@@ -501,3 +503,177 @@ def test_engine_append_field_observation_buffers_reads_through_and_flushes(
         assert len(writes) == 2
     finally:
         engine.stop()
+
+
+@pytest.mark.parametrize(("bad_offset", "bad_value"), [(20, 200.0), (15, 150.0)])
+def test_append_many_rejects_stale_tail_after_concurrent_flush_commits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_offset: int,
+    bad_value: float,
+) -> None:
+    buf = FieldObservationBuffer()
+    store = _make_store(tmp_path, ("metric_a",), observation_buffer=buf)
+    store.append("INST_1", "metric_a", _obs(10, 1.0))
+    store.flush_observations()
+    # Warm cached disk_tail=t10 before the concurrent flush starts.
+    assert_allclose([o.value for o in store.read_stored("INST_1", "metric_a")], [1.0])
+
+    store.append("INST_1", "metric_a", _obs(20, 2.0))
+
+    disk_read_done = threading.Event()
+    flush_finished = threading.Event()
+    real_view = store._external_views.view
+
+    def intercept_view(path: Path) -> object:
+        result = real_view(path)
+        if not disk_read_done.is_set():
+            disk_read_done.set()
+            assert flush_finished.wait(timeout=5.0)
+        return result
+
+    monkeypatch.setattr(store._external_views, "view", intercept_view)
+
+    def run_flush() -> None:
+        assert disk_read_done.wait(timeout=5.0)
+        store.flush_observations()
+        flush_finished.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(run_flush)
+        with pytest.raises(ValueError, match="Out-of-order append"):
+            store.append_many("INST_1", "metric_a", [_obs(bad_offset, bad_value)])
+        fut.result(timeout=5.0)
+
+    stored = store.read_stored("INST_1", "metric_a")
+    assert [o.timestamp for o in stored] == [_ts(10), _ts(20)]
+    assert_allclose([o.value for o in stored], [1.0, 2.0])
+
+
+def test_frozen_history_invalidates_symlinked_ancestor_after_flush(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real_parent"
+    real_root = real_parent / "fields"
+    real_root.mkdir(parents=True)
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(real_parent)
+    link_root = link_parent / "fields"
+
+    buf = FieldObservationBuffer()
+    store = _make_store(
+        tmp_path,
+        ("metric_a",),
+        observation_buffer=buf,
+        frozen_history=True,
+        root=link_root,
+    )
+    store.append("INST_1", "metric_a", _obs(10, 1.0))
+    store.flush_observations()
+    # Populate ExternalViews._views via the symlinked ancestor path.
+    assert_allclose([o.value for o in store.read_stored("INST_1", "metric_a")], [1.0])
+
+    store.append("INST_1", "metric_a", _obs(20, 2.0))
+    store.flush_observations()
+
+    stored = store.read_stored("INST_1", "metric_a")
+    assert [o.timestamp for o in stored] == [_ts(10), _ts(20)]
+    assert_allclose([o.value for o in stored], [1.0, 2.0])
+
+
+def test_external_views_invalidate_matches_resolved_and_alias_paths(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real_parent"
+    real_dir = real_parent / "fields" / "metric_a"
+    real_dir.mkdir(parents=True)
+    link_parent = tmp_path / "link_parent"
+    link_parent.symlink_to(real_parent)
+    real_path = real_dir / "INST_1.parquet"
+    alias_path = link_parent / "fields" / "metric_a" / "INST_1.parquet"
+
+    write_series_file(
+        real_path,
+        lambda _existing: pd.DataFrame(
+            {
+                FIELD_PARQUET_TIMESTAMP_COL: pd.to_datetime([_ts(10)], utc=True),
+                FIELD_PARQUET_VALUE_COL: [1.0],
+            }
+        ),
+    )
+    views = ExternalViews(frozen=True)
+    first = views.view(alias_path)
+    assert first is not None
+    assert_allclose(list(first.values), [1.0])
+
+    write_series_file(
+        real_path,
+        lambda _existing: pd.DataFrame(
+            {
+                FIELD_PARQUET_TIMESTAMP_COL: pd.to_datetime([_ts(10), _ts(20)], utc=True),
+                FIELD_PARQUET_VALUE_COL: [1.0, 2.0],
+            }
+        ),
+    )
+    views.invalidate(real_path)
+    second = views.view(alias_path)
+    assert second is not None
+    assert_allclose(list(second.values), [1.0, 2.0])
+
+
+def test_frozen_history_concurrent_read_during_on_flushed_never_sees_stale(
+    tmp_path: Path,
+) -> None:
+    buf = FieldObservationBuffer()
+    store = _make_store(
+        tmp_path,
+        ("metric_a",),
+        observation_buffer=buf,
+        frozen_history=True,
+    )
+    store.append("INST_1", "metric_a", _obs(10, 1.0))
+    store.flush_observations()
+    assert_allclose([o.value for o in store.read_stored("INST_1", "metric_a")], [1.0])
+
+    store.append("INST_1", "metric_a", _obs(20, 2.0))
+
+    in_callback = threading.Event()
+    release_callback = threading.Event()
+
+    def paused_on_flushed(path: Path) -> None:
+        in_callback.set()
+        assert release_callback.wait(timeout=5.0)
+        store._external_views.invalidate(path)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(buf.flush, on_flushed=paused_on_flushed)
+        assert in_callback.wait(timeout=5.0)
+
+        mid_stored = store.read_stored("INST_1", "metric_a")
+        assert [o.timestamp for o in mid_stored] == [_ts(10), _ts(20)]
+        assert_allclose([o.value for o in mid_stored], [1.0, 2.0])
+
+        release_callback.set()
+        fut.result(timeout=5.0)
+
+    after_stored = store.read_stored("INST_1", "metric_a")
+    assert [o.timestamp for o in after_stored] == [_ts(10), _ts(20)]
+    assert_allclose([o.value for o in after_stored], [1.0, 2.0])
+
+
+def test_discard_preserves_flush_generation_and_direct_append_rejects_naive_ts(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "fields" / "metric_a" / "INST_1.parquet"
+    buf = FieldObservationBuffer()
+    buf.append(path, _obs(10, 1.0))
+    buf.flush()
+    gen_after_flush = buf.generation(path)
+    assert gen_after_flush == 1
+
+    buf.append(path, _obs(20, 2.0))
+    assert buf.discard(path) == 1
+    assert buf.generation(path) == gen_after_flush
+
+    naive_obs = object.__new__(FieldObservation)
+    object.__setattr__(naive_obs, "timestamp", datetime(2026, 6, 1, 12, 0))
+    object.__setattr__(naive_obs, "value", 3.0)
+    with pytest.raises(ValueError, match="tz-aware UTC"):
+        buf.append(path, naive_obs)
+    assert buf.pending_count() == 0

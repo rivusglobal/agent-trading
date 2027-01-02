@@ -107,6 +107,14 @@ class BufferedSeriesMeta:
 
 
 @dataclass(frozen=True)
+class StrictAppendGuard:
+    """Pre-read disk tail and generation guard for atomic strict-monotonic appends."""
+
+    min_after: datetime | None = None
+    expected_gen: int | None = None
+
+
+@dataclass(frozen=True)
 class BufferSnapshot:
     """Point-in-time snapshot of unflushed observations for linearizable read-through."""
 
@@ -281,7 +289,7 @@ class FieldObservationBuffer:
         if not observations:
             return
         meta = BufferedSeriesMeta(field_name=field_name, root=root, retention=self._retention)
-        self._enqueue(path, observations, meta=meta, strict_monotonic=False, min_after=None)
+        self._enqueue(path, observations, meta=meta, strict_monotonic=False, guard=None)
 
     def append_strict_many(
         self,
@@ -289,19 +297,23 @@ class FieldObservationBuffer:
         observations: Sequence[FieldObservation],
         *,
         meta: BufferedSeriesMeta | None = None,
-        min_after: datetime | None = None,
-    ) -> None:
-        """Buffer ``observations`` after atomically verifying strictly increasing timestamps."""
+        guard: StrictAppendGuard | None = None,
+    ) -> bool:
+        """Buffer ``observations`` after atomically checking generation and strict order.
+
+        Returns ``False`` without enqueuing when ``guard.expected_gen`` does not match the
+        buffer's current commit generation for ``path``.
+        """
         if not observations:
-            return
+            return True
         resolved_meta = meta if meta is not None else BufferedSeriesMeta(retention=self._retention)
         _validate_retention(resolved_meta.retention)
-        self._enqueue(
+        return self._enqueue(
             path,
             observations,
             meta=resolved_meta,
             strict_monotonic=True,
-            min_after=min_after,
+            guard=guard,
         )
 
     def _enqueue(
@@ -311,20 +323,24 @@ class FieldObservationBuffer:
         *,
         meta: BufferedSeriesMeta,
         strict_monotonic: bool,
-        min_after: datetime | None,
-    ) -> None:
+        guard: StrictAppendGuard | None,
+    ) -> bool:
         key = path.resolve(strict=False)
         resolved_root = meta.root.resolve(strict=False) if meta.root is not None else None
         retention = meta.retention if meta.retention is not None else self._retention
+        utc_stamps = [_to_utc_datetime(obs.timestamp) for obs in observations]
+        min_after = guard.min_after if guard is not None else None
+        expected_gen = guard.expected_gen if guard is not None else None
         utc_min_after = _to_utc_datetime(min_after) if min_after is not None else None
         with self._lock:
+            if expected_gen is not None and self._flush_gen.get(key, 0) != expected_gen:
+                return False
             if strict_monotonic:
                 last_ts = self._last_timestamp_locked(key)
                 if utc_min_after is not None and (last_ts is None or utc_min_after > last_ts):
                     last_ts = utc_min_after
                 label = meta.field_name if meta.field_name is not None else key.parent.name
-                for observation in observations:
-                    ts = _to_utc_datetime(observation.timestamp)
+                for ts in utc_stamps:
                     if last_ts is not None and ts <= last_ts:
                         raise ValueError(
                             f"Out-of-order append for field {label!r} on {key.stem!r}: "
@@ -352,6 +368,7 @@ class FieldObservationBuffer:
             for observation in observations:
                 self._next_seq += 1
                 entry.entries.append(_QueuedObservation(self._next_seq, observation))
+            return True
 
     def _last_timestamp_locked(self, key: Path) -> datetime | None:
         latest: datetime | None = None
@@ -592,7 +609,12 @@ class FieldObservationBuffer:
             self._flush_gen[key] = self._flush_gen.get(key, 0) + 1
             self._cond.notify_all()
 
-    def _flush_one(self, key: Path, batch: _InFlightBatch) -> int:
+    def _flush_one(
+        self,
+        key: Path,
+        batch: _InFlightBatch,
+        on_flushed: Callable[[Path], None] | None,
+    ) -> tuple[int, Exception | None]:
         observations = [item.observation for item in batch.entries]
         rows = 0
 
@@ -604,12 +626,18 @@ class FieldObservationBuffer:
 
         try:
             write_series_file(batch.path, derive)
+        except _RETRYABLE_FLUSH_ERRORS as exc:
+            self._restore_failed_batch(key, batch)
+            return 0, exc
         except BaseException:
             self._restore_failed_batch(key, batch)
             raise
-        else:
+        try:
+            if on_flushed is not None:
+                on_flushed(batch.path)
+        finally:
             self._complete_batch(key)
-            return rows
+        return rows, None
 
     def _flush_matching(
         self,
@@ -635,15 +663,12 @@ class FieldObservationBuffer:
                 break
             key, batch = claimed
             attempted.add(key)
-            try:
-                rows = self._flush_one(key, batch)
-            except _RETRYABLE_FLUSH_ERRORS as exc:
+            rows, exc = self._flush_one(key, batch, on_flushed)
+            if exc is not None:
                 failures.append((batch.path, exc))
                 continue
             flushed.append(batch.path)
             total_rows += rows
-            if on_flushed is not None:
-                on_flushed(batch.path)
 
         if failures:
             raise FieldSeriesFlushError(tuple(flushed), tuple(failures), total_rows)
