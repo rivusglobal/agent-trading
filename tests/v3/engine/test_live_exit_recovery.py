@@ -1683,6 +1683,17 @@ def test_submit_exit_retry_mints_fresh_client_order_id_and_counts_sent_after_acc
         def get_order_status(self, order_id: str) -> OrderStatusUpdate:
             return OrderStatusUpdate(order_id, "ex-retry", OrderStatus.FILLED, D("6"), D("100"))
 
+        def record_admission_refusal(
+            self,
+            *,
+            order_id: str | None,
+            instrument_id: str,
+            reason: OrderDeclineReason,
+            reduce_only: bool,
+            message: str | None = None,
+        ) -> None:
+            return None
+
     adapter = LiveAdapter(
         cast(ExecutionEngine, _FakeExec()),
         None,

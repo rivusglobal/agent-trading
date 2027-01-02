@@ -71,6 +71,9 @@ from rivus.core.trading.engine.venue.constraints_source import (
 )
 from rivus.core.trading.engine.venue.fee_schedule import VenueFeeSchedule
 from rivus.core.trading.exchange import Fill, Order
+from rivus.core.trading.live.constant import DECLINE_LOG_MAX_INSTRUMENTS
+from rivus.core.trading.live.decline_log_throttle import DeclineLogThrottle
+from rivus.core.trading.live.order_rejection_log import OrderRejectionLog
 
 if TYPE_CHECKING:
     from rivus.core.trading.engine.trading_engine import TradingEngine
@@ -533,6 +536,28 @@ def routes_on_decision_step(adapter: ExecutionAdapter) -> bool:
 _NO_VENUE_CONSTRAINTS = NoVenueConstraints()
 
 
+def _format_decimal_plain(value: Decimal) -> str:
+    """Format a finite Decimal without trailing fractional zeros or exponent notation."""
+    return format(value.normalize(), "f")
+
+
+def format_below_venue_minimum_message(
+    *,
+    quantity: Decimal,
+    minimum: Decimal,
+    price: Optional[Decimal] = None,
+) -> str:
+    """Plain-text refusal describing an order below the venue minimum size."""
+    shares = _format_decimal_plain(abs(quantity))
+    min_shares = _format_decimal_plain(minimum)
+    if price is not None and price.is_finite():
+        return (
+            f"Order of {shares} shares at ${_format_decimal_plain(price)} "
+            f"is below the venue minimum of {min_shares} shares"
+        )
+    return f"Order of {shares} shares is below the venue minimum of {min_shares} shares"
+
+
 @dataclass(frozen=True)
 class SimulatedFillSettings:
     """How :class:`SimulatedAdapter` prices and sizes a fill. With no ``fee_model`` the fee is
@@ -597,6 +622,7 @@ class SimulatedAdapter:
         *,
         venue_constraints: VenueConstraintsSource = _NO_VENUE_CONSTRAINTS,
         fee_rates: Optional[FeeRateSource] = None,
+        order_rejections: Optional[OrderRejectionLog] = None,
     ):
         validate_participation_rate(settings.max_participation_rate)
         self.thin_bar_min_volume = settings.thin_bar_min_volume
@@ -610,6 +636,10 @@ class SimulatedAdapter:
         self._bar_volume_scope_depth: int = 0
         self._price_scale_factor_resolver: Optional[PriceScaleFactorResolver] = None
         self._venue_constraints = venue_constraints
+        self._order_rejections = order_rejections or OrderRejectionLog()
+        self._below_minimum_warnings = DeclineLogThrottle(
+            first_decline_always_logs=False, max_instruments=DECLINE_LOG_MAX_INSTRUMENTS
+        )
         self.fees_maker_bps = settings.fees_maker_bps
         self.fees_taker_bps = settings.fees_taker_bps
         self.slippage_bps = settings.slippage_bps
@@ -715,20 +745,39 @@ class SimulatedAdapter:
         """Fills declined because a binary instrument's bar price was outside [0, 1]."""
         return self._payout_clamper.declined_count
 
-    def _below_minimum(self, instrument_id: str, quantity: Decimal) -> Optional[FillResult]:
+    def _below_minimum(
+        self,
+        instrument_id: str,
+        quantity: Decimal,
+        *,
+        price: Optional[Decimal] = None,
+    ) -> Optional[FillResult]:
         """Decline an order under the venue minimum exactly as the live venue
         does, so a backtest cannot fill a size live would refuse."""
         constraints = self._venue_constraints.constraints_for(instrument_id)
         if constraints is None or abs(quantity) >= constraints.min_size:
+            self._below_minimum_warnings.clear(instrument_id)
             return None
-        logger.warning(
-            "sim_order_below_venue_minimum_declined",
-            extra={
-                "instrument_id": instrument_id,
-                "quantity": str(quantity),
-                "venue_minimum": str(constraints.min_size),
-            },
+        message = format_below_venue_minimum_message(
+            quantity=quantity,
+            minimum=constraints.min_size,
+            price=price,
         )
+        self._order_rejections.record(instrument_id=instrument_id, reason=message)
+        decline = self._below_minimum_warnings.record(
+            instrument_id, OrderDeclineReason.BELOW_VENUE_MINIMUM
+        )
+        if decline.due:
+            logger.warning(
+                "sim_order_below_venue_minimum_declined",
+                extra={
+                    "instrument_id": instrument_id,
+                    "quantity": str(quantity),
+                    "venue_minimum": str(constraints.min_size),
+                    "price": None if price is None else str(price),
+                    "consecutive_declines": decline.count,
+                },
+            )
         return FillResult(
             filled=False,
             fill_proportion=Decimal("0"),
@@ -904,7 +953,7 @@ class SimulatedAdapter:
         """
         instrument_id = request.instrument_id
         quantity = request.quantity
-        below_minimum = self._below_minimum(instrument_id, quantity)
+        below_minimum = self._below_minimum(instrument_id, quantity, price=Decimal(str(bar.open)))
         if below_minimum is not None:
             return below_minimum
         unpriced = self._unpriced(instrument_id)
@@ -999,7 +1048,7 @@ class SimulatedAdapter:
         Bounded by the bar's volume: a thin bar fills partially and the caller re-derives the
         residual next bar.
         """
-        below_minimum = self._below_minimum(instrument_id, quantity)
+        below_minimum = self._below_minimum(instrument_id, quantity, price=Decimal(str(bar.close)))
         if below_minimum is not None:
             return below_minimum
         unpriced = self._unpriced(instrument_id)
@@ -1110,7 +1159,7 @@ class SimulatedAdapter:
         instrument_id = request.instrument_id
         quantity = request.quantity
         limit_price = request.limit_price
-        below_minimum = self._below_minimum(instrument_id, quantity)
+        below_minimum = self._below_minimum(instrument_id, quantity, price=limit_price)
         if below_minimum is not None:
             return below_minimum
         unpriced = self._unpriced(instrument_id)
@@ -1261,7 +1310,11 @@ class SimulatedAdapter:
         instrument_id = request.instrument_id
         quantity = request.quantity
         stop_price = request.stop_price
-        below_minimum = self._below_minimum(instrument_id, quantity)
+        below_minimum = self._below_minimum(
+            instrument_id,
+            quantity,
+            price=request.limit_price if request.limit_price is not None else stop_price,
+        )
         if below_minimum is not None:
             return below_minimum
         unpriced = self._unpriced(instrument_id)
