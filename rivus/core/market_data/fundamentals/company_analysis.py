@@ -807,8 +807,9 @@ def _fmt_day(d: date) -> str:
     return f"{d.day} {_MONTH_SHORT[d.month - 1]} {d.year}"
 
 
-def _fmt_dm(d: date) -> str:
-    return f"{d.day} {_MONTH_NAMES[d.month - 1]}"
+def _fmt_dm(d: date, reference: date) -> str:
+    base = f"{d.day} {_MONTH_NAMES[d.month - 1]}"
+    return f"{base} {d.year}" if d.year != reference.year else base
 
 
 def _fmt_my(d: date, *, short: bool = False) -> str:
@@ -2023,7 +2024,10 @@ def _format_business_copy(
 
 
 def _format_price_copy(
-    latest: SecFundamentalPeriod, p_state: _PriceHeadlineState, ref_today: date
+    latest: SecFundamentalPeriod,
+    p_state: _PriceHeadlineState,
+    ref_today: date,
+    as_of_date: date,
 ) -> tuple[str, str]:
     if (
         p_state.branch is HeadlinePriceBranch.P1_OPEN_DRAWDOWN
@@ -2037,21 +2041,24 @@ def _format_price_copy(
             if (ref_today - fall.peak_date).days < 330
             else _fmt_my(fall.peak_date)
         )
-        hi_lbl = _fmt_dm(fall.peak_date)
-        if hi_near == _fmt_my(fall.peak_date):
-            hi_lbl = f"{hi_lbl} {fall.peak_date.year}"
+        hi_lbl = (
+            f"{fall.peak_date.day} {_fmt_my(fall.peak_date)}"
+            if hi_near == _fmt_my(fall.peak_date)
+            else _fmt_dm(fall.peak_date, as_of_date)
+        )
+        bottom_lbl = _fmt_dm(fall.bottom_date, as_of_date)
         clause = f", and the price is down {_fmt_pct(down, 0)} since {hi_near}"
         if p_state.pe_now is not None and p_state.p1 is not None and p_state.e1 is not None:
             note = (
                 f"The price closed at {_fmt_usd(fall.peak_price)} on {hi_lbl} and had lost "
-                f"{_fmt_pct(abs(fall.depth))} by {_fmt_dm(fall.bottom_date)}; "
+                f"{_fmt_pct(abs(fall.depth))} by {bottom_lbl}; "
                 f"it now stands at {_fmt_num(p_state.pe_now)} times a year’s earnings "
                 f"(price to earnings, P/E), after {_fmt_num(p_state.p1 / p_state.e1)} a year ago."
             )
         else:
             note = (
                 f"The price closed at {_fmt_usd(fall.peak_price)} on {hi_lbl} and had lost "
-                f"{_fmt_pct(abs(fall.depth))} by {_fmt_dm(fall.bottom_date)}. "
+                f"{_fmt_pct(abs(fall.depth))} by {bottom_lbl}. "
                 "With a loss there is no price to earnings ratio."
             )
         return clause, note
@@ -2184,7 +2191,7 @@ def _build_quarterly_band(
 
 
 def _build_headline_and_quarters(
-    company_name: str,
+    subject: tuple[str, date],
     display_periods: Sequence[SecFundamentalPeriod],
     rev_growth_by_end: dict[date, float | None],
     quarter_comparisons: Sequence[_QuarterComparison],
@@ -2192,6 +2199,7 @@ def _build_headline_and_quarters(
         Sequence[DailyClosePoint], Sequence[WeeklyPricePoint], MarkedDrawdown | None, bool
     ],
 ) -> tuple[HeadlineSummary, QuarterlyBandModel | None, float | None, float | None]:
+    company_name, as_of_date = subject
     daily_closes, weekly_points, open_fall, is_rolling = price_inputs
     latest = display_periods[-1] if display_periods else None
     p_state = _select_price_state(latest, daily_closes, weekly_points, open_fall)
@@ -2210,7 +2218,7 @@ def _build_headline_and_quarters(
     head_bus, note_bus = _format_business_copy(
         company_name, display_periods, b_state, ref_today, is_rolling=is_rolling
     )
-    head_px, note_px = _format_price_copy(latest, p_state, ref_today)
+    head_px, note_px = _format_price_copy(latest, p_state, ref_today, as_of_date)
     headline = f"{head_bus}{head_px}"
     note = " ".join(s for s in (note_bus, note_px) if s)
     assert_no_forbidden_language(headline, allowed_names=(company_name,))
@@ -2678,15 +2686,19 @@ def _format_ownership_sentence(
     short: _ShortSummary,
     buys: InsiderBucketSummary | None,
     sells: InsiderBucketSummary | None,
+    *,
+    as_of_date: date,
 ) -> str:
     parts: list[str] = []
     if funds.available and funds.share_of_all is not None and funds.as_of is not None:
         parts.append(
             f"Firms that file form 13F held {_fmt_pct(funds.share_of_all)} of the shares on "
-            f"{_fmt_dm(funds.as_of)} (shares lent out can count twice)"
+            f"{_fmt_dm(funds.as_of, as_of_date)} (shares lent out can count twice)"
         )
     if short.available:
-        short_date_suffix = f" on {_fmt_dm(short.as_of)}" if short.as_of is not None else ""
+        short_date_suffix = (
+            f" on {_fmt_dm(short.as_of, as_of_date)}" if short.as_of is not None else ""
+        )
         if short.share_of_all is not None:
             parts.append(f"{_fmt_pct(short.share_of_all)} were sold short{short_date_suffix}")
         elif (short_shares := _non_negative(short.shares)) is not None:
@@ -2777,7 +2789,7 @@ def _build_ownership(
             MissingSourceNotice(ownership.short_interest_source, short.unavailable_reason)
         )
 
-    summary_text = _format_ownership_sentence(funds, short, buys, sells)
+    summary_text = _format_ownership_sentence(funds, short, buys, sells, as_of_date=cutoff.date())
     return (
         OwnershipSummary(
             insiders_available=ins_ok,
@@ -4159,7 +4171,7 @@ def build_company_analysis(inp: CompanyAnalysisInput) -> CompanyAnalysisReport:
         (display_periods, annual, ttm), (weekly_points, daily), is_rolling=is_rolling, kind=kind
     )
     headline, quarterly_band, y1, y5 = _build_headline_and_quarters(
-        inp.company_name,
+        (inp.company_name, cutoff.date()),
         display_periods,
         rev_growth_by_end,
         _build_quarter_comparisons(quarterly),

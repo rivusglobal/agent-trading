@@ -34,6 +34,7 @@ from rivus.core.market_data.fundamentals.company_analysis import (
     HeadlineBusinessBranch,
     HeadlinePriceBranch,
     Institutional13fObservation,
+    MarkedDrawdown,
     MissingSourceNotice,
     OwnershipInputs,
     OwnershipSummary,
@@ -44,8 +45,11 @@ from rivus.core.market_data.fundamentals.company_analysis import (
     ShortInterestObservation,
     _build_owners_and_history_areas,
     _cover_shares_at,
+    _fmt_dm,
     _format_ownership_sentence,
+    _format_price_copy,
     _Funds13fSummary,
+    _PriceHeadlineState,
     _ShortSummary,
     assert_no_forbidden_language,
     build_company_analysis,
@@ -1382,7 +1386,7 @@ def test_short_interest_shares_render_without_percentage_when_ratio_unavailable(
     empty_funds = _Funds13fSummary(False, None, None, None, None, None, None, "Not enough data")
     missing_shares_short = _ShortSummary(True, None, None, date(2026, 12, 15), None, None, (), None)
     assert "Not enough stored ownership data" in _format_ownership_sentence(
-        empty_funds, missing_shares_short, None, None
+        empty_funds, missing_shares_short, None, None, as_of_date=DEFAULT_AS_OF.date()
     )
     missing_shares_summary = OwnershipSummary(
         False,
@@ -1466,3 +1470,119 @@ def test_initial_missing_sources_deduplicates_sec_fundamentals_and_avoids_cutoff
     assert len(default_sec) == 1
     assert "cutoff" not in default_sec[0].reason.lower()
     assert "requested date" in default_sec[0].reason.lower()
+
+
+def test_fmt_dm_includes_year_only_across_calendar_year_boundary() -> None:
+    assert _fmt_dm(date(2026, 9, 30), date(2026, 12, 30)) == "30 September"
+    assert _fmt_dm(date(2026, 9, 30), date(2027, 1, 2)) == "30 September 2026"
+    assert _fmt_dm(date(2026, 12, 24), date(2027, 1, 2)) == "24 December 2026"
+    assert _fmt_dm(date(2027, 1, 5), date(2026, 12, 30)) == "5 January 2027"
+
+
+def test_ownership_summary_qualifies_past_year_dates_as_of_next_year() -> None:
+    apple_inp = _make_apple_fixture()
+
+    same_year = build_company_analysis(
+        replace(apple_inp, as_of=datetime(2026, 12, 30, 23, 59, tzinfo=UTC))
+    )
+    _assert_clean_report_invariants(same_year)
+    assert "on 30 September (shares lent out can count twice)" in same_year.owners.summary_text
+    assert "on 15 December;" not in same_year.owners.summary_text
+    assert "on 15 December." in same_year.owners.summary_text
+    assert "2026" not in same_year.owners.summary_text
+
+    next_year = build_company_analysis(
+        replace(apple_inp, as_of=datetime(2027, 1, 2, 23, 59, tzinfo=UTC))
+    )
+    _assert_clean_report_invariants(next_year)
+    assert "on 30 September 2026 (shares lent out can count twice)" in next_year.owners.summary_text
+    assert "on 15 December 2026." in next_year.owners.summary_text
+
+
+def test_headline_drawdown_note_qualifies_past_year_dates_across_year_boundary() -> None:
+    apple_inp = _make_apple_fixture()
+    latest = apple_inp.bundle.periods[-1]
+    spanning_fall = MarkedDrawdown(
+        peak_date=date(2026, 12, 10),
+        peak_price=280.0,
+        bottom_date=date(2027, 1, 5),
+        bottom_price=210.0,
+        depth=-0.25,
+        recovered_date=None,
+    )
+    p_state_pe = _PriceHeadlineState(
+        branch=HeadlinePriceBranch.P1_OPEN_DRAWDOWN,
+        latest_price=215.0,
+        price_date=date(2027, 1, 10),
+        p1=200.0,
+        e1=6.5,
+        p5=None,
+        e5=None,
+        y1=None,
+        y5=None,
+        pe_now=31.0,
+        open_fall=spanning_fall,
+    )
+    _, note_pe = _format_price_copy(latest, p_state_pe, date(2027, 1, 10), date(2027, 1, 10))
+    assert "on 10 December 2026 and had lost" in note_pe
+    assert "by 5 January;" in note_pe
+
+    both_2026_fall = MarkedDrawdown(
+        peak_date=date(2026, 12, 10),
+        peak_price=280.0,
+        bottom_date=date(2026, 12, 24),
+        bottom_price=210.0,
+        depth=-0.25,
+        recovered_date=None,
+    )
+    p_state_loss = _PriceHeadlineState(
+        branch=HeadlinePriceBranch.P1_OPEN_DRAWDOWN,
+        latest_price=215.0,
+        price_date=date(2026, 12, 31),
+        p1=None,
+        e1=None,
+        p5=None,
+        e5=None,
+        y1=None,
+        y5=None,
+        pe_now=None,
+        open_fall=both_2026_fall,
+    )
+    _, note_loss = _format_price_copy(latest, p_state_loss, date(2026, 12, 31), date(2027, 1, 2))
+    assert "on 10 December 2026 and had lost" in note_loss
+    assert "by 24 December 2026." in note_loss
+
+    same_year_old_peak = MarkedDrawdown(
+        peak_date=date(2026, 1, 10),
+        peak_price=280.0,
+        bottom_date=date(2026, 12, 15),
+        bottom_price=210.0,
+        depth=-0.25,
+        recovered_date=None,
+    )
+    p_state_old = replace(p_state_loss, price_date=date(2026, 12, 30), open_fall=same_year_old_peak)
+    _, note_old = _format_price_copy(latest, p_state_old, date(2026, 12, 30), date(2026, 12, 30))
+    assert "on 10 January 2026 and had lost" in note_old
+    assert "2026 2026" not in note_old
+    assert "by 15 December." in note_old
+
+    def _drawdown_close(day: date) -> float:
+        if day < date(2026, 12, 1):
+            return 250.0
+        if day == date(2026, 12, 10):
+            return 300.0
+        if day < date(2026, 12, 24):
+            return 260.0
+        return 210.0
+
+    report = build_company_analysis(
+        replace(
+            apple_inp,
+            as_of=datetime(2027, 1, 2, 23, 59, tzinfo=UTC),
+            daily_closes=_daily_series(date(2025, 1, 2), date(2026, 12, 31), _drawdown_close),
+        )
+    )
+    _assert_clean_report_invariants(report)
+    assert report.headline.price_branch is HeadlinePriceBranch.P1_OPEN_DRAWDOWN
+    assert "on 10 December 2026 and had lost" in report.headline.note
+    assert "by 24 December 2026" in report.headline.note
