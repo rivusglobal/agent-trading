@@ -139,7 +139,7 @@ def bar_dispatch_clock_closed_through(
     siblings. Callers should pass UTC-aware ``now`` to stay consistent with
     ``BarBuilder.seal_through``.
     """
-    if now.tzinfo is None:
+    if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError(f"clock timestamp must be timezone-aware, got naive {now!r}")
     hold: int | float = 0 if producer is None else producer.max_sealing_delay_seconds
     if isinstance(hold, bool) or not isinstance(hold, (int, float)) or not math.isfinite(hold):

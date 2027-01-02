@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from typing import cast
 from zoneinfo import ZoneInfo
@@ -287,6 +287,22 @@ def test_bar_dispatch_clock_closed_through_normalizes_non_utc_dst_instant() -> N
 
     with pytest.raises(ValueError, match="timezone-aware"):
         bar_dispatch_clock_closed_through(datetime(2026, 11, 1, 1, 0), producer)
+
+
+def test_bar_dispatch_clock_closed_through_rejects_tzinfo_with_none_utcoffset() -> None:
+    class _NullOffsetTz(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def dst(self, dt: datetime | None) -> timedelta | None:
+            return None
+
+        def tzname(self, dt: datetime | None) -> str | None:
+            return None
+
+    ambiguous_now = datetime(2026, 11, 1, 12, 0, tzinfo=_NullOffsetTz())
+    with pytest.raises(ValueError, match="timezone-aware"):
+        bar_dispatch_clock_closed_through(ambiguous_now, None)
 
 
 def test_late_bar_after_clock_close_is_rejected_without_corrupting_release() -> None:
