@@ -621,3 +621,79 @@ def test_okx_candle_source_exhausts_transient_body_code_and_fails_fast_on_non_tr
             perm_source.fetch("BTC-USDT-SWAP", start, end, "1h")
         assert perm_sleeps == []
         assert perm_source.requests_used == 1
+
+
+@pytest.mark.parametrize(
+    "drop_slice",
+    [
+        "all_missing",
+        "only_last_hour",
+        "first_720_hours",
+    ],
+)
+def test_fill_missing_31_day_month_writes_all_744_hours_including_2300_utc(
+    drop_slice: str,
+) -> None:
+    may_start = datetime(2021, 5, 1, 0, tzinfo=timezone.utc)
+    june_start = datetime(2021, 6, 1, 0, tzinfo=timezone.utc)
+    grid = pd.date_range(may_start, june_start - timedelta(hours=1), freq="h")
+    assert len(grid) == 744
+
+    def _may_okx(_url: str, params: dict[str, str]) -> tuple[int, Any]:
+        assert params["bar"] == "1H"
+        assert int(params["limit"]) <= 100
+        after_ms = int(params["after"])
+        ts = june_start
+        rows: list[list[str]] = []
+        while len(rows) < int(params["limit"]) and ts >= may_start - timedelta(hours=2):
+            ms = int(ts.timestamp() * 1000)
+            if ms < after_ms:
+                rows.append([str(ms), "10", "12", "9", "11", "500", "5", "55", "1"])
+            ts -= timedelta(hours=1)
+        return 200, {"code": "0", "data": rows}
+
+    store = _Store()
+    key = shard_key(_INSTRUMENT, "1h", "202105")
+    if drop_slice == "only_last_hour":
+        stored = _stored(grid[:-1], 500.0)
+        store.blobs[key] = _dedup_shard_frame_to_feather_bytes(stored.copy(), _INSTRUMENT, 0)
+        expected_added = 1
+    elif drop_slice == "first_720_hours":
+        stored = _stored(grid[720:], 500.0)
+        store.blobs[key] = _dedup_shard_frame_to_feather_bytes(stored.copy(), _INSTRUMENT, 0)
+        expected_added = 720
+    else:
+        expected_added = 744
+
+    request = RangeBackfillRequest(
+        "okx",
+        (_INSTRUMENT,),
+        "1h",
+        may_start,
+        june_start,
+        Mode.FILL_MISSING,
+        False,
+        max_requests=20,
+    )
+    source = OkxHttpCandleSource(
+        http_get=_may_okx, sleep=lambda _: None, monotonic=lambda: 0.0, max_requests=20
+    )
+    ports = RunPorts(
+        source=source,
+        backend=cast(StorageBackend, store),
+        claim=lambda *_: contextlib.nullcontext(True),
+        clock=lambda: _NOW,
+    )
+
+    manifest = run(request, run_id="may-31-full", ports=ports)
+
+    assert manifest.exit_code == 0
+    assert [(m.status, m.rows_added, m.holes_after) for m in manifest.months] == [
+        (MonthStatus.WRITTEN, expected_added, 0)
+    ]
+    after = pd.read_feather(io.BytesIO(store.blobs[key]))
+    assert list(after["timestamp"]) == list(grid)
+    assert after["timestamp"].iloc[0] == pd.Timestamp(may_start)
+    assert after["timestamp"].iloc[-1] == pd.Timestamp(
+        datetime(2021, 5, 31, 23, tzinfo=timezone.utc)
+    )
