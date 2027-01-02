@@ -308,6 +308,8 @@ class PendingOrderQueue:
         # checkpointed: after a restart every processed bar is newer than the restored order.
         self._placed: Dict[str, Tuple[datetime, PendingOrder]] = {}
         self._superseded: Dict[str, List[Tuple[datetime, PendingOrder]]] = {}
+        # order id -> (bar end timestamp, whether placement fell strictly inside that bar).
+        self._market_bar_partial: Dict[str, Tuple[datetime, bool]] = {}
         # FULLY_COLLATERALIZED books (PreTradeLimits): a simulated fill that would
         # drive cash negative is refused here, the only place cash is mutated.
         self._reject_overdrawing_fills = reject_overdrawing_fills
@@ -743,11 +745,15 @@ class PendingOrderQueue:
                     run.expired_ids.add(pending.order_id)
                     self._count_skipped(pending)
                     self._count_expired(pending)
+                    self._log_order_expired(
+                        pending, reason="expires_at", expires_at=resting.expires_at
+                    )
                     continue
 
                 if run.turn is not None:
                     offered.add(pending.order_id)
                 if resting is pending:
+                    self._note_market_bar(pending, bar, timestamp)
                     self._fill_on_bar(pending, run)
                 else:
                     self._fill_superseded(pending, resting, run)
@@ -1551,17 +1557,8 @@ class PendingOrderQueue:
         if self.market_fill_gate is not None:
             gate_reason = self.market_fill_gate(fillable, run.bar)
             if gate_reason is not None:
-                self.market_order_retries += 1
                 run.remaining.append(pending)
-                logger.warning(
-                    "market_order_gated_kept_for_retry",
-                    extra={
-                        "order_id": pending.order_id,
-                        "instrument_id": pending.instrument_id,
-                        "quantity": str(pending.quantity),
-                        "reason": gate_reason,
-                    },
-                )
+                self._log_gated_market_order(pending, run.bar, gate_reason)
                 return
         tradable = self._tradable(pending.instrument_id, fillable.quantity, run)
         if tradable == 0:
@@ -1674,6 +1671,10 @@ class PendingOrderQueue:
             run.released.append(pending)
             run.expired_ids.add(pending.order_id)
             self._count_expired(pending)
+            self._log_order_expired(
+                pending,
+                reason="exhausted" if result.declined is None else result.declined.value,
+            )
             return
         if self._release_lapsed_entry(pending, result, closing, run):
             return
@@ -1687,19 +1688,31 @@ class PendingOrderQueue:
         # Not filled: retry next bar until tick() or expires_at releases it (ttl_bars>0 ->
         # released, never force-closed; ttl_bars=0 -> GTC venues).
         # A fresh signal supersedes this via cancel_for_instrument.
-        self.market_order_retries += 1
         run.remaining.append(_less_done_before(pending, result))
         if live_close:
             self._send_cleared_stops_again(run)
-        logger.warning(
-            "market_order_unfilled_kept_for_retry",
-            extra={
-                "order_id": pending.order_id,
-                "instrument_id": pending.instrument_id,
-                "quantity": str(pending.quantity),
-                "bars_elapsed": pending.bars_elapsed,
-            },
-        )
+        if self._will_expire_on_tick(pending, run.bar):
+            logger.info(
+                "market_order_unfilled_at_ttl_limit",
+                extra={
+                    "order_id": pending.order_id,
+                    "instrument_id": pending.instrument_id,
+                    "quantity": str(pending.quantity),
+                    "bars_elapsed": pending.bars_elapsed,
+                    "ttl_bars": pending.ttl_bars,
+                },
+            )
+        else:
+            self.market_order_retries += 1
+            logger.warning(
+                "market_order_unfilled_kept_for_retry",
+                extra={
+                    "order_id": pending.order_id,
+                    "instrument_id": pending.instrument_id,
+                    "quantity": str(pending.quantity),
+                    "bars_elapsed": pending.bars_elapsed,
+                },
+            )
 
     def _send_cleared_stops_again(self, run: _FillPass) -> None:
         """A live market exit ends the waiting limits first, also a stop-limit that this pass
@@ -2251,6 +2264,91 @@ class PendingOrderQueue:
         placed = self._placed.get(order.order_id)
         return placed is not None and price_end <= placed[0]
 
+    def _note_market_bar(self, pending: PendingOrder, bar: Bar, timestamp: datetime) -> None:
+        if pending.order_type is SignalOrderType.MARKET:
+            self._market_bar_partial[pending.order_id] = (
+                timestamp,
+                self._is_bar_partial_for(pending, bar),
+            )
+
+    def _log_gated_market_order(self, pending: PendingOrder, bar: Bar, gate_reason: str) -> None:
+        if self._will_expire_on_tick(pending, bar):
+            logger.info(
+                "market_order_gated_at_ttl_limit",
+                extra={
+                    "order_id": pending.order_id,
+                    "instrument_id": pending.instrument_id,
+                    "quantity": str(pending.quantity),
+                    "reason": gate_reason,
+                    "bars_elapsed": pending.bars_elapsed,
+                    "ttl_bars": pending.ttl_bars,
+                },
+            )
+            return
+        self.market_order_retries += 1
+        logger.warning(
+            "market_order_gated_kept_for_retry",
+            extra={
+                "order_id": pending.order_id,
+                "instrument_id": pending.instrument_id,
+                "quantity": str(pending.quantity),
+                "reason": gate_reason,
+            },
+        )
+
+    def _is_bar_partial_for(self, order: PendingOrder, bar: Bar) -> bool:
+        if order.order_type is not SignalOrderType.MARKET:
+            return False
+        placed = self._placed.get(order.order_id)
+        return placed is not None and bar.timestamp < placed[0] < bar.end_ts
+
+    def _is_partial_placement_bar(self, order: PendingOrder, at: Optional[datetime]) -> bool:
+        if order.order_type is not SignalOrderType.MARKET:
+            return False
+        recorded = self._market_bar_partial.pop(order.order_id, None)
+        if recorded is not None and (at is None or recorded[0] == at):
+            return recorded[1]
+        placed = self._placed.get(order.order_id)
+        return (
+            at is not None
+            and placed is not None
+            and self.primary_bar_delta is not None
+            and at - self.primary_bar_delta < placed[0] < at
+        )
+
+    def _will_expire_on_tick(self, order: PendingOrder, bar: Bar) -> bool:
+        if (
+            order.ttl_bars is None
+            or order.ttl_bars == 0
+            or self.open_exits.sends(order)
+            or order.order_id in self._never_offered
+            or order.order_id in self._unanswered_stops
+            or self._is_bar_partial_for(order, bar)
+        ):
+            return False
+        return order.bars_elapsed + 1 >= order.ttl_bars
+
+    def _log_order_expired(
+        self,
+        order: PendingOrder,
+        *,
+        reason: str,
+        expires_at: Optional[datetime] = None,
+    ) -> None:
+        extra: Dict[str, object] = {
+            "order_id": order.order_id,
+            "instrument_id": order.instrument_id,
+            "order_type": order.order_type.value,
+            "quantity": str(order.quantity),
+            "limit_price": None if order.limit_price is None else str(order.limit_price),
+            "ttl_bars": order.ttl_bars,
+            "bars_elapsed": order.bars_elapsed,
+            "reason": reason,
+        }
+        if expires_at is not None:
+            extra["expires_at"] = expires_at.isoformat()
+        logger.warning("pending_order_expired", extra=extra)
+
     def tick(
         self, instrument_id: Optional[str] = None, at: Optional[datetime] = None
     ) -> QueueDisposition:
@@ -2275,6 +2373,7 @@ class PendingOrderQueue:
                 self.open_exits.sends(order)
                 or order.order_id in self._never_offered
                 or order.order_id in self._unanswered_stops
+                or self._is_partial_placement_bar(order, at)
             ):
                 remaining.append(order)
                 continue
@@ -2286,22 +2385,19 @@ class PendingOrderQueue:
                     self.skipped_limit_orders += 1
                 elif order.order_type == SignalOrderType.STOP:
                     self.skipped_stop_orders += 1
-                logger.debug(
-                    "PendingOrder expired via tick: id=%s inst=%s type=%s "
-                    "qty=%s price=%s ttl_bars=%s bars_elapsed=%s",
-                    order.order_id,
-                    order.instrument_id,
-                    order.order_type.value,
-                    order.quantity,
-                    order.limit_price,
-                    order.ttl_bars,
-                    order.bars_elapsed,
-                )
+                self._log_order_expired(order, reason="ttl_exhausted")
             else:
                 remaining.append(order)
 
         self._orders = remaining
-        self._never_offered &= {order.order_id for order in remaining}
+        retained_ids = {order.order_id for order in remaining}
+        self._never_offered &= retained_ids
+        if self._market_bar_partial:
+            self._market_bar_partial = {
+                order_id: entry
+                for order_id, entry in self._market_bar_partial.items()
+                if order_id in retained_ids
+            }
         if expired or self._orders:
             self._rebuild_order_index()
         return QueueDisposition(filled=[], released=expired, retained=remaining)

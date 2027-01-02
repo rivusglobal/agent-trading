@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
@@ -13,7 +14,11 @@ from rivus.core.contracts.portfolio import Portfolio, Position
 from rivus.core.contracts.signal import Signal, SignalOrderType, SignalType
 from rivus.core.contracts.types import OrderDeclineReason
 from rivus.core.market_data.bars.bar_builder import Bar, Frequency
-from rivus.core.trading.engine.execution.adapter import SimulatedAdapter, SimulatedFillSettings
+from rivus.core.trading.engine.execution.adapter import (
+    FillResult,
+    SimulatedAdapter,
+    SimulatedFillSettings,
+)
 from rivus.core.trading.engine.fill.types import FillVolumeBasis
 from rivus.core.trading.engine.market.exchange_event import ExchangeEventKind
 from rivus.core.trading.engine.orders.pending_order_queue import PendingOrderQueue
@@ -173,8 +178,26 @@ def test_order_after_all_trades_stays_pending_until_post_order_trade_or_ttl() ->
     queue_exp.add(_market_order("m-exp", bar1_start, Decimal("10"), ttl_bars=1), placed_at)
     unfilled = queue_exp.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio())
     assert unfilled.filled == []
-    expired = queue_exp.tick(_INST, at=bar1.end_ts)
+    assert queue_exp.tick(_INST, at=bar1.end_ts).released == []
+    assert queue_exp.orders[0].bars_elapsed == 0
+
+    bar2_quiet = Bar(
+        instrument_id=_INST,
+        timestamp=bar2_start,
+        frequency=Frequency.M_1,
+        open=0.62,
+        high=0.62,
+        low=0.62,
+        close=0.62,
+        volume=0.0,
+        trade_count=0,
+        is_sealed=True,
+    )
+    queue_exp.bar_trades_source = lambda _b: ()
+    assert queue_exp.try_fill_all(bar2_quiet, bar2_quiet.end_ts, adapter, _portfolio()).filled == []
+    expired = queue_exp.tick(_INST, at=bar2_quiet.end_ts)
     assert [o.order_id for o in expired.released] == ["m-exp"]
+    assert expired.released[0].bars_elapsed == 1
 
 
 def test_order_placed_at_exact_trade_timestamp_is_eligible() -> None:
@@ -630,3 +653,485 @@ def test_pre_bar_stray_trade_excluded_when_placed_before_bar_start() -> None:
         and e.trade is not None
     ]
     assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.70"), Decimal("50"))]
+
+
+def _quiet_bar(start: datetime, frequency: Frequency, price: float = 0.60) -> Bar:
+    return Bar(
+        instrument_id=_INST,
+        timestamp=start,
+        frequency=frequency,
+        open=price,
+        high=price,
+        low=price,
+        close=price,
+        volume=0.0,
+        trade_count=0,
+        is_sealed=True,
+    )
+
+
+def _exchange_with_clock(
+    placed_at: datetime,
+    bar_delta: timedelta,
+    trades_by_start: dict[datetime, tuple[BarTrade, ...]] | None = None,
+) -> SimulationExchange:
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    exchange = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+        placement_clock=lambda: placed_at,
+    )
+    exchange._queue.primary_bar_delta = bar_delta
+    exchange.bind(lambda: adapter, lambda: _portfolio())
+    if trades_by_start is not None:
+        exchange.set_bar_trades_source(lambda b: trades_by_start.get(b.timestamp, ()))
+    return exchange
+
+
+def test_mid_bar_1m_quiet_remainder_fills_in_next_full_minute(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bar1_start = _T0
+    placed_at = _T0 + timedelta(seconds=30)
+    bar2_start = _T0 + timedelta(minutes=1)
+    bar1 = _quiet_bar(bar1_start, Frequency.M_1)
+    bar2_trades = (BarTrade(bar2_start + timedelta(seconds=12), Decimal("0.63"), Decimal("25")),)
+    bar2 = _bar(bar2_start, Frequency.M_1, bar2_trades)
+
+    exchange = _exchange_with_clock(
+        placed_at, timedelta(minutes=1), {bar1_start: (), bar2_start: bar2_trades}
+    )
+    exchange.submit(
+        SubmitOrder(
+            order_id="mid-fill",
+            signal=_signal("mid-fill", bar1_start, Decimal("15")),
+            instrument_id=_INST,
+            quantity=Decimal("15"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=bar1_start,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    assert exchange.open_orders()[0].expires_at == _T0 + timedelta(minutes=2)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert exchange.expire_due(bar1.end_ts) == []
+        assert exchange.on_bar(bar1, bar1.end_ts) == []
+        assert exchange.tick(_INST, bar1.end_ts) == []
+    assert len(exchange.open_orders()) == 1
+    assert exchange.open_orders()[0].bars_elapsed == 0
+    assert any(r.getMessage() == "market_order_unfilled_kept_for_retry" for r in caplog.records)
+
+    assert exchange.expire_due(bar2.end_ts) == []
+    events = exchange.on_bar(bar2, bar2.end_ts)
+    fills = [e.trade for e in events if e.kind is ExchangeEventKind.FILL and e.trade is not None]
+    assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.63"), Decimal("15"))]
+    assert exchange.open_orders() == ()
+
+
+def test_mid_bar_1m_quiet_remainder_and_next_bar_lapse_honestly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bar1_start = _T0
+    placed_at = _T0 + timedelta(seconds=30)
+    bar2_start = _T0 + timedelta(minutes=1)
+    bar1 = _quiet_bar(bar1_start, Frequency.M_1)
+    bar2 = _quiet_bar(bar2_start, Frequency.M_1)
+
+    exchange = _exchange_with_clock(
+        placed_at, timedelta(minutes=1), {bar1_start: (), bar2_start: ()}
+    )
+    exchange.submit(
+        SubmitOrder(
+            order_id="mid-lapse",
+            signal=_signal("mid-lapse", bar1_start, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=bar1_start,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    assert exchange.open_orders()[0].expires_at == _T0 + timedelta(minutes=2)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert exchange.expire_due(bar1.end_ts) == []
+        assert exchange.on_bar(bar1, bar1.end_ts) == []
+        assert exchange.tick(_INST, bar1.end_ts) == []
+    retry_logs = [r for r in caplog.records if "kept_for_retry" in r.getMessage()]
+    assert len(retry_logs) == 1
+    assert retry_logs[0].getMessage() == "market_order_unfilled_kept_for_retry"
+    assert exchange.open_orders()[0].bars_elapsed == 0
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert exchange.expire_due(bar2.end_ts) == []
+        assert exchange.on_bar(bar2, bar2.end_ts) == []
+        expired = exchange.tick(_INST, bar2.end_ts)
+    assert [(e.kind, e.order_id, e.order.bars_elapsed) for e in expired] == [
+        (ExchangeEventKind.EXPIRED, "mid-lapse", 1)
+    ]
+    assert exchange.order_lifecycle.expired == 1
+    assert not any("kept_for_retry" in r.getMessage() for r in caplog.records)
+    expiry_logs = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and r.getMessage() == "pending_order_expired"
+    ]
+    assert len(expiry_logs) == 1
+    assert expiry_logs[0].order_id == "mid-lapse"
+    assert expiry_logs[0].bars_elapsed == 1
+    assert expiry_logs[0].ttl_bars == 1
+    assert expiry_logs[0].reason == "ttl_exhausted"
+
+
+def test_bar_open_placement_keeps_exact_one_bar_ttl_and_logs_expiry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bar1 = _quiet_bar(_T0, Frequency.M_1)
+    exchange = _exchange_with_clock(_T0, timedelta(minutes=1), {_T0: ()})
+    exchange.submit(
+        SubmitOrder(
+            order_id="open-1",
+            signal=_signal("open-1", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    assert exchange.open_orders()[0].expires_at == _T0 + timedelta(minutes=1)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert exchange.expire_due(bar1.end_ts) == []
+        assert exchange.on_bar(bar1, bar1.end_ts) == []
+        expired = exchange.tick(_INST, bar1.end_ts)
+    assert [(e.kind, e.order_id, e.order.bars_elapsed) for e in expired] == [
+        (ExchangeEventKind.EXPIRED, "open-1", 1)
+    ]
+    assert not any("kept_for_retry" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.levelno == logging.WARNING and r.getMessage() == "pending_order_expired"
+        for r in caplog.records
+    )
+
+
+def test_mid_bar_multi_bar_ttl_gets_remainder_plus_two_full_bars(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    placed_at = _T0 + timedelta(seconds=30)
+    bar1 = _quiet_bar(_T0, Frequency.M_1)
+    bar2 = _quiet_bar(_T0 + timedelta(minutes=1), Frequency.M_1)
+    bar3 = _quiet_bar(_T0 + timedelta(minutes=2), Frequency.M_1)
+    exchange = _exchange_with_clock(
+        placed_at,
+        timedelta(minutes=1),
+        {bar1.timestamp: (), bar2.timestamp: (), bar3.timestamp: ()},
+    )
+    exchange.submit(
+        SubmitOrder(
+            order_id="mid-ttl2",
+            signal=_signal("mid-ttl2", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=2,
+            fill_timeout_duration=timedelta(minutes=2),
+        )
+    )
+    assert exchange.open_orders()[0].expires_at == _T0 + timedelta(minutes=3)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        exchange.on_bar(bar1, bar1.end_ts)
+        assert exchange.tick(_INST, bar1.end_ts) == []
+        assert exchange.open_orders()[0].bars_elapsed == 0
+        assert exchange.on_bar(bar2, bar2.end_ts) == []
+        assert exchange.tick(_INST, bar2.end_ts) == []
+        assert exchange.open_orders()[0].bars_elapsed == 1
+    assert (
+        sum(1 for r in caplog.records if r.getMessage() == "market_order_unfilled_kept_for_retry")
+        == 2
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert exchange.expire_due(bar3.end_ts) == []
+        assert exchange.on_bar(bar3, bar3.end_ts) == []
+        expired = exchange.tick(_INST, bar3.end_ts)
+    assert [(e.kind, e.order_id, e.order.bars_elapsed) for e in expired] == [
+        (ExchangeEventKind.EXPIRED, "mid-ttl2", 2)
+    ]
+    assert not any("kept_for_retry" in r.getMessage() for r in caplog.records)
+
+
+def test_hourly_mid_bar_placement_fills_same_hour_or_gets_full_next_hour() -> None:
+    placed_at = _T0 + timedelta(seconds=5)
+    h1_trades = (
+        BarTrade(_T0 + timedelta(seconds=2), Decimal("0.50"), Decimal("50")),
+        BarTrade(_T0 + timedelta(seconds=10), Decimal("0.54"), Decimal("20")),
+    )
+    h1_fill_bar = _bar(_T0, Frequency.H_1, h1_trades)
+    ex_fill = _exchange_with_clock(placed_at, timedelta(hours=1), {_T0: h1_trades})
+    ex_fill.submit(
+        SubmitOrder(
+            order_id="h-fill",
+            signal=_signal("h-fill", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(hours=1),
+        )
+    )
+    assert ex_fill.open_orders()[0].expires_at == _T0 + timedelta(hours=2)
+    events = ex_fill.on_bar(h1_fill_bar, h1_fill_bar.end_ts)
+    fills = [e.trade for e in events if e.kind is ExchangeEventKind.FILL and e.trade is not None]
+    assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.54"), Decimal("10"))]
+
+    h1_quiet = _quiet_bar(_T0, Frequency.H_1)
+    h2_start = _T0 + timedelta(hours=1)
+    h2_trades = (BarTrade(h2_start + timedelta(minutes=5), Decimal("0.58"), Decimal("20")),)
+    h2_bar = _bar(h2_start, Frequency.H_1, h2_trades)
+    ex_wait = _exchange_with_clock(placed_at, timedelta(hours=1), {_T0: (), h2_start: h2_trades})
+    ex_wait.submit(
+        SubmitOrder(
+            order_id="h-wait",
+            signal=_signal("h-wait", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(hours=1),
+        )
+    )
+    assert ex_wait.open_orders()[0].expires_at == _T0 + timedelta(hours=2)
+    assert ex_wait.on_bar(h1_quiet, h1_quiet.end_ts) == []
+    assert ex_wait.tick(_INST, h1_quiet.end_ts) == []
+    assert ex_wait.open_orders()[0].bars_elapsed == 0
+    assert ex_wait.expire_due(h2_bar.end_ts) == []
+    events2 = ex_wait.on_bar(h2_bar, h2_bar.end_ts)
+    fills2 = [e.trade for e in events2 if e.kind is ExchangeEventKind.FILL and e.trade is not None]
+    assert [(f.price, f.quantity) for f in fills2] == [(Decimal("0.58"), Decimal("10"))]
+
+
+def test_ohlcv_only_backtest_valid_for_and_limit_stop_regressions() -> None:
+    placed_at = _T0 + timedelta(seconds=30)
+    bar1 = _quiet_bar(_T0, Frequency.M_1)
+    bar2 = _bar(
+        _T0 + timedelta(minutes=1),
+        Frequency.M_1,
+        (BarTrade(_T0 + timedelta(minutes=1, seconds=5), Decimal("0.60"), Decimal("20")),),
+    )
+
+    # OHLCV-only mid-bar quiet remainder stays alive for next full bar.
+    ex_ohlcv = _exchange_with_clock(placed_at, timedelta(minutes=1), trades_by_start=None)
+    ex_ohlcv.submit(
+        SubmitOrder(
+            order_id="ohlcv-mid",
+            signal=_signal("ohlcv-mid", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    assert ex_ohlcv.on_bar(bar1, bar1.end_ts) == []
+    assert ex_ohlcv.tick(_INST, bar1.end_ts) == []
+    assert ex_ohlcv.open_orders()[0].bars_elapsed == 0
+    fills = [e.trade for e in ex_ohlcv.on_bar(bar2, bar2.end_ts) if e.trade is not None]
+    assert [(f.price, f.quantity) for f in fills] == [(Decimal("0.60"), Decimal("10"))]
+
+    # Backtest (placed_at=None) keeps exact 1-bar TTL without an extra bar.
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+    bt_ex = SimulationExchange(
+        default_limit_ttl=4,
+        reject_overdrawing_fills=True,
+        partial_remainder=PartialRemainderPolicy.DROP,
+    )
+    bt_ex._queue.primary_bar_delta = timedelta(minutes=1)
+    bt_ex.bind(lambda: adapter, lambda: _portfolio())
+    bt_ex.submit(
+        SubmitOrder(
+            order_id="bt-exact",
+            signal=_signal("bt-exact", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    assert bt_ex.open_orders()[0].expires_at == _T0 + timedelta(minutes=1)
+    assert bt_ex.on_bar(bar1, bar1.end_ts) == []
+    assert [e.order_id for e in bt_ex.tick(_INST, bar1.end_ts)] == ["bt-exact"]
+
+    # Explicit valid_for: shorter wins, longer is capped by partial-bar-adjusted fill timeout.
+    ex_vf = _exchange_with_clock(placed_at, timedelta(minutes=1), trades_by_start=None)
+    ex_vf.submit(
+        SubmitOrder(
+            order_id="vf-short",
+            signal=_signal("vf-short", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            expires_at=_T0 + timedelta(seconds=45),
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    ex_vf.submit(
+        SubmitOrder(
+            order_id="vf-long",
+            signal=_signal("vf-long", _T0, Decimal("10")),
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.MARKET,
+            stop_price=None,
+            limit_price=None,
+            created_bar_end=_T0,
+            ttl_bars=1,
+            expires_at=_T0 + timedelta(minutes=5),
+            fill_timeout_duration=timedelta(minutes=1),
+        )
+    )
+    by_id = {o.order_id: o for o in ex_vf.open_orders()}
+    assert by_id["vf-short"].expires_at == _T0 + timedelta(seconds=45)
+    assert by_id["vf-long"].expires_at == _T0 + timedelta(minutes=2)
+
+    # LIMIT and STOP orders still age on the partial bar (untouched).
+    queue = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    lim_sig = replace(
+        _signal("lim-ttl", _T0, Decimal("10")),
+        order_type=SignalOrderType.LIMIT,
+        limit_price=Decimal("0.40"),
+    )
+    stp_sig = replace(
+        _signal("stp-ttl", _T0, Decimal("-10")),
+        order_type=SignalOrderType.STOP,
+        stop_price=Decimal("0.40"),
+    )
+    queue.add(
+        PendingOrder(
+            order_id="lim-ttl",
+            signal=lim_sig,
+            instrument_id=_INST,
+            quantity=Decimal("10"),
+            order_type=SignalOrderType.LIMIT,
+            trigger_price=None,
+            limit_price=Decimal("0.40"),
+            created_bar_timestamp=_T0,
+            ttl_bars=1,
+        ),
+        placed_at=placed_at,
+    )
+    queue.add(
+        PendingOrder(
+            order_id="stp-ttl",
+            signal=stp_sig,
+            instrument_id=_INST,
+            quantity=Decimal("-10"),
+            order_type=SignalOrderType.STOP,
+            trigger_price=Decimal("0.40"),
+            limit_price=None,
+            created_bar_timestamp=_T0,
+            ttl_bars=1,
+            reduce_only=True,
+        ),
+        placed_at=placed_at,
+    )
+    queue.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio(Decimal("10")))
+    expired_ls = queue.tick(_INST, at=bar1.end_ts)
+    assert {o.order_id for o in expired_ls.released} == {"lim-ttl", "stp-ttl"}
+
+
+def test_gated_and_given_up_market_orders_log_honest_expiry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bar1 = _bar(
+        _T0, Frequency.M_1, (BarTrade(_T0 + timedelta(seconds=1), Decimal("0.60"), Decimal("20")),)
+    )
+    bar2 = _bar(
+        _T0 + timedelta(minutes=1),
+        Frequency.M_1,
+        (BarTrade(_T0 + timedelta(minutes=1, seconds=1), Decimal("0.60"), Decimal("20")),),
+    )
+    adapter = SimulatedAdapter(_ZERO_SETTINGS)
+
+    # Gate on ttl_bars=2: bar1 logs kept_for_retry; bar2 does not, and tick logs expiry.
+    gated_q = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    gated_q.market_fill_gate = lambda _o, _b: "limit_locked"
+    gated_q.add(_market_order("g1", _T0, Decimal("10"), ttl_bars=2))
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        gated_q.try_fill_all(bar1, bar1.end_ts, adapter, _portfolio())
+        assert gated_q.tick(_INST, at=bar1.end_ts).released == []
+    assert any(r.getMessage() == "market_order_gated_kept_for_retry" for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        gated_q.try_fill_all(bar2, bar2.end_ts, adapter, _portfolio())
+        expired = gated_q.tick(_INST, at=bar2.end_ts)
+    assert [o.order_id for o in expired.released] == ["g1"]
+    assert not any("kept_for_retry" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.levelno == logging.WARNING and r.getMessage() == "pending_order_expired"
+        for r in caplog.records
+    )
+
+    # Exhausted chase logs pending_order_expired directly in try_fill_all.
+    class _ExhaustedAdapter(SimulatedAdapter):
+        def try_fill_market_order(
+            self, request: MarketFillRequest, bar: Bar, timestamp: datetime
+        ) -> FillResult:
+            return FillResult(
+                filled=False,
+                declined=OrderDeclineReason.EXECUTION_POLICY_CHASE_EXHAUSTED,
+            )
+
+    ex_q = PendingOrderQueue(partial_remainder=PartialRemainderPolicy.DROP)
+    ex_q.add(_market_order("ex1", _T0, Decimal("10"), ttl_bars=2))
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        disp = ex_q.try_fill_all(bar1, bar1.end_ts, _ExhaustedAdapter(_ZERO_SETTINGS), _portfolio())
+    assert disp.expired_ids == frozenset({"ex1"})
+    assert not any("kept_for_retry" in r.getMessage() for r in caplog.records)
+    exp_logs = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and r.getMessage() == "pending_order_expired"
+    ]
+    assert len(exp_logs) == 1
+    assert exp_logs[0].reason == OrderDeclineReason.EXECUTION_POLICY_CHASE_EXHAUSTED.value

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import IntEnum, StrEnum
-from typing import Optional, Tuple
+from typing import Final, Optional, Tuple
 
 from rivus.core.contracts.pending_order import PendingOrder
 from rivus.core.contracts.portfolio import Trade
 from rivus.core.contracts.signal import Signal, SignalOrderType
 from rivus.core.market_data.bars.bar_builder import Bar
+
+_UTC_EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -172,12 +174,27 @@ class SubmitOrder:
                 f"fill_timeout_duration must be positive, got {self.fill_timeout_duration!r}"
             )
 
-    def to_pending(self, *, placed_at: Optional[datetime] = None) -> PendingOrder:
+    def to_pending(
+        self,
+        *,
+        placed_at: Optional[datetime] = None,
+        bar_delta: Optional[timedelta] = None,
+    ) -> PendingOrder:
         expires_at = self.expires_at
         if self.fill_timeout_duration is not None:
             anchor = (
                 self.created_bar_end if placed_at is None else max(self.created_bar_end, placed_at)
             )
+            if (
+                self.order_type is SignalOrderType.MARKET
+                and placed_at is not None
+                and bar_delta is not None
+                and bar_delta > timedelta(0)
+                and anchor.tzinfo is not None
+            ):
+                remainder = (anchor - _UTC_EPOCH) % bar_delta
+                if remainder != timedelta(0):
+                    anchor = anchor + (bar_delta - remainder)
             fill_timeout_deadline = anchor + self.fill_timeout_duration
             expires_at = (
                 fill_timeout_deadline
