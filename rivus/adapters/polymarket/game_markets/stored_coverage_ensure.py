@@ -6,14 +6,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Mapping, Sequence
 
-from rivus.adapters.polymarket.discovery.nba_universe_filter import (
-    NBA_BAR_KEY_PREFIX,
-    instrument_id_for_game,
-)
 from rivus.adapters.polymarket.game_markets.nba_bar_ingest import run_nba_bar_ingest
 from rivus.adapters.polymarket.game_markets.nba_game_bars import ensure_nba_game_bars
 from rivus.adapters.polymarket.game_markets.production_fetchers import production_fetchers
 from rivus.adapters.polymarket.game_markets.sports_bar_ingest import slug_day
+from rivus.adapters.polymarket.instrument_prefix import (
+    NBA_BAR_KEY_PREFIX,
+    instrument_id_for_game,
+)
 from rivus.core.infra.storage.base import StorageBackend
 from rivus.core.market_data.bars.ensure.fetcher import Fetcher
 from rivus.core.market_data.bars.ensure.types import NbaGameBarsRequest, Outcomes

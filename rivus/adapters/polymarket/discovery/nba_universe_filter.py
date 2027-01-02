@@ -15,6 +15,10 @@ from rivus.adapters.polymarket.game_markets.nba_game_denylist import (
     load_system_denylist,
     match_denylist,
 )
+from rivus.adapters.polymarket.instrument_prefix import (
+    NBA_INSTRUMENT_PREFIX,
+    instrument_id_for_game,
+)
 from rivus.adapters.polymarket.market_data.price_loader import PolymarketPriceLoader
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.prediction_markets.data.types import NbaWindowGame
@@ -68,14 +72,6 @@ class NbaBarFrequencyUnavailableError(RuntimeError):
 
 
 logger = logging.getLogger(__name__)
-
-NBA_INSTRUMENT_PREFIX = "polymarket_nba:"
-# Storage key prefix of the per-game NBA bar files.
-NBA_BAR_KEY_PREFIX = "bar/polymarket_nba_"
-
-
-def instrument_id_for_game(game_id: str) -> str:
-    return f"{NBA_INSTRUMENT_PREFIX}{game_id}"
 
 
 def parse_game_id(instrument_id: str) -> str:

@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 import requests
 
-from rivus.adapters.polymarket.discovery.nba_universe_filter import (
-    NBA_BAR_KEY_PREFIX,
-    NBA_INSTRUMENT_PREFIX,
-)
 from rivus.adapters.polymarket.game_markets.nba_bar_ingest_result import NbaBarIngestResult
 from rivus.adapters.polymarket.game_markets.nba_game_fee_capture import NbaGameFeeScheduleError
 from rivus.adapters.polymarket.game_markets.nba_types import NbaBarIngestRequest
 from rivus.adapters.polymarket.game_markets.sports_object_fetcher import game_date_outside_window
+from rivus.adapters.polymarket.instrument_prefix import (
+    NBA_BAR_KEY_PREFIX,
+    NBA_INSTRUMENT_PREFIX,
+)
 from rivus.core.market_data.bar_stream.trade_print_screen import safe_log_text
 from rivus.core.market_data.bars.ensure.bar_ensure_request import BarEnsureRequest
 from rivus.core.market_data.bars.ensure.bar_stamp_store import (

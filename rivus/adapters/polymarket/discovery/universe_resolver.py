@@ -63,6 +63,9 @@ from rivus.core.prediction_markets.discovery.prediction_universe_filter import (
 )
 from rivus.core.prediction_markets.discovery.types import UniverseResolveBatchResult
 from rivus.core.prediction_markets.discovery.universe_filter_kind import (
+    PredictionUniverseKind,
+)
+from rivus.core.prediction_markets.discovery.universe_filter_kind import (
     asset_class_for_filter as asset_class_for_filter,
 )
 from rivus.core.prediction_markets.discovery.universe_filter_kind import (
@@ -73,9 +76,6 @@ from rivus.core.prediction_markets.discovery.universe_filter_kind import (
 )
 from rivus.core.prediction_markets.discovery.universe_filter_kind import (
     is_game_market_filter as is_game_market_filter,
-)
-from rivus.core.prediction_markets.discovery.universe_filter_kind import (
-    is_nba_universe_filter as is_nba_universe_filter,
 )
 from rivus.core.prediction_markets.discovery.universe_resolve_context import (
     UniverseResolveContext as UniverseResolveContext,
@@ -637,7 +637,12 @@ def _evaluate_catalog_coverage(
     Caller invariant: at least one non-NBA filter is present (NBA-only sets never
     load the catalog at all).
     """
-    non_nba = [f for f in filters if not is_nba_universe_filter(f) and not is_game_market_filter(f)]
+    non_nba = [
+        f
+        for f in filters
+        if asset_class_for_filter(f) is not PredictionUniverseKind.NBA
+        and not is_game_market_filter(f)
+    ]
     has_described_events = any(is_ai_events_filter(f) for f in non_nba)
     crypto_filters = [f for f in non_nba if not is_ai_events_filter(f)]
 
@@ -955,7 +960,7 @@ def resolve_prediction_universe_filters(
         if is_game_market_filter(filt_dict):
             _accumulate_game_market_filter(filt_dict, game_market_get_json, ctx, acc)
             continue
-        if is_nba_universe_filter(filt_dict):
+        if asset_class_for_filter(filt_dict) is PredictionUniverseKind.NBA:
             _accumulate_nba_filter(filt_dict, ctx, acc)
             continue
         if catalog is None:

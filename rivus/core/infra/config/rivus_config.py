@@ -108,9 +108,9 @@ from rivus.core.prediction_markets.constant import (
 )
 from rivus.core.prediction_markets.discovery.universe_filter_kind import (
     PredictionUniverseKind,
+    asset_class_for_filter,
     declared_kind,
     is_game_market_filter,
-    is_nba_universe_filter,
 )
 from rivus.core.prediction_markets.game_market.filter import (
     parse_game_market_league,
@@ -461,7 +461,7 @@ def _prediction_universe_closure_errors(
         # no venue call, and never had the cap applied (``apply_nba_filter``); a 50-game
         # ceiling would forbid a regular season outright.
 
-        if is_nba_universe_filter(dict(filt)):
+        if asset_class_for_filter(dict(filt)) is PredictionUniverseKind.NBA:
             continue
         # A game-market filter is bounded by ``GAME_MARKET_MAX_RANGE_DAYS`` (enforced in
         # ``GameMarketFilter.from_dict``) and the Gamma page cap, not by a contract count.

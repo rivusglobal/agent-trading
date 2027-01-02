@@ -91,9 +91,5 @@ def is_game_market_filter(filt_dict: Mapping[str, object]) -> bool:
     return asset_class_for_filter(filt_dict) is PredictionUniverseKind.GAME_MARKET
 
 
-def is_nba_universe_filter(filt_dict: Mapping[str, object]) -> bool:
-    return asset_class_for_filter(filt_dict) is PredictionUniverseKind.NBA
-
-
 def is_ai_events_filter(filt_dict: Mapping[str, object]) -> bool:
     return asset_class_for_filter(filt_dict) is PredictionUniverseKind.DESCRIBED_EVENTS

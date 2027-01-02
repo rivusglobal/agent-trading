@@ -21,12 +21,12 @@ from rivus.adapters.espn.market_data.nba_gamestate_client import (
     EspnNbaGamestateClient,
     NbaGameNotOnScoreboardError,
 )
-from rivus.adapters.polymarket.discovery.nba_universe_filter import NBA_INSTRUMENT_PREFIX
 from rivus.adapters.polymarket.game_markets.nba_pbp_cache import pbp_cache_key
 from rivus.adapters.polymarket.game_markets.nba_pbp_errors import (
     NbaPbpRefusedError,
     NbaRealTimeUnavailableError,
 )
+from rivus.adapters.polymarket.instrument_prefix import NBA_INSTRUMENT_PREFIX
 from rivus.core.market_data.bars.ensure.bar_ensure_request import BarEnsureRequest
 from rivus.core.market_data.bars.ensure.bar_stamp import content_version_id
 from rivus.core.market_data.bars.ensure.constant import CLIENT_VENUE_NBA_GAMESTATE
