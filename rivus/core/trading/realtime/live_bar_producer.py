@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Mapping, Optional
 
+from pydantic import StrictFloat, StrictInt, TypeAdapter, ValidationError
+
 from rivus.core.market_data.bars.bar_builder import FREQUENCY_DELTAS
 from rivus.core.market_data.bars.period import frequency_seconds
 from rivus.core.market_data.poll_interval_param import poll_interval_override
@@ -127,6 +129,9 @@ def bar_dispatch_timeout(primary_frequency: str, producer: Optional[BarDataProdu
     )
 
 
+_SEALING_DELAY_ADAPTER: TypeAdapter[StrictInt | StrictFloat] = TypeAdapter(StrictInt | StrictFloat)
+
+
 def bar_dispatch_clock_closed_through(
     now: datetime, producer: Optional[BarDataProducer]
 ) -> datetime:
@@ -141,8 +146,14 @@ def bar_dispatch_clock_closed_through(
     """
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError(f"clock timestamp must be timezone-aware, got naive {now!r}")
-    hold: int | float = 0 if producer is None else producer.max_sealing_delay_seconds
-    if isinstance(hold, bool) or not isinstance(hold, (int, float)) or not math.isfinite(hold):
+    raw_hold = 0 if producer is None else producer.max_sealing_delay_seconds
+    try:
+        hold = _SEALING_DELAY_ADAPTER.validate_python(raw_hold)
+    except ValidationError as exc:
+        raise ValueError(
+            f"sealing delay must be a finite non-negative number, got {raw_hold!r}"
+        ) from exc
+    if not math.isfinite(hold):
         raise ValueError(f"sealing delay must be a finite non-negative number, got {hold!r}")
     if hold < 0:
         raise ValueError(f"sealing delay must be non-negative, got {hold!r}")
