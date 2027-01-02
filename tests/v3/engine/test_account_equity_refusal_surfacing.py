@@ -76,7 +76,7 @@ class _FakeExchange:
                 order_id=order.order_id,
                 success=False,
                 decline_reason=self._submission_decline,
-                error_message="secret-url?api_key=should-not-leak",
+                error_message="https://api.example.invalid/?apiKey=SUPER_SECRET_TOKEN",
                 timestamp=_T0,
             )
         return OrderSubmission(
@@ -276,8 +276,14 @@ def test_execution_engine_decline_records_account_equity_unavailable_without_lea
     assert rejections.summary is not None
     assert rejections.summary.startswith(f"{_INST}: ")
     assert OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE.value in rejections.summary
-    assert "should-not-leak" not in rejections.summary
-    assert any(r.message == "order_declined_no_retry" for r in caplog.records)
+    assert "SUPER_SECRET_TOKEN" not in rejections.summary
+    assert "api.example.invalid" not in rejections.summary
+    decline_logs = [r for r in caplog.records if r.message == "order_declined_no_retry"]
+    assert decline_logs
+    for record in caplog.records:
+        rendered = record.getMessage() + " " + " ".join(str(v) for v in record.__dict__.values())
+        assert "SUPER_SECRET_TOKEN" not in rendered
+        assert "api.example.invalid" not in rendered
 
 
 def test_direct_gate_admit_still_fails_closed_for_buy_and_allows_exit(

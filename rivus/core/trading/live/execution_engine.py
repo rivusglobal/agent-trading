@@ -438,21 +438,23 @@ class ExecutionEngine:
         ``order_declined_no_retry``. Both names are kept for log searches.
         ``protective_exit_not_submitted`` keeps its own cadence.
         """
+        decline_message = result.error_message
         if reason in VENUE_REFUSAL_REASONS:
             self._order_rejections.record(
                 instrument_id=order.instrument_id,
                 reason=str(result.error_message),
             )
         elif reason is OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE:
+            decline_message = ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE
             self._order_rejections.record(
                 instrument_id=order.instrument_id,
-                reason=ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE,
+                reason=decline_message,
             )
         self._log_decline(
             order_id=order.order_id,
             instrument_id=order.instrument_id,
             reason=reason,
-            decline_message=result.error_message,
+            decline_message=decline_message,
             reduce_only=order.reduce_only,
         )
         return result

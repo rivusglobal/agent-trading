@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Dict, List, Optional
 
 import pytest
@@ -16,7 +16,11 @@ from rivus.core.contracts.types import ProposalTimeInForce
 from rivus.core.contracts.venue.live_execution_venue import LiveExecutionVenue
 from rivus.core.market_data.bars.bar_builder import Bar, Frequency
 from rivus.core.trading.engine.config import EngineConfig
-from rivus.core.trading.engine.constant import LIMIT_CLIPPED_TO_ZERO_REASON
+from rivus.core.trading.engine.constant import (
+    ADMISSION_PRECISION,
+    ADMISSION_QUANTITY_QUANTUM,
+    LIMIT_CLIPPED_TO_ZERO_REASON,
+)
 from rivus.core.trading.engine.execution.adapter import (
     SimulatedAdapter,
     SimulatedFillSettings,
@@ -25,6 +29,10 @@ from rivus.core.trading.engine.execution.adapter import (
 from rivus.core.trading.engine.execution.live_adapter import LiveAdapter, LiveAdapterPacing
 from rivus.core.trading.engine.fee.model import FeeModelConfig, FeeModelKind
 from rivus.core.trading.engine.orders.admission import AllAdmissionGates
+from rivus.core.trading.engine.signal_sizing import (
+    _schedule_taker_fee_rate,
+    _shrink_buy_to_schedule_cash,
+)
 from rivus.core.trading.engine.trading_engine import EngineAttachments, TradingEngine
 from rivus.core.trading.engine.venue.constraints_source import (
     NoVenueConstraints,
@@ -128,6 +136,7 @@ def _engine(
     strategy: StrategyBase,
     schedule: VenueFeeSchedule | None,
     min_order_size: Decimal | None = None,
+    slippage_bps: float = 0.0,
 ) -> TradingEngine:
     constraints = (
         NoVenueConstraints() if min_order_size is None else StaticVenueConstraints(min_order_size)
@@ -138,7 +147,7 @@ def _engine(
             SimulatedFillSettings(
                 fees_maker_bps=0.0,
                 fees_taker_bps=0.0,
-                slippage_bps=0.0,
+                slippage_bps=slippage_bps,
                 fee_model=fee_model,
             ),
             fee_rates=_StaticFeeRates(schedule),
@@ -147,7 +156,9 @@ def _engine(
     else:
         fee_model = None
         adapter = SimulatedAdapter(
-            SimulatedFillSettings(fees_maker_bps=0.0, fees_taker_bps=0.0, slippage_bps=0.0),
+            SimulatedFillSettings(
+                fees_maker_bps=0.0, fees_taker_bps=0.0, slippage_bps=slippage_bps
+            ),
             venue_constraints=constraints,
         )
     return TradingEngine(
@@ -158,7 +169,7 @@ def _engine(
             primary_frequency=Frequency.M_1,
             frequencies=[Frequency.M_1],
             fees_bps=0.0,
-            slippage_bps=0.0,
+            slippage_bps=slippage_bps,
             fee_model=fee_model,
         ),
         attachments=EngineAttachments(venue_constraints=constraints),
@@ -360,6 +371,99 @@ def test_fee_adjusted_opening_below_min_cut_notional_suppresses_cleanly() -> Non
     engine = _engine(cash=_D("1"), strategy=_OneShotWeight(_D("1.00")), schedule=schedule)
     engine.process_bar(_bar(0, "0.50"))
     assert not engine._exchange.open_orders()
+
+
+def test_adversarial_slippage_fee_grid_never_overshoots_cash() -> None:
+    slippages = (_D("0"), _D("0.005"), _D("0.02"))
+    prices = (
+        _D("0.01"),
+        _D("0.05"),
+        _D("0.25"),
+        _D("0.35"),
+        _D("0.50"),
+        _D("0.65"),
+        _D("0.95"),
+        _D("0.99"),
+    )
+    cashes = (_D("0.01"), _D("1.0"), _D("98.0"), _D("100.0"), _D("1000.0"))
+    weights = (_D("0.50"), _D("0.98"), _D("0.99"), _D("1.00"))
+    rates = ("0", "0.02", "0.07", "0.25")
+    exponents = (1, 2)
+
+    checked = 0
+    with localcontext() as context:
+        context.prec = ADMISSION_PRECISION
+        for rate_str in rates:
+            for exponent in exponents:
+                schedule = _schedule(rate_str, exponent=exponent, fees_enabled=(rate_str != "0"))
+                for slip in slippages:
+                    for price in prices:
+                        exec_price = min(price * (_D("1") + slip), _D("1"))
+                        cost_rate = _schedule_taker_fee_rate(schedule, price, slip)
+                        for cash in cashes:
+                            for weight in weights:
+                                raw_qty = (cash * weight) / price
+                                allowed = cash / (_D("1") + cost_rate)
+                                admitted = min(
+                                    raw_qty,
+                                    (allowed / price).quantize(
+                                        ADMISSION_QUANTITY_QUANTUM, rounding=ROUND_DOWN
+                                    ),
+                                )
+                                sized = _shrink_buy_to_schedule_cash(
+                                    admitted, price, cash, slip, schedule
+                                )
+                                assert sized >= _D("0")
+                                total = sized * exec_price + schedule.fee(
+                                    sized, exec_price, is_maker=False
+                                )
+                                assert total <= cash, (
+                                    f"overshoot: rate={rate_str} exp={exponent} slip={slip} "
+                                    f"price={price} cash={cash} weight={weight} total={total}"
+                                )
+                                checked += 1
+    assert checked == 3840
+
+
+@pytest.mark.parametrize(
+    ("slippage_bps", "price", "weight", "rate"),
+    [
+        (50.0, "0.35", "1.00", "0.25"),
+        (200.0, "0.35", "0.98", "0.25"),
+        (200.0, "0.50", "1.00", "0.07"),
+        (200.0, "0.01", "1.00", "0.25"),
+        (50.0, "0.95", "1.00", "0.07"),
+        (200.0, "0.25", "0.99", "0.25"),
+    ],
+)
+def test_trading_engine_slipped_venue_schedule_buy_fills_within_cash(
+    slippage_bps: float,
+    price: str,
+    weight: str,
+    rate: str,
+) -> None:
+    cash = _D("100")
+    slip = _D(str(slippage_bps)) / _D("10000")
+    exec_price = min(_D(price) * (_D("1") + slip), _D("1"))
+    schedule = _schedule(rate, exponent=1)
+    engine = _engine(
+        cash=cash,
+        strategy=_OneShotWeight(_D(weight)),
+        schedule=schedule,
+        slippage_bps=slippage_bps,
+    )
+
+    engine.process_bar(_bar(0, price))
+    (order,) = engine._exchange.open_orders()
+    assert order.quantity > _D("0")
+    expected_fee = schedule.fee(order.quantity, exec_price, is_maker=False)
+    assert order.quantity * exec_price + expected_fee <= cash
+
+    engine.process_bar(_bar(1, price))
+    position = engine.portfolio.get_position(_INST)
+    assert position is not None
+    assert position.quantity == order.quantity
+    assert engine.portfolio.cash >= _D("0")
 
 
 def test_live_adapter_exposes_fee_schedule_for_sizing() -> None:

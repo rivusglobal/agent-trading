@@ -109,11 +109,26 @@ _ONE = Decimal("1")
 _NEG_ONE = Decimal("-1")
 
 
-def _schedule_taker_fee_rate(schedule: VenueFeeSchedule, price: Decimal) -> Decimal:
-    """Exact pre-rounding taker fee per unit notional for ``schedule`` at ``price``."""
-    if not schedule.fees_enabled or schedule.rate == _ZERO or not (_ZERO < price <= _ONE):
+def _slipped_schedule_price(price: Decimal, slippage_rate: Decimal) -> Decimal:
+    """Buy execution price after adverse slippage, clamped to the binary payout ceiling."""
+    if not (_ZERO < price <= _ONE) or slippage_rate <= _ZERO:
+        return price
+    return min(price * (_ONE + slippage_rate), _ONE)
+
+
+def _schedule_taker_fee_rate(
+    schedule: VenueFeeSchedule,
+    price: Decimal,
+    slippage_rate: Decimal = _ZERO,
+) -> Decimal:
+    """Effective taker fee plus slippage per unit unslipped notional for ``schedule``."""
+    if not (_ZERO < price <= _ONE):
         return _ZERO
-    return (schedule.rate * (price * (_ONE - price)) ** schedule.exponent) / price
+    execution_price = _slipped_schedule_price(price, slippage_rate)
+    if not schedule.fees_enabled or schedule.rate == _ZERO:
+        return slippage_rate
+    unit_fee = schedule.rate * (execution_price * (_ONE - execution_price)) ** schedule.exponent
+    return (execution_price + unit_fee) / price - _ONE
 
 
 def _shrink_buy_to_schedule_cash(
@@ -123,8 +138,8 @@ def _shrink_buy_to_schedule_cash(
     slippage_rate: Decimal,
     schedule: VenueFeeSchedule,
 ) -> Decimal:
-    """Round down ``opening_quantity`` so notional, slippage reserve, and exact
-    ``schedule.fee`` fit strictly inside ``available_cash`` (or ``_ZERO`` if impossible)."""
+    """Round down ``opening_quantity`` so slipped notional and exact ``schedule.fee`` at the
+    slipped execution price fit strictly inside ``available_cash`` (or ``_ZERO`` if impossible)."""
     if (
         opening_quantity <= _ZERO
         or price <= _ZERO
@@ -132,35 +147,36 @@ def _shrink_buy_to_schedule_cash(
         or schedule.rate == _ZERO
     ):
         return opening_quantity
-    unit_fee = schedule.rate * (price * (_ONE - price)) ** schedule.exponent
+    execution_price = _slipped_schedule_price(price, slippage_rate)
+    unit_fee = schedule.rate * (execution_price * (_ONE - execution_price)) ** schedule.exponent
     if available_cash <= _ZERO or (unit_fee > _ZERO and available_cash <= MIN_FEE):
         return _ZERO
-    notional_unit = price * (_ONE + slippage_rate)
-    if opening_quantity * notional_unit + schedule.fee(opening_quantity, price, is_maker=False) <= (
-        available_cash
+    if (
+        opening_quantity * execution_price + schedule.fee(opening_quantity, execution_price, False)
+        <= available_cash
     ):
         return opening_quantity
-    unit_cost = notional_unit + unit_fee
+    unit_cost = execution_price + unit_fee
     with localcontext() as context:
         context.prec = ADMISSION_PRECISION
         candidate = min(
             opening_quantity,
             (available_cash / unit_cost).quantize(ADMISSION_QUANTITY_QUANTUM, rounding=ROUND_DOWN),
         )
-        fee = schedule.fee(candidate, price, is_maker=False)
-        if candidate * notional_unit + fee <= available_cash:
+        fee = schedule.fee(candidate, execution_price, is_maker=False)
+        if candidate * execution_price + fee <= available_cash:
             return candidate
         # schedule.fee is monotonically non-decreasing in quantity, so backing out fee
-        # from available_cash yields candidate_1 * notional_unit + fee_1 <= available_cash
+        # from available_cash yields candidate_1 * execution_price + fee_1 <= available_cash
         # in one step even across ROUND_HALF_UP and MIN_FEE cliffs.
         if fee >= available_cash:
             return _ZERO
-        candidate = ((available_cash - fee) / notional_unit).quantize(
+        candidate = ((available_cash - fee) / execution_price).quantize(
             ADMISSION_QUANTITY_QUANTUM, rounding=ROUND_DOWN
         )
         if candidate <= _ZERO:
             return _ZERO
-        if candidate * notional_unit + schedule.fee(candidate, price, is_maker=False) <= (
+        if candidate * execution_price + schedule.fee(candidate, execution_price, False) <= (
             available_cash
         ):
             return candidate
@@ -840,19 +856,18 @@ class EngineSignalSizing(TradingEngineState):
             and prefix in self._config.fee_model_by_prefix
         ):
             fee_model = self._config.fee_model_by_prefix[prefix]
+        slippage_rate = self._slippage_rate(instrument_id)
         if fee_model is not None and fee_model.kind is not FeeModelKind.VENUE_SCHEDULE:
             fee_rate = compute_fee(fee_model, Decimal("1"), price, is_maker=False)
-        else:
-            schedule = (
-                fee_schedule_for_adapter(self._adapter, instrument_id)
-                if fee_model is not None
-                else None
-            )
-            if schedule is not None:
-                fee_rate = _schedule_taker_fee_rate(schedule, price)
-            else:
-                fee_rate = Decimal(str(self._config.fees_bps)) / BPS_PER_UNIT
-        return fee_rate + self._slippage_rate(instrument_id)
+            return fee_rate + slippage_rate
+        schedule = (
+            fee_schedule_for_adapter(self._adapter, instrument_id)
+            if fee_model is not None
+            else None
+        )
+        if schedule is not None:
+            return _schedule_taker_fee_rate(schedule, price, slippage_rate)
+        return Decimal(str(self._config.fees_bps)) / BPS_PER_UNIT + slippage_rate
 
     def _other_book_exposure_lookup(
         self, instrument_id: str, portfolio: Portfolio
