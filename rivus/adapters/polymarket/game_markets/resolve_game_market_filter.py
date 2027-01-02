@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from rivus.adapters.espn.nba_scoreboard import resolve_espn_scoreboard_game_type
 from rivus.adapters.polymarket.game_markets.game_join_types import (
     ExcludedGame,
     ExclusionReason,
@@ -15,9 +17,11 @@ from rivus.adapters.polymarket.game_markets.join_game_window import join_game_wi
 from rivus.adapters.polymarket.game_markets.read_polymarket_only_game import (
     venue_only_game_window,
 )
+from rivus.core.infra.storage.json_value import JsonValue
+from rivus.core.prediction_markets.data.nba_schedule_constant import NbaGameType
 from rivus.core.prediction_markets.game_market.constant import GAME_MARKET_INSTRUMENT_PREFIX
 from rivus.core.prediction_markets.game_market.filter import GameMarketFilter
-from rivus.core.prediction_markets.game_market.game_slug_league import base_game_slug
+from rivus.core.prediction_markets.game_market.game_slug_league import base_game_slug, slug_date
 from rivus.core.prediction_markets.game_market.json_get import JsonGet
 from rivus.core.prediction_markets.game_market.types import GameMarketType
 from rivus.core.prediction_markets.game_market.venue_only_league_spec import VenueOnlyLeagueSpec
@@ -29,6 +33,31 @@ from rivus.core.prediction_markets.stored_coverage_gate import (
 
 if TYPE_CHECKING:
     from rivus.core.infra.storage.base import StorageBackend
+
+
+def _recording_game_type_get(
+    base_get: JsonGet,
+    game_types_by_event: dict[str, NbaGameType | None],
+    *,
+    league_code: str,
+) -> JsonGet:
+    def get_json(url: str, params: Mapping[str, str]) -> dict[str, JsonValue] | list[JsonValue]:
+        payload = base_get(url, params)
+        if url.rstrip("/").endswith("/scoreboard") and isinstance(payload, dict):
+            events = payload.get("events")
+            if isinstance(events, list):
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    event_id = event.get("id")
+                    if not isinstance(event_id, str) or not event_id.strip():
+                        continue
+                    game_types_by_event[event_id.strip()] = resolve_espn_scoreboard_game_type(
+                        event, league_code=league_code
+                    )
+        return payload
+
+    return get_json
 
 
 @dataclass(frozen=True)
@@ -61,13 +90,45 @@ def resolve_game_market_filter(
     games are admitted alongside (or instead of) moneylines. Backtest only; a live feed uses
     ``join_game_window`` or ``open_polymarket_only_events``.
     """
+    if filt.first_day is None or filt.last_day is None:
+        raise ValueError(
+            "resolve_game_market_filter requires explicit start_date and end_date "
+            f"for league {filt.league.code!r}"
+        )
+    if filt.min_games_played is not None:
+        raise ValueError(
+            "resolve_game_market_filter cannot apply min_games_played "
+            f"({filt.min_games_played}) without season game-count metadata "
+            f"for league {filt.league.code!r}"
+        )
     if isinstance(filt.league, VenueOnlyLeagueSpec):
-        slugs, excluded = venue_only_game_window(
+        raw_slugs, excluded = venue_only_game_window(
             filt.league, filt.first_day, filt.last_day, get_json
         )
+        slugs = tuple(slug for slug in raw_slugs if filt.matches_game(day=slug_date(slug)))
         in_range: tuple[MatchedGame, ...] = ()
     else:
-        in_range, excluded = join_game_window(filt.league, filt.first_day, filt.last_day, get_json)
+        game_types_by_event: dict[str, NbaGameType | None] = {}
+        window_get = (
+            _recording_game_type_get(get_json, game_types_by_event, league_code=filt.league.code)
+            if filt.game_types is not None
+            else get_json
+        )
+        raw_matches, excluded = join_game_window(
+            filt.league, filt.first_day, filt.last_day, window_get
+        )
+        in_range = tuple(
+            match
+            for match in raw_matches
+            if filt.matches_game(
+                day=slug_date(match.slug),
+                game_type=(
+                    gt.value
+                    if (gt := game_types_by_event.get(match.espn_event_id)) is not None
+                    else None
+                ),
+            )
+        )
         slugs = tuple(match.slug for match in in_range)
     want_moneyline = GameMarketType.MONEYLINE in filt.market_types
     no_bars: list[ExcludedGame] = []

@@ -39,6 +39,7 @@ from decimal import Decimal
 from functools import partial
 from typing import Any, Final, Sequence
 
+from rivus.adapters.espn.nba_scoreboard import resolve_espn_scoreboard_game_type
 from rivus.adapters.polymarket.game_markets.bounded_json_get import (
     bounded_json_get,
     bounded_json_get_pairs,
@@ -81,6 +82,7 @@ from rivus.core.market_data.http_pool import (
 )
 from rivus.core.prediction_markets.contracts.types import DiscoveredMarket
 from rivus.core.prediction_markets.data.errors import DataApiRetriesExhaustedError
+from rivus.core.prediction_markets.data.nba_schedule_constant import NbaGameType
 from rivus.core.prediction_markets.game_market.constant import (
     GAME_MARKET_INSTRUMENT_PREFIX,
     GAMMA_EVENTS_SLUG_BATCH_SIZE,
@@ -93,6 +95,11 @@ from rivus.core.prediction_markets.game_market.constant import (
 )
 from rivus.core.prediction_markets.game_market.errors import GameMarketFetchError
 from rivus.core.prediction_markets.game_market.feed_types import GameMarketFeedState
+from rivus.core.prediction_markets.game_market.filter import (
+    parse_game_market_calendar_years,
+    parse_game_market_game_types,
+)
+from rivus.core.prediction_markets.game_market.game_slug_league import slug_date
 from rivus.core.prediction_markets.game_market.json_get import JsonGet, JsonGetPairs
 from rivus.core.prediction_markets.game_market.league_spec import LeagueSpec
 from rivus.core.prediction_markets.game_market.live_aux_fields import TrackedLiveGame
@@ -147,6 +154,7 @@ class _ScoreboardLiveMeta:
     state: str | None
     home_school: str
     away_school: str
+    game_type: NbaGameType | None = None
 
 
 def _parse_venue_only_event(
@@ -235,6 +243,8 @@ def _extract_scoreboard_schools(event: Mapping[str, JsonValue]) -> tuple[str, st
 def _record_scoreboard_live_meta(
     events: list[JsonValue],
     meta_by_event: dict[str, _ScoreboardLiveMeta],
+    *,
+    league_code: str,
 ) -> None:
     for event in events:
         if not isinstance(event, dict):
@@ -249,10 +259,12 @@ def _record_scoreboard_live_meta(
             raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip() else None
         )
         home_school, away_school = _extract_scoreboard_schools(event)
+        game_type = resolve_espn_scoreboard_game_type(event, league_code=league_code)
         meta_by_event[event_id.strip()] = _ScoreboardLiveMeta(
             state=state,
             home_school=home_school,
             away_school=away_school,
+            game_type=game_type,
         )
 
 
@@ -267,23 +279,49 @@ _RETIRE_LISTENER_ERRORS: Final[tuple[type[Exception], ...]] = (
 def _recording_scoreboard_get(
     base_get: JsonGet,
     meta_by_event: dict[str, _ScoreboardLiveMeta],
+    *,
+    league_code: str,
 ) -> JsonGet:
     def get_json(url: str, params: Mapping[str, str]) -> dict[str, JsonValue] | list[JsonValue]:
         payload = base_get(url, params)
         if url.rstrip("/").endswith("/scoreboard") and isinstance(payload, dict):
             events = payload.get("events")
             if isinstance(events, list):
-                _record_scoreboard_live_meta(events, meta_by_event)
+                _record_scoreboard_live_meta(events, meta_by_event, league_code=league_code)
         return payload
 
     return get_json
+
+
+@dataclass(frozen=True)
+class LiveGameFilter:
+    """Optional league-agnostic discovery filters for ``PolymarketGameMarketPriceClient``.
+
+    ``game_types`` filters admitted markets via ESPN scoreboard game-type classification (failing
+    closed on missing/unmapped metadata and on venue-only events). ``calendar_years`` filters by
+    slug calendar year (failing closed when the slug date cannot be parsed).
+    """
+
+    game_types: tuple[str, ...] | None = None
+    calendar_years: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.game_types is not None:
+            object.__setattr__(self, "game_types", parse_game_market_game_types(self.game_types))
+        if self.calendar_years is not None:
+            object.__setattr__(
+                self, "calendar_years", parse_game_market_calendar_years(self.calendar_years)
+            )
 
 
 class PolymarketGameMarketPriceClient(MarketDataClient):
     """Perpetual, schedule-driven Polymarket trade feed for the games of the given leagues.
 
     ``seams`` (``get_json``, ``fetch_tape``, ``now``, ``sleep``) are the test edges; production
-    passes none.
+    passes none. Optional ``live_filter`` restricts admitted markets by ``game_types`` and/or
+    ``calendar_years`` (default ``None`` preserves unfiltered behavior). ``min_games_played`` is
+    supported on ``GameMarketFilter`` only; live slate discovery does not fetch full-season
+    cumulative game counts.
     """
 
     def __init__(
@@ -292,11 +330,22 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         poll_interval_s: float = LIVE_FEED_POLL_SECONDS,
         seams: GameMarketFeedSeams = DEFAULT_GAME_MARKET_FEED_SEAMS,
         polymarket_only_leagues: Sequence[VenueOnlyLeagueSpec] = (),
+        live_filter: LiveGameFilter | None = None,
     ) -> None:
         if not leagues and not polymarket_only_leagues:
             raise ValueError("PolymarketGameMarketPriceClient needs at least one league")
         self._leagues = tuple(leagues)
         self._polymarket_only_leagues = tuple(polymarket_only_leagues)
+        self._game_types: frozenset[str] | None = (
+            None
+            if live_filter is None or live_filter.game_types is None
+            else frozenset(live_filter.game_types)
+        )
+        self._calendar_years: frozenset[int] | None = (
+            None
+            if live_filter is None or live_filter.calendar_years is None
+            else frozenset(live_filter.calendar_years)
+        )
         self._poll_interval_s = poll_interval_s
         self._get_json = seams.get_json
         self._get_json_pairs: JsonGetPairs | None = (
@@ -461,9 +510,11 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         now = self._now()
         today = now.astimezone(timezone.utc).date()
         meta_by_event: dict[str, _ScoreboardLiveMeta] = {}
-        recording_get = _recording_scoreboard_get(self._get_json, meta_by_event)
         just_admitted: set[str] = set()
         for league in self._leagues:
+            recording_get = _recording_scoreboard_get(
+                self._get_json, meta_by_event, league_code=league.code
+            )
             try:
                 matches, excluded = join_game_window(
                     league,
@@ -567,6 +618,42 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             return True
         return now >= pending.recheck_at
 
+    def _passes_discovery_filters(
+        self,
+        slug: str,
+        league_code: str,
+        espn_game_type: NbaGameType | None,
+    ) -> bool:
+        """Apply optional ``game_types`` and ``calendar_years`` filters; fail closed on missing."""
+        if self._calendar_years is not None:
+            day = slug_date(slug)
+            if day is None or day.year not in self._calendar_years:
+                logger.info(
+                    "game_market_game_filtered",
+                    extra={
+                        "slug": slug,
+                        "league": league_code,
+                        "reason": "calendar_year_missing" if day is None else "calendar_year",
+                        "calendar_year": day.year if day is not None else None,
+                        "allowed_calendar_years": sorted(self._calendar_years),
+                    },
+                )
+                return False
+        if self._game_types is not None:
+            if espn_game_type is None or espn_game_type.value not in self._game_types:
+                logger.info(
+                    "game_market_game_filtered",
+                    extra={
+                        "slug": slug,
+                        "league": league_code,
+                        "reason": "game_type_missing" if espn_game_type is None else "game_type",
+                        "game_type": espn_game_type.value if espn_game_type is not None else None,
+                        "allowed_game_types": sorted(self._game_types),
+                    },
+                )
+                return False
+        return True
+
     def _consider_league_matches(
         self,
         league: LeagueSpec,
@@ -575,7 +662,18 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         meta_by_event: Mapping[str, _ScoreboardLiveMeta],
         just_admitted: set[str],
     ) -> None:
-        candidates = [m for m in matches if self._needs_consider_fetch(m, now, meta_by_event)]
+        candidates = [
+            m
+            for m in matches
+            if self._needs_consider_fetch(m, now, meta_by_event)
+            and self._passes_discovery_filters(
+                m.slug,
+                league.code,
+                meta.game_type
+                if (meta := meta_by_event.get(m.espn_event_id)) is not None
+                else None,
+            )
+        ]
         if not candidates:
             return
         if self._get_json_pairs is None:
@@ -640,6 +738,13 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
         instrument_id = f"{GAME_MARKET_INSTRUMENT_PREFIX}{match.slug}"
         if self._is_known(instrument_id):
             return
+        meta = meta_by_event.get(match.espn_event_id)
+        if not self._passes_discovery_filters(
+            match.slug,
+            league.code,
+            meta.game_type if meta is not None else None,
+        ):
+            return
         try:
             game = read_live_game(match, self._get_json)
         except GameMarketFetchError as exc:
@@ -663,6 +768,8 @@ class PolymarketGameMarketPriceClient(MarketDataClient):
             self._log_skipped(str(event.get("slug")), exc)
             return
         if self._is_known(game.instrument_id):
+            return
+        if not self._passes_discovery_filters(game.slug, league.code, None):
             return
         tracked = TrackedLiveGame(
             instrument_id=game.instrument_id,

@@ -30,13 +30,16 @@ ASHARE_HISTORY_COUNT = 2000
 # silent-truncation cap; longer windows are split into consecutive requests.
 ASHARE_MAX_REQUEST_SPAN_DAYS = 800
 
-# Internal-research Tushare bar/index venue slugs and instrument ID prefixes.
+# Tushare bar/index venue slugs and instrument ID prefixes.
 TUSHARE_ASHARE_VENUE = "tushare_ashare"
 TUSHARE_INDEX_VENUE = "tushare_index"
 TUSHARE_ASHARE_INSTRUMENT_PREFIX = f"{TUSHARE_ASHARE_VENUE}:"
 TUSHARE_INDEX_INSTRUMENT_PREFIX = f"{TUSHARE_INDEX_VENUE}:"
-INTERNAL_TUSHARE_VENUES: frozenset[str] = frozenset({TUSHARE_ASHARE_VENUE, TUSHARE_INDEX_VENUE})
-INTERNAL_TUSHARE_INSTRUMENT_PREFIXES: tuple[str, ...] = (
+TUSHARE_VENUES: frozenset[str] = frozenset({TUSHARE_ASHARE_VENUE, TUSHARE_INDEX_VENUE})
+TUSHARE_INSTRUMENT_PREFIXES: tuple[str, ...] = (
     TUSHARE_ASHARE_INSTRUMENT_PREFIX,
     TUSHARE_INDEX_INSTRUMENT_PREFIX,
 )
+# Retained names for existing callers; prefer TUSHARE_VENUES / TUSHARE_INSTRUMENT_PREFIXES.
+INTERNAL_TUSHARE_VENUES: frozenset[str] = TUSHARE_VENUES
+INTERNAL_TUSHARE_INSTRUMENT_PREFIXES: tuple[str, ...] = TUSHARE_INSTRUMENT_PREFIXES

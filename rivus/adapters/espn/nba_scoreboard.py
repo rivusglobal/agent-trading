@@ -7,6 +7,7 @@ discovered here lives in the ESPN id namespace; callers consult the stored (NBA 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -26,7 +27,6 @@ from rivus.adapters.espn.market_data.constant import (
 )
 from rivus.adapters.espn.market_data.errors import EspnRequestError
 from rivus.adapters.espn.types import (
-    EspnCompetition,
     EspnCompetitor,
     EspnEvent,
     EspnScoreboard,
@@ -126,7 +126,7 @@ _ESPN_COMPETITION_TYPE_STANDARD = "STD"
 _RISING_STARS_HEADLINE_MARKER = "rising stars"
 
 
-def _is_rising_stars_competition(competition: EspnCompetition) -> bool:
+def _is_rising_stars_competition(competition: Mapping[str, object]) -> bool:
     """True when ESPN tags a season-type-2 ``STD`` Rising Stars game via competition event notes."""
     notes = competition.get("notes")
     if not isinstance(notes, list):
@@ -142,7 +142,7 @@ def _is_rising_stars_competition(competition: EspnCompetition) -> bool:
     return False
 
 
-def _has_both_nba_teams(competition: EspnCompetition) -> bool:
+def _has_both_nba_teams(competition: Mapping[str, object]) -> bool:
     competitors = competition.get("competitors")
     if not isinstance(competitors, list) or len(competitors) != 2:
         return False
@@ -163,7 +163,7 @@ def _has_both_nba_teams(competition: EspnCompetition) -> bool:
 def _resolve_game_type(
     season_type: int,
     competition_type: str,
-    competition: EspnCompetition,
+    competition: Mapping[str, object],
 ) -> NbaGameType | None:
     if competition_type in ESPN_NBA_GAME_TYPE_BY_COMPETITION_TYPE:
         return ESPN_NBA_GAME_TYPE_BY_COMPETITION_TYPE[competition_type]
@@ -177,6 +177,43 @@ def _resolve_game_type(
     if season_type in ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE:
         return ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE[season_type]
     return None
+
+
+def resolve_espn_scoreboard_game_type(
+    event: Mapping[str, object],
+    *,
+    league_code: str = "nba",
+) -> NbaGameType | None:
+    """Classify an ESPN scoreboard event's ``NbaGameType`` without raising on missing metadata.
+
+    For ``league_code == "nba"`` this applies competition-type overrides (``ALLSTAR``, ``CC``,
+    and Rising Stars notes) before ``season.type``. For other ESPN leagues it maps
+    ``season.type`` via ``ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE`` only so NBA-only competition codes
+    never misclassify another sport. Returns ``None`` when ``season.type`` is missing, malformed,
+    or unmapped.
+    """
+    season = event.get("season")
+    if not isinstance(season, Mapping):
+        return None
+    raw_season_type = season.get("type")
+    if isinstance(raw_season_type, bool) or not isinstance(raw_season_type, int):
+        return None
+    if league_code != "nba":
+        return ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE.get(raw_season_type)
+    competitions = event.get("competitions")
+    competition = (
+        competitions[0]
+        if isinstance(competitions, list) and competitions and isinstance(competitions[0], Mapping)
+        else None
+    )
+    if competition is None:
+        return ESPN_NBA_GAME_TYPE_BY_SEASON_TYPE.get(raw_season_type)
+    comp_type_obj = competition.get("type")
+    raw_comp_type = (
+        comp_type_obj.get("abbreviation") if isinstance(comp_type_obj, Mapping) else None
+    )
+    competition_type = raw_comp_type if isinstance(raw_comp_type, str) else ""
+    return _resolve_game_type(raw_season_type, competition_type, competition)
 
 
 def games_from_espn_scoreboard(payload: EspnScoreboard, et_date: str) -> list[NbaFeedGame]:
