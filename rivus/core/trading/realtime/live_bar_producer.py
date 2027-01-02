@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Mapping, Optional
 
 from rivus.core.market_data.bars.bar_builder import FREQUENCY_DELTAS
@@ -128,13 +129,22 @@ def bar_dispatch_timeout(primary_frequency: str, producer: Optional[BarDataProdu
 
 def bar_dispatch_clock_closed_through(
     now: datetime, producer: Optional[BarDataProducer]
-) -> Optional[datetime]:
-    """Latest bucket end closed by ``producer.seal_through(now)`` when a hold is configured.
+) -> datetime:
+    """Latest bucket end closed by ``producer.seal_through(now)`` (UTC-aware).
 
-    Returns ``None`` when no sealing delay is configured so callers preserve the
-    ``bar_dispatch_timeout`` window for unheld feeds.
+    Applies to zero-hold feeds as well (returning UTC ``now``) so unheld
+    multi-instrument feeds release partial steps on clock close instead of
+    waiting a full ``bar_dispatch_timeout``. Event-driven callers keep passing
+    ``clock_closed_through=None`` so early single-instrument closes wait for
+    siblings. Callers should pass UTC-aware ``now`` to stay consistent with
+    ``BarBuilder.seal_through``.
     """
-    hold = 0 if producer is None else producer.max_sealing_delay_seconds
-    if hold == 0:
-        return None
-    return now - timedelta(seconds=hold)
+    if now.tzinfo is None:
+        raise ValueError(f"clock timestamp must be timezone-aware, got naive {now!r}")
+    hold: int | float = 0 if producer is None else producer.max_sealing_delay_seconds
+    if isinstance(hold, bool) or not isinstance(hold, (int, float)) or not math.isfinite(hold):
+        raise ValueError(f"sealing delay must be a finite non-negative number, got {hold!r}")
+    if hold < 0:
+        raise ValueError(f"sealing delay must be non-negative, got {hold!r}")
+    now_utc = now if now.tzinfo is timezone.utc else now.astimezone(timezone.utc)
+    return now_utc - timedelta(seconds=hold)

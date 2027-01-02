@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -186,30 +188,105 @@ def test_zero_hold_producer_keeps_timeout_protection_for_siblings() -> None:
         primary_frequency="1m",
     )
     now = STEP_1M + timedelta(milliseconds=100)
-    assert bar_dispatch_clock_closed_through(now, producer) is None
-    assert bar_dispatch_clock_closed_through(now, None) is None
+    assert bar_dispatch_clock_closed_through(now, producer) == now
+    assert bar_dispatch_clock_closed_through(now, None) == now
 
     barrier = BarDispatchBarrier(
         primary_instrument_ids_provider=lambda: set(expected),
         primary_frequency="1m",
         timeout=bar_dispatch_timeout("1m", producer),
     )
-    cutoff = bar_dispatch_clock_closed_through(now, producer)
-    releases, late = barrier.feed(
-        [_bar("INST-A", STEP_1M, Frequency.M_1)], now=now, clock_closed_through=cutoff
-    )
+    # Event-driven path leaves clock_closed_through=None so siblings are not dropped.
+    releases, late = barrier.feed([_bar("INST-A", STEP_1M, Frequency.M_1)], now=now)
     assert releases == [] and late == []
 
     sibling_now = STEP_1M + timedelta(seconds=1)
     releases, late = barrier.feed(
         [_bar("INST-B", STEP_1M, Frequency.M_1)],
         now=sibling_now,
-        clock_closed_through=bar_dispatch_clock_closed_through(sibling_now, producer),
     )
     assert late == []
     assert len(releases) == 1
     assert releases[0].force_advanced is False
     assert [b.instrument_id for b in releases[0].bars] == ["INST-A", "INST-B"]
+
+
+@pytest.mark.parametrize(("traded_count", "expected_forced"), [(48, False), (42, True), (47, True)])
+def test_zero_hold_hourly_partial_step_releases_on_clock_close(
+    traded_count: int, expected_forced: bool
+) -> None:
+    expected = {f"INST-{i:02d}" for i in range(48)}
+    producer = BarDataProducer(
+        instrument_ids=sorted(expected),
+        frequencies=["1h"],
+        primary_frequency="1h",
+    )
+    timeout = bar_dispatch_timeout("1h", producer)
+    assert timeout == timedelta(hours=1)
+    barrier = BarDispatchBarrier(
+        primary_instrument_ids_provider=lambda: set(expected),
+        primary_frequency="1h",
+        timeout=timeout,
+    )
+    hour_end = datetime(2027, 1, 1, 21, 0, 0, tzinfo=timezone.utc)
+    hour_bars = [
+        Bar(
+            instrument_id=f"INST-{i:02d}",
+            timestamp=hour_end - timedelta(hours=1),
+            frequency=Frequency.H_1,
+            open=1.0,
+            high=1.0,
+            low=1.0,
+            close=1.0,
+            volume=1.0,
+            is_sealed=True,
+        )
+        for i in range(traded_count)
+    ]
+
+    released_at: int | None = None
+    for s in range(0, 3 * 3600, 5):
+        now = hour_end + timedelta(seconds=s)
+        bars = hour_bars if s == 0 else []
+        cutoff = bar_dispatch_clock_closed_through(now, producer)
+        releases, late = barrier.feed(bars, now=now, clock_closed_through=cutoff)
+        assert late == []
+        if releases:
+            assert len(releases) == 1
+            release = releases[0]
+            assert release.step_timestamp == hour_end
+            assert release.force_advanced is expected_forced
+            assert len(release.bars) == traded_count
+            assert len(release.missing_instrument_ids) == 48 - traded_count
+            released_at = s
+            break
+
+    assert released_at == 0
+
+
+@pytest.mark.parametrize("bad_delay", [-1, -0.5, True, False, float("nan"), float("inf"), "30"])
+def test_bar_dispatch_clock_closed_through_rejects_invalid_hold(bad_delay: object) -> None:
+    fake_producer = cast(BarDataProducer, SimpleNamespace(max_sealing_delay_seconds=bad_delay))
+    with pytest.raises(ValueError):
+        bar_dispatch_clock_closed_through(STEP_1M, fake_producer)
+
+
+def test_bar_dispatch_clock_closed_through_normalizes_non_utc_dst_instant() -> None:
+    ny = ZoneInfo("America/New_York")
+    # 01:00 EST (fold=1) is 06:00 UTC; subtracting 30s must yield 05:59:30 UTC (not 04:59:30 UTC).
+    local_now = datetime(2026, 11, 1, 1, 0, tzinfo=ny, fold=1)
+    producer = BarDataProducer(
+        instrument_ids=["INST-A"],
+        frequencies=["1m"],
+        primary_frequency="1m",
+        sealing_delay_seconds_by_prefix={"INST-": 30},
+    )
+    cutoff = bar_dispatch_clock_closed_through(local_now, producer)
+    assert cutoff == datetime(2026, 11, 1, 5, 59, 30, tzinfo=timezone.utc)
+    assert cutoff.tzinfo is timezone.utc
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        bar_dispatch_clock_closed_through(datetime(2026, 11, 1, 1, 0), producer)
 
 
 def test_late_bar_after_clock_close_is_rejected_without_corrupting_release() -> None:
