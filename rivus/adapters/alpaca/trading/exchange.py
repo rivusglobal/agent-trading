@@ -20,11 +20,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
 import requests
@@ -55,6 +56,20 @@ from rivus.adapters.alpaca.constant import (
     ALPACA_SUB_DOLLAR_TICK,
 )
 from rivus.adapters.alpaca.descriptor import ALPACA_EQUITY
+from rivus.adapters.alpaca.trading.gateway_port import (
+    AlpacaGatewayAuthorityLostError,
+    AlpacaGatewayCancelOrderRequest,
+    AlpacaGatewayClosePositionRequest,
+    AlpacaGatewayMutationStatus,
+    AlpacaGatewayReadKind,
+    AlpacaGatewayReadRequest,
+    AlpacaGatewaySubmitOrderRequest,
+    AlpacaMutationGateway,
+    ManagedEnvSigningDeniedError,
+    adopted_alpaca_mutation_gateway,
+    alpaca_direct_signing_blocked,
+    require_unmanaged_alpaca_direct_signing,
+)
 from rivus.adapters.alpaca.types import AlpacaEnv
 from rivus.adapters.local.abandonable_http_adapter import never_sent
 from rivus.core.contracts.signal import SignalOrderType
@@ -171,7 +186,7 @@ class AlpacaOwnerAccount:
     admissions: tuple[OrderAdmissionGate, ...]
 
     def __post_init__(self) -> None:
-        if not self.access_token:
+        if not self.access_token and not alpaca_direct_signing_blocked():
             raise ValueError("an Alpaca OAuth access token is required")
         if not self.account_number:
             raise ValueError("the declared Alpaca account number is required")
@@ -227,6 +242,43 @@ def _text(value: Decimal) -> str:
     return format(value.normalize(), "f")
 
 
+@dataclass(frozen=True)
+class _GatewayJsonResponse:
+    """Minimal response wrapper exposing ``json()`` and ``status_code`` for gateway reads."""
+
+    _payload: dict[str, object] | list[object] | None
+    status_code: int = _HTTP_OK_FIRST
+    text: str = ""
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    def json(self) -> dict[str, object] | list[object] | None:
+        if isinstance(self._payload, dict):
+            return dict(self._payload)
+        if isinstance(self._payload, list):
+            return list(self._payload)
+        return self._payload
+
+
+def _resolve_gateway_read(path: str) -> tuple[AlpacaGatewayReadKind, dict[str, str]] | None:
+    if path == ALPACA_ACCOUNT_PATH:
+        return AlpacaGatewayReadKind.ACCOUNT, {}
+    if path == ALPACA_POSITIONS_PATH:
+        return AlpacaGatewayReadKind.POSITIONS, {}
+    positions_prefix = f"{ALPACA_POSITIONS_PATH}/"
+    if path.startswith(positions_prefix):
+        return AlpacaGatewayReadKind.POSITION, {"symbol": path.removeprefix(positions_prefix)}
+    if path == ALPACA_ORDERS_PATH:
+        return AlpacaGatewayReadKind.ORDERS, {}
+    orders_prefix = f"{ALPACA_ORDERS_PATH}/"
+    if path.startswith(orders_prefix):
+        return AlpacaGatewayReadKind.ORDER, {"order_id": path.removeprefix(orders_prefix)}
+    if path == ALPACA_ORDER_BY_CLIENT_ID_PATH:
+        return AlpacaGatewayReadKind.ORDER_BY_CLIENT_ID, {}
+    if path == ALPACA_ACTIVITIES_FILL_PATH:
+        return AlpacaGatewayReadKind.ACTIVITIES_FILL, {}
+    return None
+
+
 class AlpacaExchangeAdapter:
     """Orders, positions and account reads on the one Alpaca account an engine owner declared,
     for that engine's instruments. Thread-safe."""
@@ -240,27 +292,53 @@ class AlpacaExchangeAdapter:
         http_client: requests.Session | None = None,
         clock: SettleClock = time,
         data_base_url: str | None = None,
+        mutation_gateway: AlpacaMutationGateway | None = None,
     ) -> None:
-        self._account_number = account.account_number
-        self._instrument_ids = account.instrument_ids
-        self._admission = AllAdmissionGates(account.admissions)
-        self._base_url = account.env.trading_url
-        self._data_base_url = None if not data_base_url else data_base_url.rstrip("/")
-        self._headers = {"Authorization": f"Bearer {account.access_token}"}
-        self._session = http_client or requests.Session()
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._venue_ids: dict[str, str] = {}
-        # Our id of every order that may have reached Alpaca, answered or not.
-        self._posted: set[str] = set()
-        self._instruments: dict[str, str] = {}
-        # As the newest account read said; unknown counts as on.
-        self._may_short = True
-        # Our id -> a sent close call whose order is not known yet. It carries no id of ours.
-        self._closes: dict[str, _SentClose] = {}
-        # Our ids of closes whose order was only matched by what it looks like. Another order of
-        # the customer can look the same, so it is read but never cancelled.
-        self._matched: set[str] = set()
+        adopted_gateway = (
+            None if mutation_gateway is not None else adopted_alpaca_mutation_gateway()
+        )
+        self._mutation_gateway: AlpacaMutationGateway | None = (
+            mutation_gateway if mutation_gateway is not None else adopted_gateway
+        )
+        built = False
+        try:
+            self._account_number = account.account_number
+            self._instrument_ids = account.instrument_ids
+            self._admission = AllAdmissionGates(account.admissions)
+            self._paper = account.env is AlpacaEnv.PAPER
+            self._base_url = account.env.trading_url
+            self._data_base_url = None if not data_base_url else data_base_url.rstrip("/")
+            if self._mutation_gateway is None and not alpaca_direct_signing_blocked():
+                self._headers: dict[str, str] = {"Authorization": f"Bearer {account.access_token}"}
+            else:
+                self._headers = {}
+            self._session = http_client or requests.Session()
+            self._clock = clock
+            self._lock = threading.Lock()
+            self._venue_ids: dict[str, str] = {}
+            # Our id of every order that may have reached Alpaca, answered or not.
+            self._posted: set[str] = set()
+            self._instruments: dict[str, str] = {}
+            # As the newest account read said; unknown counts as on.
+            self._may_short = True
+            # Our id -> a sent close call whose order is not known yet. It carries no id of ours.
+            self._closes: dict[str, _SentClose] = {}
+            # Our ids of closes whose order was only matched by what it looks like. Another order
+            # of the customer can look the same, so it is read but never cancelled.
+            self._matched: set[str] = set()
+            built = True
+        finally:
+            if not built and adopted_gateway is not None:
+                adopted_gateway.close()
+
+    def close(self) -> None:
+        """Release the signing gateway socket (if any) and the HTTP session."""
+        gateway = self._mutation_gateway
+        try:
+            if gateway is not None:
+                gateway.close()
+        finally:
+            self._session.close()
 
     def submit_order(self, order: Order) -> OrderSubmission:
         """Send the order once. An exit that is refused goes out again as far as the other open
@@ -361,12 +439,15 @@ class AlpacaExchangeAdapter:
 
     def _open_orders(self, ticker: str) -> list[Order]:
         """Every open order of ``ticker``; only a limit order has a ``limit_price`` here."""
-        rows: list[dict[str, Any]] = self._read(
-            "GET",
-            ALPACA_ORDERS_PATH,
-            {"status": "open", "symbols": ticker, "limit": str(ALPACA_OPEN_ORDERS_PAGE_LIMIT)},
-            ALPACA_CONNECT_TIMEOUT_SECONDS,
-        ).json()
+        rows = cast(
+            list[dict[str, Any]],
+            self._read(
+                "GET",
+                ALPACA_ORDERS_PATH,
+                {"status": "open", "symbols": ticker, "limit": str(ALPACA_OPEN_ORDERS_PAGE_LIMIT)},
+                ALPACA_CONNECT_TIMEOUT_SECONDS,
+            ).json(),
+        )
         return [self._open_order(ticker, row) for row in rows if row["symbol"].upper() == ticker]
 
     def _open_order(self, ticker: str, row: Mapping[str, Any]) -> Order:
@@ -417,6 +498,15 @@ class AlpacaExchangeAdapter:
             self._posted.add(order.order_id)
         best_bid, best_ask, quote_as_of = self._read_latest_quote(payload["symbol"])
         sent_at = datetime.now(timezone.utc)
+        telemetry = _DeclineTelemetry(
+            sent_at=sent_at,
+            best_bid=best_bid,
+            best_ask=best_ask,
+            quote_as_of=quote_as_of,
+        )
+        if self._mutation_gateway is not None:
+            return self._submit_via_gateway(order, payload, telemetry=telemetry)
+        self._require_direct_signing_allowed("AlpacaExchangeAdapter._send")
         try:
             response = self._session.request(
                 "POST",
@@ -431,12 +521,7 @@ class AlpacaExchangeAdapter:
                     order,
                     OrderDeclineReason.VENUE_UNREACHABLE,
                     f"Alpaca unreachable, order not sent ({type(exc).__name__})",
-                    telemetry=_DeclineTelemetry(
-                        sent_at=sent_at,
-                        best_bid=best_bid,
-                        best_ask=best_ask,
-                        quote_as_of=quote_as_of,
-                    ),
+                    telemetry=telemetry,
                 )
             answer = PlaceAnswer(None, None, None, type(exc).__name__)
         else:
@@ -454,6 +539,64 @@ class AlpacaExchangeAdapter:
             with self._lock:
                 self._venue_ids[order.order_id] = submission.exchange_order_id
         return submission
+
+    def _submit_via_gateway(
+        self,
+        order: Order,
+        payload: Mapping[str, str],
+        *,
+        telemetry: _DeclineTelemetry,
+    ) -> OrderSubmission:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "AlpacaExchangeAdapter._submit_via_gateway", reason="gateway_missing"
+            )
+        request = AlpacaGatewaySubmitOrderRequest(
+            operation_id=f"sub-{order.order_id}-{uuid.uuid4().hex[:12]}",
+            client_order_id=payload["client_order_id"],
+            symbol=payload["symbol"],
+            qty=payload["qty"],
+            side=payload["side"],
+            order_type=payload["type"],
+            time_in_force=payload["time_in_force"],
+            limit_price=payload.get("limit_price"),
+            paper=self._paper,
+        )
+        outcome = gateway.submit_mutation(request)
+        detail = scrub_telemetry_text(outcome.detail) or ""
+        if outcome.status is AlpacaGatewayMutationStatus.AUTHORITY_LOST:
+            raise AlpacaGatewayAuthorityLostError(detail, quarantined=outcome.quarantined)
+        if outcome.status is AlpacaGatewayMutationStatus.AMBIGUOUS:
+            raise OrderStateUnknownError(
+                f"Alpaca gateway submit outcome ambiguous for {order.order_id} ({detail})"
+            )
+        if outcome.status is AlpacaGatewayMutationStatus.DECLINED:
+            return OrderSubmission(
+                order_id=order.order_id,
+                success=False,
+                error_message=detail,
+                decline_reason=OrderDeclineReason.VENUE_REJECTED,
+                sent_at=telemetry.sent_at,
+                best_bid=telemetry.best_bid,
+                best_ask=telemetry.best_ask,
+                quote_as_of=telemetry.quote_as_of,
+            )
+        if not outcome.venue_order_id:
+            raise OrderStateUnknownError(
+                f"Alpaca gateway accepted submit for {order.order_id} without venue_order_id"
+            )
+        with self._lock:
+            self._venue_ids[order.order_id] = outcome.venue_order_id
+        return OrderSubmission(
+            order_id=order.order_id,
+            success=True,
+            exchange_order_id=outcome.venue_order_id,
+            sent_at=telemetry.sent_at,
+            best_bid=telemetry.best_bid,
+            best_ask=telemetry.best_ask,
+            quote_as_of=telemetry.quote_as_of,
+        )
 
     def _close(self, order: Order) -> OrderSubmission:
         """Exit through Alpaca's close call, which acts on the position it finds and so cannot open
@@ -473,8 +616,17 @@ class AlpacaExchangeAdapter:
         sent = _SentClose(
             ticker, quantity, datetime.now(timezone.utc), position_before=order.position_before
         )
+        telemetry = _DeclineTelemetry(
+            sent_at=sent.sent_at,
+            best_bid=best_bid,
+            best_ask=best_ask,
+            quote_as_of=quote_as_of,
+        )
         with self._lock:
             self._closes[order.order_id] = sent
+        if self._mutation_gateway is not None:
+            return self._close_via_gateway(order, sent, telemetry=telemetry)
+        self._require_direct_signing_allowed("AlpacaExchangeAdapter._close")
         try:
             response = self._session.request(
                 "DELETE",
@@ -490,12 +642,7 @@ class AlpacaExchangeAdapter:
                     order,
                     OrderDeclineReason.VENUE_UNREACHABLE,
                     f"Alpaca unreachable, close not sent ({type(exc).__name__})",
-                    telemetry=_DeclineTelemetry(
-                        sent_at=sent.sent_at,
-                        best_bid=best_bid,
-                        best_ask=best_ask,
-                        quote_as_of=quote_as_of,
-                    ),
+                    telemetry=telemetry,
                 )
             answer = PlaceAnswer(None, None, None, type(exc).__name__)
         else:
@@ -516,12 +663,71 @@ class AlpacaExchangeAdapter:
         self._close_answered(order.order_id, submission.exchange_order_id)
         return submission
 
+    def _close_via_gateway(
+        self,
+        order: Order,
+        sent: _SentClose,
+        *,
+        telemetry: _DeclineTelemetry,
+    ) -> OrderSubmission:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "AlpacaExchangeAdapter._close_via_gateway", reason="gateway_missing"
+            )
+        request = AlpacaGatewayClosePositionRequest(
+            operation_id=f"cls-{order.order_id}-{uuid.uuid4().hex[:12]}",
+            symbol=sent.ticker,
+            qty=_text(sent.quantity),
+            paper=self._paper,
+        )
+        outcome = gateway.close_position_mutation(request)
+        detail = scrub_telemetry_text(outcome.detail) or ""
+        if outcome.status is AlpacaGatewayMutationStatus.AUTHORITY_LOST:
+            raise AlpacaGatewayAuthorityLostError(detail, quarantined=outcome.quarantined)
+        if outcome.status is AlpacaGatewayMutationStatus.AMBIGUOUS:
+            raise OrderStateUnknownError(
+                f"Alpaca gateway close_position outcome ambiguous for {order.order_id} ({detail})"
+            )
+        if outcome.status is AlpacaGatewayMutationStatus.DECLINED:
+            self._close_answered(order.order_id, None)
+            return OrderSubmission(
+                order_id=order.order_id,
+                success=False,
+                error_message=detail,
+                decline_reason=OrderDeclineReason.VENUE_REJECTED,
+                sent_at=telemetry.sent_at,
+                best_bid=telemetry.best_bid,
+                best_ask=telemetry.best_ask,
+                quote_as_of=telemetry.quote_as_of,
+            )
+        if not outcome.venue_order_id:
+            raise OrderStateUnknownError(
+                f"Alpaca gateway accepted close_position for {order.order_id} "
+                "without venue_order_id"
+            )
+        self._close_answered(order.order_id, outcome.venue_order_id)
+        return OrderSubmission(
+            order_id=order.order_id,
+            success=True,
+            exchange_order_id=outcome.venue_order_id,
+            sent_at=telemetry.sent_at,
+            best_bid=telemetry.best_bid,
+            best_ask=telemetry.best_ask,
+            quote_as_of=telemetry.quote_as_of,
+        )
+
     def _read_latest_quote(
         self, ticker: str
     ) -> tuple[Decimal | None, Decimal | None, datetime | None]:
         """Optional tight-timeout fail-open BBO lookup when data egress is permitted."""
-        if self._data_base_url is None:
+        if (
+            self._data_base_url is None
+            or self._mutation_gateway is not None
+            or alpaca_direct_signing_blocked()
+        ):
             return None, None, None
+        self._require_direct_signing_allowed("AlpacaExchangeAdapter._read_latest_quote")
         url = f"{self._data_base_url}/v2/stocks/{ticker}/quotes/latest"
         try:
             response = self._session.request(
@@ -568,17 +774,20 @@ class AlpacaExchangeAdapter:
     def _close_orders(self, sent: _SentClose, budget: float | None) -> list[dict[str, Any]]:
         """The orders ``sent`` can have made: market sells of its size, made while the call ran,
         that are no other order of ours. The newest page is enough, it reaches past the send."""
-        rows: list[dict[str, Any]] = self._read(
-            "GET",
-            ALPACA_ORDERS_PATH,
-            {
-                "status": "all",
-                "symbols": sent.ticker,
-                "direction": "desc",
-                "limit": str(ALPACA_OPEN_ORDERS_PAGE_LIMIT),
-            },
-            budget,
-        ).json()
+        rows = cast(
+            list[dict[str, Any]],
+            self._read(
+                "GET",
+                ALPACA_ORDERS_PATH,
+                {
+                    "status": "all",
+                    "symbols": sent.ticker,
+                    "direction": "desc",
+                    "limit": str(ALPACA_OPEN_ORDERS_PAGE_LIMIT),
+                },
+                budget,
+            ).json(),
+        )
         with self._lock:
             known = set(self._venue_ids.values())
         first = sent.sent_at - ALPACA_CLOCK_SKEW
@@ -1132,6 +1341,8 @@ class AlpacaExchangeAdapter:
 
     def _cancel(self, venue_id: str) -> bool:
         """DELETE the order; ``True`` only on Alpaca's 204 (cancel accepted)."""
+        if self._mutation_gateway is not None:
+            return self._cancel_via_gateway(venue_id)
         try:
             response = self._read("DELETE", f"{ALPACA_ORDERS_PATH}/{venue_id}", None, None)
         except (AlpacaApiError, requests.exceptions.RequestException) as exc:
@@ -1141,6 +1352,33 @@ class AlpacaExchangeAdapter:
             )
             return False
         return response.status_code == _HTTP_NO_CONTENT
+
+    def _cancel_via_gateway(self, venue_id: str) -> bool:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "AlpacaExchangeAdapter._cancel_via_gateway", reason="gateway_missing"
+            )
+        request = AlpacaGatewayCancelOrderRequest(
+            operation_id=f"cxl-{venue_id}-{uuid.uuid4().hex[:12]}",
+            venue_order_id=venue_id,
+            paper=self._paper,
+        )
+        outcome = gateway.cancel_mutation(request)
+        detail = scrub_telemetry_text(outcome.detail) or ""
+        if outcome.status is AlpacaGatewayMutationStatus.AUTHORITY_LOST:
+            raise AlpacaGatewayAuthorityLostError(detail, quarantined=outcome.quarantined)
+        if outcome.status is AlpacaGatewayMutationStatus.AMBIGUOUS:
+            raise OrderStateUnknownError(
+                f"Alpaca gateway cancel outcome ambiguous for {venue_id} ({detail})"
+            )
+        if outcome.status is AlpacaGatewayMutationStatus.ACCEPTED:
+            return True
+        logger.warning(
+            "alpaca_cancel_failed_gateway",
+            extra={"venue_order_id": venue_id, "detail": detail},
+        )
+        return False
 
     def _bind(self, instrument_id: str) -> str:
         """Bind ``instrument_id`` to its ticker; two instruments on one ticker raise, because one
@@ -1157,14 +1395,14 @@ class AlpacaExchangeAdapter:
             return self._instruments[ticker]
 
     def _rows(self, path: str, params: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = self._found("GET", path, params).json()
-        return rows
+        return cast(list[dict[str, Any]], self._found("GET", path, params).json())
 
     def _object(self, path: str) -> dict[str, Any]:
-        body: dict[str, Any] = self._found("GET", path, None).json()
-        return body
+        return cast(dict[str, Any], self._found("GET", path, None).json())
 
-    def _found(self, method: str, path: str, params: Mapping[str, str] | None) -> requests.Response:
+    def _found(
+        self, method: str, path: str, params: Mapping[str, str] | None
+    ) -> requests.Response | _GatewayJsonResponse:
         response = self._read(method, path, params, None)
         if response.status_code == _HTTP_NOT_FOUND:
             raise AlpacaApiError(f"{method} {path}: not found", _HTTP_NOT_FOUND)
@@ -1176,16 +1414,57 @@ class AlpacaExchangeAdapter:
         response = self._read("GET", path, params, budget)
         if response.status_code == _HTTP_NOT_FOUND:
             return None
-        body: dict[str, Any] = response.json()
-        return body
+        return cast(dict[str, Any], response.json())
+
+    def _require_direct_signing_allowed(self, caller: str) -> None:
+        if self._mutation_gateway is not None:
+            raise ManagedEnvSigningDeniedError(caller, reason="gateway_mode_no_local_signing")
+        require_unmanaged_alpaca_direct_signing(caller)
+
+    def _read_via_gateway(
+        self,
+        method: str,
+        path: str,
+        params: Mapping[str, str] | None,
+    ) -> _GatewayJsonResponse:
+        gateway = self._mutation_gateway
+        if gateway is None:
+            raise ManagedEnvSigningDeniedError(
+                "AlpacaExchangeAdapter._read_via_gateway", reason="gateway_missing"
+            )
+        if method != "GET":
+            raise ManagedEnvSigningDeniedError(
+                "AlpacaExchangeAdapter._read_via_gateway", reason="disallowed_read_method"
+            )
+        resolved = _resolve_gateway_read(path)
+        if resolved is None:
+            raise ManagedEnvSigningDeniedError(
+                "AlpacaExchangeAdapter._read_via_gateway", reason="disallowed_read_path"
+            )
+        kind, path_params = resolved
+        reply = gateway.read(
+            AlpacaGatewayReadRequest(
+                kind=kind,
+                params={} if params is None else dict(params),
+                path_params=path_params,
+                paper=self._paper,
+            )
+        )
+        status = reply.http_status
+        if _HTTP_OK_FIRST <= status < _HTTP_OK_END or status == _HTTP_NOT_FOUND:
+            return _GatewayJsonResponse(reply.payload, status_code=status)
+        raise AlpacaApiError(f"GET {path}: HTTP {status}", status)
 
     def _read(
         self, method: str, path: str, params: Mapping[str, str] | None, budget: float | None
-    ) -> requests.Response:
+    ) -> requests.Response | _GatewayJsonResponse:
         """A read or cancel: a 2xx or 404 is returned; anything else but a 429, 5xx or timeout
         raises ``AlpacaApiError``, and those are retried up to ``ALPACA_READ_ATTEMPTS`` in all.
         A ``budget`` (seconds left before a settle deadline) allows one attempt and caps each wait
         (connect, per receive) at it."""
+        if self._mutation_gateway is not None:
+            return self._read_via_gateway(method, path, params)
+        self._require_direct_signing_allowed("AlpacaExchangeAdapter._read")
         attempts = ALPACA_READ_ATTEMPTS if budget is None else 1
         cap = ALPACA_READ_TIMEOUT_SECONDS if budget is None else budget
         timeout = (min(ALPACA_CONNECT_TIMEOUT_SECONDS, cap), min(ALPACA_READ_TIMEOUT_SECONDS, cap))
@@ -1209,7 +1488,10 @@ class AlpacaExchangeAdapter:
                 return response
             retryable = status in UNCLEAR_CLIENT_STATUSES or status >= _HTTP_SERVER_ERROR
             if last or not retryable:
-                raise AlpacaApiError(f"{method} {path}: HTTP {status}: {response.text}", status)
+                raise AlpacaApiError(
+                    f"{method} {path}: HTTP {status}: {scrub_telemetry_text(response.text) or ''}",
+                    status,
+                )
             hint = parse_retry_after_seconds(response.headers.get(RETRY_AFTER_HEADER))
             self._clock.sleep(hint if hint is not None else ALPACA_READ_BACKOFF_SECONDS * attempt)
         raise AlpacaApiError(f"{method} {path}: no attempt was made")
