@@ -149,7 +149,7 @@ def daily_basic_field_definitions() -> list[FieldDefinition]:
             alignment_policy=AlignmentPolicy.FFILL,
             carry=UNBOUNDED_CARRY,
             description=_DAILY_BASIC_DESCRIPTIONS[name],
-            access_scope=AccessScope.INTERNAL_RESEARCH,
+            access_scope=AccessScope.PUBLIC,
         )
         for name in DAILY_BASIC_FIELD_NAMES
     ]
@@ -163,7 +163,7 @@ def margin_detail_field_definitions() -> list[FieldDefinition]:
             alignment_policy=AlignmentPolicy.FFILL,
             carry=UNBOUNDED_CARRY,
             description=_MARGIN_DETAIL_DESCRIPTIONS[name],
-            access_scope=AccessScope.INTERNAL_RESEARCH,
+            access_scope=AccessScope.PUBLIC,
         )
         for name in MARGIN_DETAIL_FIELD_NAMES
     ]
@@ -177,7 +177,7 @@ def stock_basic_field_definitions() -> list[FieldDefinition]:
             alignment_policy=AlignmentPolicy.FFILL,
             carry=UNBOUNDED_CARRY,
             description=_STOCK_BASIC_DESCRIPTIONS[name],
-            access_scope=AccessScope.INTERNAL_RESEARCH,
+            access_scope=AccessScope.PUBLIC,
         )
         for name in STOCK_BASIC_FIELD_NAMES
     ]
@@ -191,7 +191,7 @@ def hk_hold_field_definitions() -> list[FieldDefinition]:
             alignment_policy=AlignmentPolicy.FFILL,
             carry=UNBOUNDED_CARRY,
             description=_HK_HOLD_DESCRIPTIONS[name],
-            access_scope=AccessScope.INTERNAL_RESEARCH,
+            access_scope=AccessScope.PUBLIC,
         )
         for name in HK_HOLD_FIELD_NAMES
     ]
@@ -211,7 +211,7 @@ DAILY_BASIC_SOURCE = IngestionSource(
     daily_max_window_days=TUSHARE_DAILY_MAX_WINDOW_DAYS,
     dry_run_backfill=True,
     cli_name="tushare-daily-basic",
-    access_scope=AccessScope.INTERNAL_RESEARCH,
+    access_scope=AccessScope.PUBLIC,
     description=(
         "Tushare Pro daily_basic A-share float market cap, float shares, free-float turnover, "
         "PE TTM, and PB (daily-maintained and dry-run/execute backfill; TUSHARE_TOKEN optional)."
@@ -238,7 +238,7 @@ MARGIN_DETAIL_SOURCE = IngestionSource(
     daily_max_window_days=TUSHARE_DAILY_MAX_WINDOW_DAYS,
     dry_run_backfill=True,
     cli_name="tushare-margin-detail",
-    access_scope=AccessScope.INTERNAL_RESEARCH,
+    access_scope=AccessScope.PUBLIC,
     description=(
         "Tushare Pro margin_detail A-share security-level margin balance, margin buy, short "
         "balance, and short volume stamped at T+1 pre-open 00:30 UTC (daily-maintained and "
@@ -267,7 +267,7 @@ STOCK_BASIC_SOURCE = IngestionSource(
     daily_max_window_days=TUSHARE_STOCK_BASIC_DAILY_MAX_WINDOW_DAYS,
     dry_run_backfill=True,
     cli_name="tushare-stock-basic",
-    access_scope=AccessScope.INTERNAL_RESEARCH,
+    access_scope=AccessScope.PUBLIC,
     description=(
         "Tushare Pro stock_basic A-share numeric CSRC sector and industry classification codes "
         "(daily-maintained and dry-run/execute backfill; TUSHARE_TOKEN optional)."
@@ -294,7 +294,7 @@ HK_HOLD_SOURCE = IngestionSource(
     daily_max_window_days=TUSHARE_DAILY_MAX_WINDOW_DAYS,
     dry_run_backfill=True,
     cli_name="tushare-hk-hold",
-    access_scope=AccessScope.INTERNAL_RESEARCH,
+    access_scope=AccessScope.PUBLIC,
     description=(
         "Tushare Pro hk_hold Stock Connect northbound holding ratio and share volume "
         "(daily pre-2024-08-19 stamped T+1 pre-open 00:30 UTC; quarterly from 2024-08-19 "

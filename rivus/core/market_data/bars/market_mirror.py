@@ -15,18 +15,22 @@ MARKET_MIRROR_SHARE_SUBDIR = "market"
 
 # Internal-research cold-store bar prefixes that must never enter the public /market mirror.
 INTERNAL_BARS_PREFIX = "internal_bars/"
+# Retained namespace constants for callers still referencing these names.
 INTERNAL_TUSHARE_BARS_PREFIX = "internal_bars/tushare/"
 INTERNAL_TUSHARE_CLIENT_PREFIX = "tushare_"
-_MIRROR_EXCLUDED_INSTRUMENT_PREFIXES = ("tushare_ashare:", "tushare_index:")
+_MIRROR_EXCLUDED_INSTRUMENT_PREFIXES: tuple[str, ...] = ()
 
 
 def is_mirror_excluded_bar_key(key: str) -> bool:
-    """Return True when ``key`` belongs to internal-research bars or Tushare namespaces."""
+    """Return True when ``key`` belongs to an internal-research bar namespace."""
     normalized = key.lstrip("/")
-    if normalized.startswith((INTERNAL_BARS_PREFIX, INTERNAL_TUSHARE_CLIENT_PREFIX)):
+    if normalized.startswith(INTERNAL_BARS_PREFIX):
         return True
-    blocked_prefixes = (INTERNAL_TUSHARE_CLIENT_PREFIX, *_MIRROR_EXCLUDED_INSTRUMENT_PREFIXES)
-    return any(segment.startswith(blocked_prefixes) for segment in normalized.split("/") if segment)
+    return any(
+        segment.startswith(_MIRROR_EXCLUDED_INSTRUMENT_PREFIXES)
+        for segment in normalized.split("/")
+        if segment
+    )
 
 
 def mirrored_name(key: str, modified: float) -> str:
