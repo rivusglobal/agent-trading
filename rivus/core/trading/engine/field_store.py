@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Dict, List, Mapping
 from rivus.core.market_data.catalog.field_store import builtin_bar_field_definitions
 from rivus.core.market_data.fields.constant import FIELDS_DIRNAME, RIVUS_DATABASE_DIRNAME
 from rivus.core.market_data.fields.field.freshness_policy import freshness_policy_for
+from rivus.core.market_data.fields.field.series_writer import FieldObservationBuffer
 from rivus.core.market_data.fields.field.store import (
     FieldSeriesPolicy,
     FieldStore,
@@ -63,6 +64,7 @@ def build_engine_field_store(
     effective_fields: Mapping[str, "FieldDefinition"],
     inline_live_field_names: frozenset[str] = frozenset(),
     retention: int = ENGINE_FIELD_RETENTION,
+    observation_buffer: FieldObservationBuffer | None = None,
 ) -> "tuple[FieldStore, Path]":
     """Construct the engine-owned :class:`FieldStore` and return it with its root.
 
@@ -167,7 +169,10 @@ def build_engine_field_store(
             ),
         ),
         policy=FieldSeriesPolicy(
-            live_bars=historical_bars, retention=retention, carry_route=CarryRoute.ENGINE
+            live_bars=historical_bars,
+            retention=retention,
+            carry_route=CarryRoute.ENGINE,
+            observation_buffer=observation_buffer,
         ),
     )
     return store, event_root

@@ -36,6 +36,7 @@ import hashlib
 import logging
 import math
 import re
+from array import array
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -76,7 +77,12 @@ from rivus.core.market_data.fields.field.series_view import (
     SeriesView,
 )
 from rivus.core.market_data.fields.field.series_writer import (
+    BufferedSeriesMeta,
     DeriveFrame,
+    FieldObservationBuffer,
+    FlushResult,
+    StrictAppendGuard,
+    merge_series_columns,
     read_series_frame,
     remove_series_file,
     remove_series_under_claim,
@@ -415,6 +421,7 @@ class FieldSeriesPolicy:
     frozen_history: bool = False
     carry_route: CarryRoute | None = None
     interior_hole_fill: Callable[[str], bool] | None = None
+    observation_buffer: FieldObservationBuffer | None = None
 
 
 _DEFAULT_LOCATION = FieldStoreLocation()
@@ -546,6 +553,7 @@ class FieldStore:
         self._warned_split_gaps: dict[tuple[str, str], datetime] = {}
         self._asof_bar_day_cache: tuple[datetime, date] | None = None
         self._external_views = ExternalViews(policy.frozen_history)
+        self._observation_buffer = policy.observation_buffer
         self._retention = policy.retention
         # Single-step cache for grid points shared across instruments/fields at one ``asof``.
         self._step_points_asof: datetime | None = None
@@ -586,10 +594,39 @@ class FieldStore:
         """Whether this store was explicitly opted into reading/writing a per-user private root."""
         return self._allow_private_root
 
+    def _has_buffered_series(self, path: Path) -> bool:
+        return self._observation_buffer is not None and self._observation_buffer.has_pending(path)
+
+    def _is_canonical_write(self, name: str) -> bool:
+        return (
+            name not in self._event_field_names
+            and self._root.resolve() == canonical_field_root().resolve()
+        )
+
+    def _read_external_view(self, path: Path) -> SeriesView | None:
+        buffer = self._observation_buffer
+        if buffer is None:
+            return self._external_views.view(path)
+        while True:
+            snap = buffer.snapshot(path)
+            disk_view = self._external_views.view(path)
+            if not snap.observations:
+                return disk_view
+            if buffer.generation(path) == snap.generation:
+                disk_ts = [] if disk_view is None else disk_view.timestamps
+                disk_vals: Sequence[float] = [] if disk_view is None else disk_view.values
+                timestamps, values = merge_series_columns(
+                    disk_ts,
+                    disk_vals,
+                    snap.observations,
+                    retention=snap.retention,
+                )
+                return SeriesView(timestamps, array("d", values), 0, 0)
+
     def series_exists(self, name: str, instrument_id: str) -> bool:
         """Whether a series file exists for ``(name, instrument_id)`` under this store's root."""
         path = self._read_series_path(name, instrument_id)
-        return path is not None and path.exists()
+        return path is not None and (self._has_buffered_series(path) or path.exists())
 
     def existing_series_keys(self, pairs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Subset of ``pairs`` whose series file exists, via one directory scan per field dir."""
@@ -631,6 +668,13 @@ class FieldStore:
             ]
             if remaining:
                 existing |= _scan(remaining, self._private_series_path)
+        if self._observation_buffer is not None:
+            for name, instrument_id in unique_pairs:
+                if (name, instrument_id) in existing:
+                    continue
+                path = self._series_path_for_read(name, instrument_id)
+                if path is not None and self._observation_buffer.has_pending(path):
+                    existing.add((name, instrument_id))
         return existing
 
     def _storage_name(self, name: str) -> str:
@@ -670,7 +714,7 @@ class FieldStore:
     def _read_series_path(self, name: str, instrument_id: str) -> Path | None:
         primary = self._series_path_for_read(name, instrument_id)
         if (
-            (primary is not None and primary.exists())
+            (primary is not None and (self._has_buffered_series(primary) or primary.exists()))
             or self._private_root is None
             or not self._allow_private_root
             or name in self._event_field_names
@@ -745,7 +789,7 @@ class FieldStore:
                 self._assert_quote_volume_covered(instrument_id, name, view)
             return view
         path = self._read_series_path(name, instrument_id)
-        view = None if path is None else self._external_views.view(path)
+        view = None if path is None else self._read_external_view(path)
         if view is None:
             raise FieldCoverageError(name, instrument_id, FIELD_BACKFILL_HINT)
         return view
@@ -813,7 +857,7 @@ class FieldStore:
             if recorded_asof == asof:
                 return had_unknown
         path = self._read_series_path(name, instrument_id)
-        view = None if path is None else self._external_views.view(path)
+        view = None if path is None else self._read_external_view(path)
         if view is None:
             return False
         cut = _availability_cut(view.timestamps, asof)
@@ -1042,7 +1086,7 @@ class FieldStore:
         """Every row exactly as stored (no split adjustment): for writers and series copies."""
         self._definition(name)
         path = self._read_series_path(name, instrument_id)
-        view = None if path is None else self._external_views.view(path)
+        view = None if path is None else self._read_external_view(path)
         if view is None:
             raise FieldCoverageError(name, instrument_id, FIELD_BACKFILL_HINT)
         return [
@@ -1407,6 +1451,32 @@ class FieldStore:
         for observation in observations:
             _require_utc(observation.timestamp, "observation.timestamp")
 
+        buffer = self._observation_buffer
+        if buffer is not None and not self._is_canonical_write(name):
+            storage_name = self._storage_name(name)
+            path = self._series_path(name, instrument_id)
+            base, _label = self._series_base_and_label(name)
+            meta = BufferedSeriesMeta(
+                field_name=storage_name,
+                root=base,
+                retention=self._retention,
+            )
+            while True:
+                expected_gen = buffer.generation(path)
+                disk_view = self._external_views.view(path)
+                disk_tail = (
+                    disk_view.timestamps[-1]
+                    if disk_view is not None and disk_view.timestamps
+                    else None
+                )
+                if buffer.append_strict_many(
+                    path,
+                    observations,
+                    meta=meta,
+                    guard=StrictAppendGuard(min_after=disk_tail, expected_gen=expected_gen),
+                ):
+                    return
+
         new_rows = self._observation_frame(observations)
         retention = self._retention
 
@@ -1571,19 +1641,40 @@ class FieldStore:
         self._definition(name)
         storage_name = self._storage_name(name)
         path = self._series_path(name, instrument_id)
-        if (
-            name not in self._event_field_names
-            and self._root.resolve() == canonical_field_root().resolve()
-        ):
+        if self._is_canonical_write(name):
             if not series_root_is_shared(self._root):
                 raise NodeLocalSeriesRootError(self._root, storage_name, instrument_id)
             removed = remove_series_under_claim(
                 path, storage_name, canonical_field_instrument_id(instrument_id)
             )
         else:
+            if self._observation_buffer is not None:
+                self._observation_buffer.discard(path)
             removed = remove_series_file(path)
         self._external_views.invalidate(path)
         return removed
+
+    def pending_observation_count(
+        self, *, field_name: str | None = None, root: Path | None = None
+    ) -> int:
+        """Return total unflushed buffered observations (queued plus in-flight)."""
+        if self._observation_buffer is None:
+            return 0
+        mapped_field = None if field_name is None else self._storage_name(field_name)
+        return self._observation_buffer.pending_count(field_name=mapped_field, root=root)
+
+    def flush_observations(
+        self, *, field_name: str | None = None, root: Path | None = None
+    ) -> FlushResult:
+        """Flush buffered observations to parquet atomically (one write per target file)."""
+        if self._observation_buffer is None:
+            return FlushResult(flushed_paths=(), rows_written=0)
+        mapped_field = None if field_name is None else self._storage_name(field_name)
+        return self._observation_buffer.flush(
+            field_name=mapped_field,
+            root=root,
+            on_flushed=self._external_views.invalidate,
+        )
 
     @staticmethod
     def _observation_frame(observations: Sequence[FieldObservation]) -> pd.DataFrame:
@@ -1649,10 +1740,7 @@ class FieldStore:
         self._require_writable()
         storage_name = self._storage_name(name)
         path = self._series_path(name, instrument_id)
-        if (
-            name not in self._event_field_names
-            and self._root.resolve() == canonical_field_root().resolve()
-        ):
+        if self._is_canonical_write(name):
             write_series_under_claim(
                 path,
                 storage_name,
@@ -1660,6 +1748,10 @@ class FieldStore:
                 self._refuse_node_local_write(storage_name, instrument_id, derive),
             )
         else:
+            if self._observation_buffer is not None:
+                self._observation_buffer.flush_paths(
+                    (path,), on_flushed=self._external_views.invalidate
+                )
             write_series_file(path, derive)
         self._external_views.invalidate(path)
 
