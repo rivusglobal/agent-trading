@@ -23,11 +23,11 @@ from datetime import date, datetime, timedelta, timezone
 from rivus.adapters.espn.market_data import nba_data_client
 from rivus.adapters.espn.market_data.nba_gamestate_fetcher import EspnNbaGamestateFetcher
 from rivus.adapters.polymarket.constant import CLIENT_NBA_GAME_BARS
-from rivus.adapters.polymarket.discovery.nba_universe_filter import NBA_INSTRUMENT_PREFIX
 from rivus.adapters.polymarket.game_markets.nba_bar_ingest import run_nba_bar_ingest
 from rivus.adapters.polymarket.game_markets.nba_bar_ingest_result import NbaBarIngestResult
 from rivus.adapters.polymarket.game_markets.nba_types import NbaBarIngestRequest
 from rivus.adapters.polymarket.game_markets.sports_bar_ingest import played_recently
+from rivus.adapters.polymarket.instrument_prefix import NBA_INSTRUMENT_PREFIX
 from rivus.core.market_data.bars.ensure.bar_ensure_request import BarEnsureRequest
 from rivus.core.market_data.bars.ensure.constant import CLIENT_VENUE_NBA_GAMESTATE
 from rivus.core.market_data.bars.ensure.outcome import OutcomeStatus

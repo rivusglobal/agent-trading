@@ -222,6 +222,69 @@ def test_fetch_game_trades_closes_only_client_it_creates(
     assert (shared.connects, shared.calls, shared.disconnects) == (0, 2, 0)
 
 
+def test_fetch_token_trades_and_trade_event_contracts() -> None:
+    kickoff = datetime(2026, 3, 19, 18, 0, tzinfo=_UTC)
+    game = _live_game(1, kickoff)
+    expected_trade = _sample_trade(game, kickoff, 1)
+    created: list[_FactoryClient] = []
+
+    class _FactoryClient(PolymarketDataClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lifecycle: list[str] = []
+            created.append(self)
+
+        async def connect(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            self.lifecycle.append("connect")
+
+        async def disconnect(self) -> None:
+            self.lifecycle.append("disconnect")
+
+        async def get_trades_combined(
+            self,
+            condition_id: str,
+            yes_token_id: str,
+            no_token_id: str,
+            start_ts: int,
+            end_ts: int,
+        ) -> list[PolymarketTrade]:
+            assert (condition_id, yes_token_id, no_token_id, start_ts, end_ts) == (
+                "cond",
+                "yes",
+                "no",
+                10,
+                20,
+            )
+            self.lifecycle.append("fetch")
+            return [expected_trade]
+
+    with pytest.raises(ValueError, match="game g1 has no resolved tokens"):
+        tape_mod.fetch_token_trades(
+            tape_mod.MarketTokenIds(None, "yes", "no", label="game g1"), 10, 20
+        )
+
+    trades = tape_mod.fetch_token_trades(
+        tape_mod.MarketTokenIds("cond", "yes", "no", label="game g1"),
+        10,
+        20,
+        client_factory=_FactoryClient,
+    )
+    assert trades == [expected_trade]
+    assert len(created) == 1
+    assert created[0].lifecycle == ["connect", "fetch", "disconnect"]
+
+    default_event = tape_mod.game_trade_event(game, expected_trade, 7)
+    custom_event = tape_mod.game_trade_event(
+        game, expected_trade, 7, provider="polymarket_nba_price"
+    )
+    assert default_event.provider == tape_mod.GAME_MARKET_PRICE_PROVIDER
+    assert custom_event.provider == "polymarket_nba_price"
+    assert custom_event.instrument_id == game.instrument_id
+    assert custom_event.payload == default_event.payload
+    assert custom_event.event_id == default_event.event_id
+
+
 # ---------------------------------------------------------------------------
 # Pooled PolymarketDataClient reuse + bounded concurrent polling
 # ---------------------------------------------------------------------------

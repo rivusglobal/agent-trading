@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import bisect
 import collections.abc
-import hashlib
 import itertools
 import logging
 import threading
@@ -39,6 +38,11 @@ from rivus.adapters.espn.market_data.helpers import (
 )
 from rivus.adapters.espn.market_data.nba_gamestate_client import EspnNbaGamestateClient
 from rivus.adapters.espn.types import NbaFeedGame
+from rivus.adapters.polymarket.game_markets.game_market_trade_tape import (
+    MarketTokenIds,
+    fetch_token_trades,
+    token_trade_event,
+)
 from rivus.adapters.polymarket.game_markets.nba_errors import NbaDiscoveryError
 from rivus.adapters.polymarket.game_markets.nba_feed_helpers import (
     _DISCOVERY_TTL_SECONDS,
@@ -63,7 +67,7 @@ from rivus.adapters.polymarket.market_data.errors import (
 )
 from rivus.adapters.polymarket.market_data.price_loader import PolymarketPriceLoader
 from rivus.adapters.polymarket.market_data.trade_types import PolymarketTrade
-from rivus.core.contracts.market_event import EventType, MarketEvent
+from rivus.core.contracts.market_event import MarketEvent
 from rivus.core.infra.failures.caught_exception_log import log_caught_exception
 from rivus.core.market_data.bar_stream.shared.bar_producer_constant import MAX_TRADE_SIZE
 from rivus.core.market_data.bars.ensure.vendor_text import transport_label
@@ -169,16 +173,16 @@ def _fetch_recent_trades(
 
     ``client`` is leased exclusively from the feed's bounded pool for this poll call.
     """
-    if state.condition_id is None or state.token_id is None or state.away_token_id is None:
-        raise ValueError(f"game {state.game_id} has no resolved tokens to read trades for")
-    return run_coroutine_sync(
-        client.get_trades_combined(
+    return fetch_token_trades(
+        MarketTokenIds(
             condition_id=state.condition_id,
             yes_token_id=state.token_id,
             no_token_id=state.away_token_id,
-            start_ts=start_ts,
-            end_ts=end_ts,
-        )
+            label=f"game {state.game_id}",
+        ),
+        start_ts,
+        end_ts,
+        client=client,
     )
 
 
@@ -642,26 +646,7 @@ class PolymarketNbaPriceClient(MarketDataClient):
 
     def _make_trade_event(self, inst: str, trade: PolymarketTrade, seq: int) -> MarketEvent:
         """Build a TRADE MarketEvent from one real public taker trade (YES-equivalent)."""
-        payload: dict[str, Any] = {
-            "price": float(trade.price),
-            "size": float(trade.size),
-            "side": "buy" if trade.side == TAKER_BUY else "sell",
-            # ``stable_identity`` is ~280 chars; the shared print screen refuses payload text
-            # over 256, so the id carries a digest of it.
-            "trade_id": f"{inst}:{hashlib.sha256(trade.stable_identity.encode()).hexdigest()[:16]}",
-        }
-        now = datetime.now(_UTC)
-        return MarketEvent(
-            event_id=MarketEvent.compute_event_id(inst, trade.timestamp, EventType.TRADE, payload),
-            instrument_id=inst,
-            event_type=EventType.TRADE,
-            payload=payload,
-            timestamp=trade.timestamp,
-            sequence=seq,
-            provider="polymarket_nba_price",
-            arrival_timestamp=now,
-            metadata={},  # No gamestate — that lives on QUOTE events
-        )
+        return token_trade_event(inst, trade, seq, provider="polymarket_nba_price")
 
     def get_historical_bars(
         self,
@@ -738,21 +723,17 @@ class PolymarketNbaPriceClient(MarketDataClient):
 
         # Bar history is a one-off fetch on a feed that is never connected (``for_bar_fetch``)
         # and has no teardown, so it owns its client for the call rather than leaking a session.
-        async def _load() -> list[PolymarketTrade]:
-            client = PolymarketDataClient()
-            await client.connect()
-            try:
-                return await client.get_trades_combined(
-                    condition_id=resolution.condition_id,
-                    yes_token_id=resolution.home_token_id,
-                    no_token_id=resolution.away_token_id,
-                    start_ts=int(start.timestamp()),
-                    end_ts=int(end.timestamp()),
-                )
-            finally:
-                await client.disconnect()
-
-        return asyncio.run(_load())
+        return fetch_token_trades(
+            MarketTokenIds(
+                condition_id=resolution.condition_id,
+                yes_token_id=resolution.home_token_id,
+                no_token_id=resolution.away_token_id,
+                label="NBA historical bars",
+            ),
+            int(start.timestamp()),
+            int(end.timestamp()),
+            client_factory=PolymarketDataClient,
+        )
 
     def disconnect(self) -> None:
         self._connected = False
