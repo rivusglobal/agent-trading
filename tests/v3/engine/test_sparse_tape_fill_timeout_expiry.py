@@ -1192,12 +1192,14 @@ def test_paper_delayed_placement_anchors_fill_timeout_to_placed_at(
     bar_delta = timedelta(seconds=bar_seconds)
     decision_end = _T0 + bar_delta
     placed_at = decision_end + timedelta(seconds=placement_delay_seconds)
-    expected_deadline = placed_at + bar_delta
 
     # Next bar strictly after placed_at (aligned to the bar grid).
     post_placed_bars = (placement_delay_seconds // bar_seconds) + 1
     post_placed_start = decision_end + (post_placed_bars - 1) * bar_delta
     post_placed_end = post_placed_start + bar_delta
+    # Mid-bar placements exclude the partial placement bar from fill_timeout_duration.
+    anchor = post_placed_end if placed_at > post_placed_start else placed_at
+    expected_deadline = anchor + bar_delta
     assert post_placed_end > placed_at
     assert post_placed_end <= expected_deadline
 
@@ -1240,7 +1242,7 @@ def test_paper_delayed_placement_anchors_fill_timeout_to_placed_at(
     assert engine_exp._exchange.expire_due(placed_at) == []
     assert len(engine_exp.pending_orders) == 1
 
-    after_deadline_start = post_placed_start + bar_delta
+    after_deadline_start = expected_deadline
     assert after_deadline_start + bar_delta > expected_deadline
     engine_exp.process_step([_bar(_OTHER_SPORTS, after_deadline_start, frequency=frequency)])
     assert engine_exp.pending_orders == ()
@@ -1259,19 +1261,19 @@ def test_paper_fill_timeout_respects_valid_for_early_clock_and_limit_orders() ->
     decision_end = _T0 + timedelta(minutes=1)
     placed_at = decision_end + timedelta(seconds=90)
 
-    # 1) Longer valid_for (180s -> +180s) is capped by placed_at + 60s (+150s).
+    # 1) Longer valid_for (240s -> +240s) is capped by partial-bar-adjusted timeout (18:04:00).
     e_long_vf = _paper_engine(
         {
             decision_end: [
                 _target_signal(
-                    _SPARSE_SPORTS, decision_end, Decimal("10"), valid_for=timedelta(seconds=180)
+                    _SPARSE_SPORTS, decision_end, Decimal("10"), valid_for=timedelta(seconds=240)
                 )
             ]
         },
         lambda: placed_at,
     )
     e_long_vf.process_step([_bar(_SPARSE_SPORTS, _T0)])
-    assert e_long_vf.pending_orders[0].expires_at == placed_at + timedelta(seconds=60)
+    assert e_long_vf.pending_orders[0].expires_at == decision_end + timedelta(minutes=3)
     e_long_vf.process_step([_bar(_SPARSE_SPORTS, _T0 + timedelta(minutes=2))])
     assert len(e_long_vf.trades) == 1
 

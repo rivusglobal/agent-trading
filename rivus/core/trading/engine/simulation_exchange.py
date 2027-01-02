@@ -166,7 +166,7 @@ class SimulationExchange:
         self, cmd: SubmitOrder, *, engine_owned: bool = False, last_bar: Optional[Bar] = None
     ) -> list[ExchangeEvent]:
         placed_at = None if self._placement_clock is None else self._placement_clock()
-        order = cmd.to_pending(placed_at=placed_at)
+        order = cmd.to_pending(placed_at=placed_at, bar_delta=self._queue.primary_bar_delta)
         if last_bar is not None:
             order = judged_when_sent(order, last_bar)
         if placed_at is not None:
