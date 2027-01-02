@@ -329,12 +329,14 @@ class RealtimeRuntimeComponents:
     ) -> RealtimeRuntimeComponents:
         """``fills.decline_unpriced`` is derived: a paper engine with ``fee_rates`` declines a
         market with no tradeable schedule, one without never does."""
+        order_rejections = OrderRejectionLog()
         return cls(
             execution_capability="paper",
             execution_adapter=SimulatedAdapter(
                 replace(fills, decline_unpriced=fee_rates is not None),
                 venue_constraints=static_or_none(venue_order_rules.min_order_size),
                 fee_rates=fee_rates,
+                order_rejections=order_rejections,
             ),
             state_manager=wiring.state_manager,
             recorder=wiring.recorder,
@@ -346,6 +348,7 @@ class RealtimeRuntimeComponents:
             price_sync_hook=None,
             after_data_connect_hook=None,
             instrument_registration_hook=wiring.instrument_registration_hook,
+            order_rejections=order_rejections,
             perp_funding=wiring.perp_funding,
         )
 
