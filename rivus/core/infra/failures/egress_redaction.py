@@ -125,6 +125,13 @@ _LOWER_RE = re.compile(r"[a-z]")
 _AKID_RE = re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")
 # The user part may hold one ``@`` (``user@example.com:pass@host``).
 _URL_AUTH_RE = re.compile(r"(://[^/\s:@]+(?:@[^/\s:@]+)?:)([^/\s@]+)(@)")
+# Bare URL query parameter ``?key=...`` / ``&key=...`` (case-insensitive), stopping at
+# query, fragment, whitespace, quote, or closing paren/bracket delimiters while leaving
+# canonical redacted markers intact and consuming non-canonical/repeated marker prefixes.
+_URL_KEY_PARAM_RE = re.compile(
+    r"([?&](?i:key)=)(?!\[REDACTED[A-Z-]*\](?:$|[&#\s'\")\]]))"
+    r"(?:(?:\[(?i:redacted)[A-Za-z0-9_:-]*\])+[^&#\s'\")\]]*|[^&#\s'\")\]]+)"
+)
 # Bare token shapes (5f2d). Linear by construction: every body class excludes the
 # separator the next element needs, a repeat only starts at a fixed literal prefix, and
 # the JWT header is length-bounded because it has no lookbehind to stop re-scans.
@@ -465,6 +472,7 @@ def _redact_once(log_text: str) -> str:
     redacted = _BEARER_RE.sub(_redact_bearer_if_token_shaped, redacted)
     redacted = _URL_AUTH_RE.sub(r"\1[REDACTED]\3", redacted)
     redacted = _AKID_RE.sub("[REDACTED]", redacted)
+    redacted = _URL_KEY_PARAM_RE.sub(r"\1[REDACTED]", redacted)
     # Prose before keyword=value: "password: is X" must reach X before the generic
     # pass hides only "is"; the generic pass leaves an existing marker as it is.
     return _redact_secret_values(_PROSE_SECRET_RE.sub(_redact_prose_secret, redacted))
