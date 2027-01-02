@@ -14,12 +14,17 @@ from rivus.adapters.polymarket.discovery.nba_universe_filter import (
     parse_game_id,
 )
 from rivus.adapters.polymarket.discovery.universe_bar_extent import (
+    GameScheduleMeta,
+    matches_game_with_schedule,
+    require_schedule_metadata_support,
+    schedule_game_metadata,
     stored_bar_extent,
     stored_nba_game_spans,
 )
 from rivus.adapters.polymarket.discovery.universe_resolver import asset_class_for_filter
 from rivus.core.infra.storage.json_value import JsonValue
 from rivus.core.market_data.paths import get_storage_backend
+from rivus.core.prediction_markets.data.types import NbaWindowGame
 from rivus.core.prediction_markets.discovery.constant import SPORTS_GAME_BAR_KEY_PREFIX
 from rivus.core.prediction_markets.discovery.types import BarExtent, BarGap
 from rivus.core.prediction_markets.discovery.universe_bar_reader import (
@@ -60,15 +65,36 @@ def _game_market_stored_bars(
 ) -> NbaStoredBars:
     """The stored games of ``game_market`` filters dated in ``start``..``exclusive_end``.
 
-    A game market has no schedule source beside its bar files, so ``scheduled`` is only the games
-    with a stored file at ``frequency_token`` (when supported by the league, including read-only
-    transition frequencies) or the league's native frequency.
+    Files are read at ``frequency_token`` when supported by the league (including read-only
+    transition frequencies) or at the league's native frequency. Filters declaring ``game_types``
+    or ``min_games_played`` join NBA schedule metadata from ``games_for_window(start,
+    exclusive_end, refresh=False)`` (failing closed per unmatched slug once loaded) and raise
+    ``ValueError`` for leagues without schedule metadata.
     """
     keys = get_storage_backend().list_keys(SPORTS_GAME_BAR_KEY_PREFIX)
     scheduled: set[NbaScheduledGame] = set()
     spans: dict[str, NbaBarSpan] = {}
+    nba_schedule_games: Sequence[NbaWindowGame] | None = None
+    nba_schedule_meta: dict[str, GameScheduleMeta] | None = None
     for raw in prediction_universes:
         game_filter = GameMarketFilter.from_dict(raw)
+        constraints = require_schedule_metadata_support(
+            game_filter,
+            schedule_available=True,
+            caller="nba_stored_bars",
+        )
+        meta_by_slug: dict[str, GameScheduleMeta] | None = None
+        if constraints:
+            if nba_schedule_games is None:
+                nba_schedule_games = games_for_window(start, exclusive_end, refresh=False)
+            require_schedule_metadata_support(
+                game_filter,
+                schedule_available=bool(nba_schedule_games),
+                caller="nba_stored_bars",
+            )
+            if nba_schedule_meta is None:
+                nba_schedule_meta = schedule_game_metadata(nba_schedule_games)
+            meta_by_slug = nba_schedule_meta
         frequency = (
             frequency_token
             if game_filter.league.supports_frequency(frequency_token)
@@ -81,7 +107,7 @@ def _game_market_stored_bars(
                 day is None
                 or slug_market_type(slug) not in game_filter.market_types
                 or not slug.startswith(f"{game_filter.league.code}-")
-                or not game_filter.first_day <= day <= game_filter.last_day
+                or not matches_game_with_schedule(game_filter, slug, day, meta_by_slug)
                 or not start <= day.isoformat() < exclusive_end
             ):
                 continue
