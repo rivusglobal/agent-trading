@@ -301,11 +301,24 @@ QUOTE_VOLUME_BACKFILL_HINT = (
 # EVENT is decided per field in ``EVENT_FIELD_MAX_AGE_DAYS``. The values are the
 # user's defaults pending confirmation; change them here and nowhere else.
 QUARTERLY_FIELD_MAX_AGE_DAYS = 135
+# Covers annual-only foreign private issuers (Form 20-F) plus fiscal drift, matching
+# the 400-day periodic filing lookback used by sec_sic.
+ANNUAL_FILING_FIELD_MAX_AGE_DAYS = 400
 DAILY_FIELD_MAX_AGE_DAYS = 5
 FIELD_MAX_AGE_DAYS_BY_CADENCE: Mapping[FieldCadence, int] = {
     FieldCadence.QUARTERLY: QUARTERLY_FIELD_MAX_AGE_DAYS,
     FieldCadence.DAILY: DAILY_FIELD_MAX_AGE_DAYS,
 }
+# Per-field start-gate max-age overrides for fields whose stored cadence stays
+# unchanged (avoiding catalog re-registration conflicts) while allowing annual-only
+# filers. Existence remains required (MISSING always fails).
+FIELD_MAX_AGE_DAYS_BY_NAME: Mapping[str, int] = MappingProxyType(
+    {
+        "sic_sector": ANNUAL_FILING_FIELD_MAX_AGE_DAYS,
+        "sic_industry": ANNUAL_FILING_FIELD_MAX_AGE_DAYS,
+        "sic_subindustry": ANNUAL_FILING_FIELD_MAX_AGE_DAYS,
+    }
+)
 
 
 def _load_private_event_field_max_age_days() -> Mapping[str, int | None]:
