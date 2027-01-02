@@ -23,6 +23,7 @@ from rivus.core.contracts.venue.live_execution_venue import LiveExecutionVenue
 from rivus.core.infra.failures.closed import attempt as attempt_call
 from rivus.core.infra.process.deployed_env import require_deployed_env_for
 from rivus.core.market_data.exception_label import exception_label
+from rivus.core.trading.engine.venue.fee_schedule import VenueFeeSchedule
 from rivus.core.trading.exchange import Fill, Order, OrderStatus
 from rivus.core.trading.live.constant import (
     CLOSE_DECLINE_LOG_MAX_INSTRUMENTS,
@@ -33,6 +34,17 @@ from rivus.core.trading.live.order_rejection_log import OrderRejectionLog
 from rivus.core.trading.live.state_records import InFlightOrder
 
 logger = logging.getLogger(__name__)
+
+# Fixed, deterministic message (no URLs, secrets, or misleading keywords) so
+# OrderRejectionLog deduplicates repeated alerts per instrument.
+ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE = (
+    "account_equity_unavailable: account equity could not be read before submit"
+)
+
+
+@runtime_checkable
+class _FeeScheduleSourceAdapter(Protocol):
+    def fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]: ...
 
 
 class ExecutionError(Exception):
@@ -431,6 +443,11 @@ class ExecutionEngine:
                 instrument_id=order.instrument_id,
                 reason=str(result.error_message),
             )
+        elif reason is OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE:
+            self._order_rejections.record(
+                instrument_id=order.instrument_id,
+                reason=ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE,
+            )
         self._log_decline(
             order_id=order.order_id,
             instrument_id=order.instrument_id,
@@ -510,6 +527,35 @@ class ExecutionEngine:
             decline_message=reason,
             reduce_only=reduce_only,
         )
+
+    def record_admission_refusal(
+        self,
+        *,
+        order_id: Optional[str],
+        instrument_id: str,
+        reason: OrderDeclineReason,
+        reduce_only: bool,
+    ) -> None:
+        """Record a pre-send admission refusal through the same sink and decline log as exits."""
+        message = (
+            ACCOUNT_EQUITY_UNAVAILABLE_REFUSAL_MESSAGE
+            if reason is OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE
+            else reason.value
+        )
+        self._order_rejections.record(instrument_id=instrument_id, reason=message)
+        self._log_decline(
+            order_id=order_id,
+            instrument_id=instrument_id,
+            reason=reason,
+            decline_message=message,
+            reduce_only=reduce_only,
+        )
+
+    def fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]:
+        """Return the adapter's active ``VenueFeeSchedule`` for ``instrument_id``, if any."""
+        if issubclass(type(self._adapter), _FeeScheduleSourceAdapter):
+            return cast(_FeeScheduleSourceAdapter, self._adapter).fee_schedule_for(instrument_id)
+        return None
 
     def _record_submission_failure(self, order: Order, reason: str) -> None:
         # Recorded once per failed submission (unknown outcome: the adapter halts; or the

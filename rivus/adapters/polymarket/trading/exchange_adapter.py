@@ -137,7 +137,7 @@ from rivus.core.prediction_markets.contracts.prediction_contract_spec import Pre
 from rivus.core.prediction_markets.contracts.types import DiscoveredMarket
 from rivus.core.prediction_markets.market_cross import clamp_market_clob_price
 from rivus.core.trading.engine.account.types import AccountSnapshot
-from rivus.core.trading.engine.fee.rate_source import FeeRateSource
+from rivus.core.trading.engine.fee.rate_source import FeeRateSource, is_priced
 from rivus.core.trading.engine.structured_logger import scrub_telemetry_text
 from rivus.core.trading.engine.token_price import TokenPrice
 from rivus.core.trading.engine.venue.fee_schedule import VenueFeeSchedule
@@ -1817,6 +1817,12 @@ class PolymarketExchangeAdapter:
         if weighted is None:
             raise RuntimeError(f"no priced size for positive fill delta; plan={plan}")
         return TokenPrice(tracked.price.side, weighted)
+
+    def fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]:
+        """Return the active ``VenueFeeSchedule`` for ``instrument_id``, or ``None``."""
+        if not is_priced(self._fee_rates, instrument_id):
+            return None
+        return self._fee_rates.schedule_for(instrument_id)
 
     def _fill_fee(self, instrument_id: str, plan: _FillPlan, limit_price: Decimal) -> Decimal:
         """The fill's venue fee: the SUM of each consumed leg's own fee.

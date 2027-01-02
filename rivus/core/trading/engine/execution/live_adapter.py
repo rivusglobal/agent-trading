@@ -101,6 +101,7 @@ from rivus.core.trading.engine.structured_logger import (
     scrub_telemetry_text,
 )
 from rivus.core.trading.engine.types import WorkingRecoveredOrders
+from rivus.core.trading.engine.venue.fee_schedule import VenueFeeSchedule
 from rivus.core.trading.engine.venue.instrument import is_equity_instrument
 from rivus.core.trading.engine.venue.own_orders import own_order_tag
 from rivus.core.trading.engine.venue.types import VenueOrderRef
@@ -1466,6 +1467,10 @@ class LiveAdapter:
         """The time-in-force the venue puts on a limit order for the instrument."""
         return self._execution_engine.limit_time_in_force(instrument_id)
 
+    def fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]:
+        """Return the venue's active ``VenueFeeSchedule`` for ``instrument_id``, if any."""
+        return self._execution_engine.fee_schedule_for(instrument_id)
+
     def _note_minimum_read_failed(
         self, instrument_id: str, failure: FailureRecord[tuple[str, str]]
     ) -> None:
@@ -1954,6 +1959,13 @@ class LiveAdapter:
             )
         )
         if admission is not None:
+            if admission is OrderDeclineReason.ACCOUNT_EQUITY_UNAVAILABLE:
+                self._execution_engine.record_admission_refusal(
+                    order_id=order.order_id,
+                    instrument_id=order.instrument_id,
+                    reason=admission,
+                    reduce_only=order.reduce_only,
+                )
             telemetry_order_id = self._next_telemetry_order_id(engine_order_id)
             self._emit_order_telemetry(
                 _OrderTelemetrySnapshot(

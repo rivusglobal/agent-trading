@@ -423,6 +423,22 @@ class ApprovalGatedAdapter(Protocol):
     def requires_order_approval(self) -> bool: ...
 
 
+@runtime_checkable
+class FeeScheduleAdapter(Protocol):
+    """Optional capability of an adapter exposing per-instrument ``VenueFeeSchedule``s."""
+
+    def fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]: ...
+
+
+def fee_schedule_for_adapter(
+    adapter: ExecutionAdapter, instrument_id: str
+) -> Optional[VenueFeeSchedule]:
+    """Return the adapter's active ``VenueFeeSchedule`` for ``instrument_id``, or ``None``."""
+    if issubclass(type(adapter), FeeScheduleAdapter):
+        return cast(FeeScheduleAdapter, adapter).fee_schedule_for(instrument_id)
+    return None
+
+
 def sends_after_decision(adapter: ExecutionAdapter) -> bool:
     """Whether the engine sends a decided order through ``adapter`` at the end of the step that
     decided it. A simulated fill, and an adapter that cannot say what it sent, waits for the next
@@ -665,6 +681,17 @@ class SimulatedAdapter:
         if prefix is not None and prefix in self._max_participation_rate_by_prefix:
             return self._max_participation_rate_by_prefix[prefix]
         return self.max_participation_rate
+
+    def fee_schedule_for(self, instrument_id: str) -> Optional[VenueFeeSchedule]:
+        """Return the active ``VenueFeeSchedule`` for ``instrument_id``, or ``None``."""
+        if (
+            self._fee_model_for(instrument_id).kind != FeeModelKind.VENUE_SCHEDULE
+            or self._fee_rates is None
+        ):
+            return None
+        if not is_priced(self._fee_rates, instrument_id):
+            return None
+        return self._fee_rates.schedule_for(instrument_id)
 
     def _fee(self, instrument_id: str, shares: Decimal, price: Decimal, is_maker: bool) -> Decimal:
         """Fee for ``shares`` filled at ``price``, by the configured fee model."""
