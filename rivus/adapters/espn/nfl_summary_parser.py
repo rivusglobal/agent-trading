@@ -21,6 +21,7 @@ from rivus.core.prediction_markets.game_market.gamestate_fields import (
     SG_AWAY_FG_PCT,
     SG_AWAY_FGA,
     SG_AWAY_FGM,
+    SG_AWAY_FT_PCT,
     SG_AWAY_FTA,
     SG_AWAY_FTM,
     SG_AWAY_OREB,
@@ -38,6 +39,7 @@ from rivus.core.prediction_markets.game_market.gamestate_fields import (
     SG_HOME_FG_PCT,
     SG_HOME_FGA,
     SG_HOME_FGM,
+    SG_HOME_FT_PCT,
     SG_HOME_FTA,
     SG_HOME_FTM,
     SG_HOME_OREB,
@@ -931,6 +933,10 @@ class _CbbTeamBoxscore:
     def fg_pct(self) -> float | None:
         return self.fgm / self.fga if self.fga > 0 else None
 
+    @property
+    def ft_pct(self) -> float | None:
+        return self.ftm / self.fta if self.fta > 0 else None
+
     def apply(self, delta: _CbbBoxscoreDelta) -> None:
         self.fgm += delta.fgm
         self.fga += delta.fga
@@ -1097,6 +1103,8 @@ def _cbb_row_with_boxscore(
         away_ftm=away.ftm,
         home_fta=home.fta,
         away_fta=away.fta,
+        home_ft_pct=home.ft_pct,
+        away_ft_pct=away.ft_pct,
         home_oreb=home.oreb,
         away_oreb=away.oreb,
         home_dreb=home.dreb,
@@ -1279,6 +1287,21 @@ def _timed_cbb_rows(
     return _accumulate_cbb_rows(raw_entries, is_retro, home_team_id, away_team_id)
 
 
+def _enforce_nba_wallclock_skew(raw_entries: list[tuple[EspnPlayRow, EspnPlay]]) -> None:
+    if not raw_entries:
+        return
+    running_max = raw_entries[0][0].wallclock
+    for row, _ in raw_entries[1:]:
+        delay = running_max - row.wallclock
+        if delay > MAX_NBA_WALLCLOCK_SKEW:
+            raise ValueError(
+                f"wallclock at sequence {row.sequence} is {delay} before the preceding "
+                f"play (max {MAX_NBA_WALLCLOCK_SKEW}); refusing to delay the rest of the game"
+            )
+        if row.wallclock > running_max:
+            running_max = row.wallclock
+
+
 def _timed_rows(
     plays: list[EspnPlay],
     parser_key: GamestateParserKey,
@@ -1300,11 +1323,17 @@ def _timed_rows(
             away_team_id=away_team_id,
         )
     if parser_key is GamestateParserKey.NBA_PLAYS:
-        return [
-            _play_row(p, i, parser_key=parser_key)
+        raw_entries = [
+            (_play_row(p, i, parser_key=parser_key), p)
             for i, p in enumerate(plays, 1)
             if "wallclock" in p
         ]
+        if home_team_id is None or away_team_id is None:
+            return [row for row, _ in raw_entries]
+        _enforce_nba_wallclock_skew(raw_entries)
+        return _accumulate_cbb_rows(
+            raw_entries, [False] * len(raw_entries), home_team_id, away_team_id
+        )
     if parser_key is GamestateParserKey.NHL_PLAYS:
         return _timed_nhl_rows(
             plays,
@@ -1381,6 +1410,7 @@ def parse_nfl_summary(summary: EspnSummary, parser_key: GamestateParserKey) -> l
                 GamestateParserKey.NFL_SUMMARY,
                 GamestateParserKey.NHL_PLAYS,
                 GamestateParserKey.CBB_PLAYS,
+                GamestateParserKey.NBA_PLAYS,
             )
             else (None, None)
         )
@@ -1465,6 +1495,8 @@ def row_field_values(row: EspnPlayRow) -> dict[str, float]:
         SG_AWAY_FTM: _opt_float(row.away_ftm),
         SG_HOME_FTA: _opt_float(row.home_fta),
         SG_AWAY_FTA: _opt_float(row.away_fta),
+        SG_HOME_FT_PCT: _opt_real(row.home_ft_pct),
+        SG_AWAY_FT_PCT: _opt_real(row.away_ft_pct),
         SG_HOME_OREB: _opt_float(row.home_oreb),
         SG_AWAY_OREB: _opt_float(row.away_oreb),
         SG_HOME_DREB: _opt_float(row.home_dreb),
